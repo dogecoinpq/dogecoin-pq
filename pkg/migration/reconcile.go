@@ -58,6 +58,10 @@ func ReconcileRegtest(r io.Reader, expected string) (*Report, error) {
 	if len(expected) != 64 || readDocument(r, 16<<20, 5, &c) != nil {
 		return nil, ErrCheckpoint
 	}
+	return checkSnapshot(&c, expected)
+}
+
+func checkSnapshot(c *Checkpoint, expected string) (*Report, error) {
 	plan, err := PlanRegtest(c.Inventory, c.BatchSize, c.Fee)
 	if err != nil || !sameID(expected, plan.Digest) || len(c.Observations) != len(plan.Batches) {
 		return nil, ErrCheckpoint

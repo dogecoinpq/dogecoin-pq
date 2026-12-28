@@ -250,7 +250,19 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	}
 	var id string
 	wallet.must(t, "sendrawtransaction", &id, signed)
-	// Reload an independent checkpoint after each Core state transition.
+	// Persist each verified observation, then reopen and export it before
+	// rechecking the restored snapshot. No in-memory history is required.
+	journalDir, exportDir := t.TempDir(), t.TempDir()
+	for _, dir := range []string{journalDir, exportDir} {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journalKey := make([]byte, 32)
+	rand.Read(journalKey)
+	defer clear(journalKey)
+	head := "empty"
+
 	reconcile := func(n *node, blockID string, was, confirmed bool) {
 		t.Helper()
 		var txout *struct{ Confirmations int64 }
@@ -275,7 +287,24 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		report, err := migration.ReconcileRegtest(bytes.NewReader(raw), plan.Digest)
+		req := migration.JournalRequest{Directory: journalDir, PlanID: plan.Digest, Head: head, Append: bytes.NewReader(raw)}
+		receipt, err := migration.JournalRegtest(req, journalKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head = receipt.Head
+		req.Append = nil
+		req.Head = head
+		req.Restore = filepath.Join(exportDir, fmt.Sprintf("checkpoint-%d.local.json", receipt.Count))
+		if _, err := migration.JournalRegtest(req, journalKey); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := os.ReadFile(req.Restore)
+		if err != nil || !bytes.Equal(restored, raw) {
+			t.Fatal("restored journal differs")
+		}
+		t.Logf("reopened encrypted migration record %d", receipt.Count)
+		report, err := migration.ReconcileRegtest(bytes.NewReader(restored), plan.Digest)
 		if err != nil || report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
 			t.Fatalf("checkpoint mismatch: %v", err)
 		}
