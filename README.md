@@ -7,6 +7,18 @@
 [![CI](https://github.com/dogecoinpq/dogecoin-pq/actions/workflows/ci.yml/badge.svg)](https://github.com/dogecoinpq/dogecoin-pq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+## Current research track
+
+Start with the [upstream comparison and regtest acceptance criteria](docs/upstream-interop.md).
+Treat the local L1 roadmap below as a candidate for comparison. Block capacity
+figures are model estimates. The local P2PQH and DPQ1 formats are experimental. They do not enable mainnet
+payments or enforce migration. The offline verifier checks the signature layer
+of a pinned [Dogecoin draft](https://github.com/dogecoin/dips/pull/12) on public data.
+
+```sh
+go run ./cmd/dogepq verify-draft < pkg/checksigpq/testdata/ml44.json
+```
+
 ## Why `dogecoin-pq`?
 
 Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's elliptic-curve signatures (`secp256k1`) via **Shor's algorithm**, while hash-based primitives (Scrypt PoW, SHA-256, BLAKE3) only face a quadratic speedup from **Grover's algorithm**.
@@ -39,7 +51,7 @@ All cryptography in this repo uses real audited NIST standards via [`cloudflare/
 
 ## Quick Start
 
-Requires **Go 1.24+**:
+Requires **Go 1.25+**:
 
 ```bash
 git clone https://github.com/dogecoinpq/dogecoin-pq.git
