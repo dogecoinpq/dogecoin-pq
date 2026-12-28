@@ -39,16 +39,24 @@ All code MUST stay strictly synchronized with the DIP specifications:
 4. **Constant-Time / Case-Insensitive Hash Checks**: Decode hex digests to fixed `[32]byte` arrays and compare via `crypto/subtle.ConstantTimeCompare` rather than raw case-sensitive string inequality.
 5. **Read-Only Safety for Auditing Tools**: Exposure auditors (`pkg/audit`) MUST be strictly read-only and NEVER accept, store, or touch private keys.
 
+### Upstream Isolation Boundary
+- `pkg/checksigpq` verifies pinned upstream `dogecoin/dips#12` fixtures (`0x02` SLH-DSA-128s, `0x03` ML-DSA-44, `0x05` ML-DSA-87, `dogecoin-checksigpq-v1`).
+- NEVER cross-translate or conflate `pkg/checksigpq` upstream draft IDs/commitments with local `pkg/pqc` / `pkg/address` registries (see `docs/upstream-interop.md`).
+
 ---
 
-## 3. Collaboration Workflow (Maintainer ↔ Codex)
+## 3. Collaboration Workflow (Antigravity Architect ↔ Codex PR Reviewer)
+
+### Role Split
+- **Antigravity (Chief Architect & Core R&D)**: Designs architecture, drafts DIP specs, implements core packages/vectors, opens focused PRs, resolves merge conflicts, and keeps CI green.
+- **Codex (Dedicated PR Reviewer & Interop Contributor)**: **All PR reviews are delegated to Codex.** Do NOT self-merge open feature PRs before Codex review completes.
 
 ### Branching & PR Conventions
 - Create focused feature branches from `main`: `feat/<topic>`, `fix/<topic>`, `dip/<num>-<topic>`, `test/<topic>`.
 - One PR = one cohesive scope (reference the GitHub Issue number, e.g. `Closes #1`).
 - Never force-push `main`; never commit secrets, private keys, or mainnet wallet dumps.
 
-### Mandatory Local Verification Before Opening / Merging Any PR
+### Mandatory Local Verification Before Opening / Updating Any PR
 ```bash
 go version          # Must match go.mod (Go 1.25+)
 go vet ./...
@@ -56,8 +64,8 @@ go test -race -count=1 -v ./...
 go build ./cmd/dogepq
 ```
 
-### PR Review & Merge Checklist (Enforced by Maintainer)
-1. **Spec Alignment**: Does wire/binary encoding match `docs/DIP-PQ-000*.md` byte-for-byte?
+### PR Review & Merge Checklist (Enforced by Codex Reviewer)
+1. **Spec Alignment**: Does wire/binary encoding match `docs/DIP-PQ-000*.md` and `docs/upstream-interop.md` byte-for-byte?
 2. **Negative Tests**: Are tampered messages, tampered signatures (including single-component tamper for Hybrid), wrong domain contexts, wrong lengths, high-S ECDSA, immature commits, and corrupted Bech32m checksums explicitly tested?
 3. **Cross-Language Vectors**: If address encoding, commitment hashing, or signature layout changes, are `vectors/*.json` updated and passing?
 4. **Zero Regressions & Clean Diff**: No unintended dependency bloat, no flaky timing tests, CI green on GitHub Actions.

@@ -55,8 +55,8 @@ Usage:
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
+  dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
   dogepq bench          [-n 5]`)
-	fmt.Println("  dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)")
 }
 
 func cmdKeyGen(args []string) {
