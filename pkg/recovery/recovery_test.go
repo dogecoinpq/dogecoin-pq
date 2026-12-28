@@ -225,3 +225,37 @@ func TestFreshProcess(t *testing.T) {
 		t.Fatalf("fresh process recovery failed: %v", err)
 	}
 }
+
+func TestAccountBounds(t *testing.T) {
+	p := Plan{address.Regtest, DualRegtest, pqc.AlgHybridSecp256k1MLDSA44, 0, [3]uint32{4095, 1, 0}}
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, counts := range [][3]uint32{{4096, 1, 0}, {1, 0, 1}, {0, 1, 0}} {
+		p.Counts = counts
+		if !errors.Is(p.validate(), ErrPlan) {
+			t.Fatal("invalid branch plan accepted")
+		}
+	}
+	// Successful authentication must not bypass plan validation.
+	w, snapshot, key, err := Generate(Plan{address.Regtest, P2PQH, pqc.AlgMLDSA44, 0, [3]uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	defer clear(key)
+	aead, err := envelope(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := aead.Open(nil, nil, snapshot[len(header):], []byte(header))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(plain)
+	plain[33] = 0xff
+	invalid := aead.Seal([]byte(header), nil, plain, []byte(header))
+	if got, err := Restore(invalid, key, address.Regtest); got != nil || !errors.Is(err, ErrBackup) {
+		t.Fatal("unsupported authenticated profile accepted")
+	}
+}

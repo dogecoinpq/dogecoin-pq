@@ -98,23 +98,59 @@ Zero-value and retired masters reject derivation. Copies share retirement.
 returned private bytes and recovery keys. Clearing Go buffers cannot
 guarantee erasure of compiler, library or operating system copies.
 
-## 4. Recovery boundaries and tests
+## 4. Separate public recovery manifest
+
+The lower-level `hd.Master` API supports a second workflow for callers that
+already hold a seed and require explicit descriptors. It uses a separate
+`dogecoin-pq/hd-backup-manifest/v1` JSON file. The compact snapshot in
+section 3 does not contain this file. Keep legacy backups, the new secret
+material and any required policy metadata independently recoverable.
+
+The manifest includes its version, network, discovery bounds, registered
+algorithm/account/branch triples and an ordered output list. Each discovery
+gap is in 1..10,000. A four-byte fingerprint is the prefix of SHA-256 over
+32 bytes of HKDF-Expand using the master PRK and ASCII info
+`dogecoin-pq:hd-fingerprint:v1`. It is a lookup hint. Verify recovered
+commitments against a trusted record before use. A manifest is unauthenticated
+and privacy-sensitive, even though its schema contains no private-key fields.
+Do not publish real descriptors, labels, paths or co-signer keys.
+
+- A `p2pqh` entry supplies a registered path, expected 36-byte script
+  and optional address. Recovery checks the network and the complete script.
+- A `policy_tree` entry supplies participants, ordered leaves, script bytes
+  and a 32-byte expected root. Preserve local paths and external public keys.
+  At most 64 participants and 64 leaves are accepted per tree. Leaf hashes
+  commit to the fixed domain, a zero separator, algorithm byte, and public
+  key and script each prefixed by its uint32 little-endian byte length.
+  The leaf domain is `dogecoin-pq:policy-leaf:v1`. Branches hash the domain
+  `dogecoin-pq:policy-branch:v1`, a zero separator and two sorted hashes.
+  Both operations use SHA-256. Odd nodes are promoted unchanged.
+- This tree is a local recovery fixture. Its root does not represent a
+  DIP-PQ-0004 address. The verifier checks a selected signature and inclusion
+  proof only. It does not execute scripts, enforce timelocks or implement
+  threshold authorization. Retain every independent signer's own backup.
+- The decoder limits JSON input to 1 MiB. Recovery checks the supplied
+  expected output, without querying a node. Recovered private keys are
+  excluded from the result's JSON encoding and still require caller cleanup.
+
+## 5. Recovery boundaries and tests
 
 - The [public fixtures](../vectors/hd_pq_v1.json) contain a synthetic seed,
   public commitments and addresses. Never use that seed for funds. Go
   verifies derivation and signing. An independent Python check decodes the
-  Bech32m addresses and checks public-key commitments where keys are provided.
+  Bech32m addresses. The Linux job also recomputes the four published HD
+  paths with Python and OpenSSL 3.5+ and compares public commitments.
+  The Hybrid fixture uses the first valid counter, zero. This check covers
+  only the public corpus.
 - `go test -race ./pkg/hd ./pkg/recovery` covers retirement, wrong networks,
   tampering, all four algorithms across three networks and a fresh process
   that restores a Hybrid account and signs an offline v3 input.
 - The [Core harness](../integration/regtest/README.md) restores the separate
   v2 signing profile after funding and checks a confirmed spend. The old
   P2PKH wallet backup remains necessary for legacy change.
-- Arbitrary Merkle and multisigner policies are unsupported. A future backup
-  for those policies must preserve tree layout, leaf versions, scripts,
-  participant keys, derivation paths, timelocks and any external proofs. A
-  missing policy must stop recovery. An emergency key alone cannot reconstruct
-  those conditions.
-- Independent seed derivation in another language, hardware memory measurements,
+- The fixed snapshot excludes arbitrary policies. The separate manifest
+  test restores a three-leaf fixture and checks missing metadata, wrong
+  seeds, changed scripts and altered proofs. No hardware device was used.
+- Hardware memory measurements,
   encrypted historical wallet imports and signer display verification remain
   open. This is a research format without a production wallet interface.

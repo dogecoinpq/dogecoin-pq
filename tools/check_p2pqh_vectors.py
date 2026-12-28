@@ -1,6 +1,10 @@
 """Independently check public P2PQH commitments and Bech32m encodings."""
 
+import argparse
 import hashlib
+import hmac
+import struct
+import subprocess
 import json
 from pathlib import Path
 
@@ -36,16 +40,65 @@ def decode(text):
     return hrp, raw[1], raw[2:]
 
 
+def check_generation(oracle, hd):
+    """Reproduce the four published paths independently of Go."""
+    seed = bytes.fromhex(hd["public_test_seed_hex"])
+    prk = hmac.digest(b"dogecoin-pq:hd-master:v1", seed, "sha256")
+    if hashlib.sha256(prk).hexdigest() != hd["prk_sha256_hex"]:
+        raise ValueError("HD extract mismatch")
+
+    def counted(data):
+        return bytes([len(data)]) + data
+
+    for case in hd["derived_addresses"]:
+        alg = case["alg_id"]
+        path = counted(case["network"].encode("ascii")) + struct.pack(
+            ">BIII", alg, case["account"], case["change"], case["index"]
+        )
+
+        def public_key(name, role, size=32, suffix=b""):
+            info = b"dogecoin-pq:hd-derive:v1\0" + path + counted(role) + suffix
+            first = hmac.digest(prk, info + b"\x01", "sha256")
+            material = first + hmac.digest(prk, first + info + b"\x02", "sha256")
+            return subprocess.check_output([oracle, name], input=material[:size])
+
+        if alg in (1, 17):
+            pub = public_key("ML-DSA-44", b"mldsa44")
+            if alg == 17:
+                # Counter zero is valid for the published Hybrid fixture.
+                ec = public_key("secp256k1", b"secp256k1", suffix=b"\0")
+                if ec != bytes.fromhex(case["ecdsa_pubkey_hex"]):
+                    raise ValueError("Hybrid public key mismatch")
+                pub = ec + pub
+        elif alg == 2:
+            pub = public_key("ML-DSA-65", b"mldsa65")
+        elif alg == 3:
+            pub = public_key("SLH-DSA-SHA2-128s", b"slhdsa128s", 48)
+        else:
+            raise ValueError("unsupported HD profile")
+        digest = hashlib.sha256(b"dogecoin-pq:p2pqh:v1\0" + bytes([alg]) + pub)
+        if len(pub) != SIZES[alg] or digest.digest() != bytes.fromhex(case["pubkey_hash_hex"]):
+            raise ValueError(case["name"])
+        print("OpenSSL public key matches", case["name"])
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--openssl-oracle", type=Path)
+    args = parser.parse_args()
     public = json.loads((VECTORS / "p2pqh_v1.json").read_text())
-    derived = json.loads((VECTORS / "hd_pq_v1.json").read_text())["derived_addresses"]
+    hd = json.loads((VECTORS / "hd_pq_v1.json").read_text())
+    derived = hd["derived_addresses"]
+    if args.openssl_oracle:
+        check_generation(args.openssl_oracle.resolve(), hd)
     if not public["valid"] or not public["invalid"] or not derived:
         raise ValueError("empty corpus")
     for case in public["valid"] + derived:
         alg = case["alg_id"]
         digest = bytes.fromhex(case["pubkey_hash_hex"])
-        if "pubkey_hex" in case:
-            key = bytes.fromhex(case["pubkey_hex"])
+        key_hex = case.get("pubkey_hex") or case.get("slhdsa_pubkey_hex")
+        if key_hex:
+            key = bytes.fromhex(key_hex)
             committed = hashlib.sha256(b"dogecoin-pq:p2pqh:v1\0" + bytes([alg]) + key)
             if len(key) != SIZES[alg] or committed.digest() != digest:
                 raise ValueError(case["name"])
