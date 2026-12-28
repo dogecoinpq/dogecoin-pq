@@ -34,6 +34,8 @@ func main() {
 		cmdMigrateVerify(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
+	case "compare-l1":
+		cmdCompareL1(os.Args[2:])
 	case "verify-draft":
 		if len(os.Args) != 2 {
 			usage()
@@ -58,7 +60,8 @@ Usage:
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
   dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
-  dogepq bench          [-n 5]`)
+  dogepq bench          [-n 5]
+  dogepq compare-l1     [-alg mldsa44|hybrid-mldsa44|mldsa65|slhdsa128s] [-format markdown|json]`)
 }
 
 func cmdKeyGen(args []string) {
