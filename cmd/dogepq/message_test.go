@@ -43,6 +43,17 @@ func TestMessageCLI(t *testing.T) {
 		if result.String() != "{\"message_signature_valid\":true,\"chain_state_checked\":false}\n" {
 			t.Fatal("unexpected claim")
 		}
+		body := bytes.TrimSuffix(proof.Bytes(), []byte("\n"))
+		for _, ending := range []string{"", "\r\n"} {
+			result.Reset()
+			check(messageCommand(false, common, bytes.NewReader(append(bytes.Clone(body), ending...)), &result))
+		}
+		for _, ending := range []string{"\r", "\n\n", " "} {
+			result.Reset()
+			if messageCommand(false, common, bytes.NewReader(append(bytes.Clone(body), ending...)), &result) == nil || result.Len() != 0 {
+				t.Fatal("noncanonical line ending accepted")
+			}
+		}
 		for _, bad := range [][]byte{nil, make([]byte, 32), tc.key[:31], append(bytes.Clone(tc.key), 0)} {
 			result.Reset()
 			if messageCommand(true, args, bytes.NewReader(bad), &result) == nil || result.Len() != 0 {

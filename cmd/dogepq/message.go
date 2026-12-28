@@ -73,7 +73,9 @@ func messageCommand(sign bool, args []string, in io.Reader, out io.Writer) error
 		_, err = fmt.Fprintln(out, `{"message_signature_valid":true,"chain_state_checked":false}`)
 		return err
 	}
-	blob, err := readMessageFile(snapshot, 8192)
+	// Bound reads before opening the envelope. The v2 limit also covers v1.
+	const maxSnapshotBytes = 33 + 63*recovery.MaxAccounts
+	blob, err := readMessageFile(snapshot, maxSnapshotBytes)
 	if err != nil {
 		return err
 	}
