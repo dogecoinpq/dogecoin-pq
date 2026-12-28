@@ -35,7 +35,23 @@ A single coinbase-funded legacy P2PKH fan-out transaction creates 15 independent
 
 ---
 
-## 3. Running the Measurement Harness
+## 3. Initial Measured Baseline (Linux CI Run `52295741925`)
+
+Single-run loopback baseline captured inside `CI/core-pq-interop` (`debian:13-slim`, Dogecoin Core `1.14.9` + `OpenSSL 3.5+`, `TestDualP2PWorkloadMetrics`):
+
+| Scenario | Legacy / Dual Txs | Spend Tx Total (Avg) | AuxPoW Block Wire | Mempool Admit (10 txs) | 2-Hop P2P Mempool Relay* | AuxPoW Mine | 2-Hop Block Prop + `ConnectBlock` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `0pct_pq` | 10 / 0 | 1,914 B (191 B) | 2,345 B | 8 ms | 14.523 s | 5 ms | 1 ms |
+| `50pct_pq` | 5 / 5 | 20,920 B (2,092 B) | 21,351 B | 13 ms | 5.493 s | 6 ms | 1 ms |
+| `100pct_pq` | 0 / 10 | 39,927 B (3,992 B) | 40,358 B | 18 ms | 4.169 s | 8 ms | 1 ms |
+
+- **10-tx `100pct_pq` reorg (`invalidateblock` + `reconsiderblock` on `enforcerB`)**: `22 ms`, all 10 dual UTXOs rolled back and re-confirmed consistently.
+- **Measured wire expansion**: `3,992 B` vs `191 B` (`+3,801 B/tx`, ~20.9× per 1-in/1-out spend under legacy `v2` dual serialization).
+- **\*Note on 2-hop mempool relay time**: Multi-second variance (`4–15 s`) reflects Dogecoin Core `1.14.9`'s randomized Poisson transaction `inv` trickle interval between peers rather than PQ signature verification CPU cost (which added ~1.0 ms/tx on admission).
+
+---
+
+## 4. Running the Measurement Harness
 
 Runs automatically inside the Linux `CI/core-pq-interop` workflow (which compiles the patched Core `1.14.9` overlay against `OpenSSL 3.5+` alongside the checksum-verified stock `1.14.9` binary):
 
@@ -49,7 +65,7 @@ When `DOGECOIND_PQ` is unset, `TestDualP2PWorkloadMetrics` skips cleanly while `
 
 ---
 
-## 4. What Remains Open for Issue #16
+## 5. What Remains Open for Issue #16
 
 1. **Full 1 MB saturated block stress tests** (~240 dual-signature transactions per block) and peak RSS / disk-growth telemetry over multi-hundred-block runs.
 2. **Direct native `Tx v3` (`DIP-PQ-0003`) Core fork comparison** once native witness serialization, `OP_CHECKPQSIG`, and weight accounting are prototyped in C++ alongside the legacy `v2` dual-signature path.
