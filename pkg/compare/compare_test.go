@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -307,11 +308,17 @@ func TestAuxPoWBudgetAndRegistryDistinction(t *testing.T) {
 }
 
 func TestConfigValidationRejectsBadInputs(t *testing.T) {
+	fixedV3Base := BlockHeaderBytes + TxCountCompactBytes + V3CoinbaseBaseBytes
+	maxAuxDefault := DIP0003MaxBaseBytes - fixedV3Base
+
 	badConfigs := []Config{
 		{Algorithm: pqc.AlgorithmID(0x99)},
 		{Algorithm: pqc.AlgMLDSA44, AdoptionPcts: []int{-1}},
 		{Algorithm: pqc.AlgMLDSA44, AdoptionPcts: []int{101}},
 		{Algorithm: pqc.AlgMLDSA44, AuxPoWBytes: -10},
+		{Algorithm: pqc.AlgMLDSA44, AuxPoWBytes: LegacyMaxBlockBytes},
+		{Algorithm: pqc.AlgMLDSA44, AuxPoWBytes: maxAuxDefault + 1},
+		{Algorithm: pqc.AlgMLDSA44, AuxPoWBytes: math.MaxInt},
 		{Algorithm: pqc.AlgMLDSA44, VerifyIterations: -1},
 		{Algorithm: pqc.AlgMLDSA44, WorkloadMix: []TxTemplate{{Name: "bad", Inputs: 0, Outputs: 1, Weight: 1}}},
 		{Algorithm: pqc.AlgMLDSA44, OverrideVerifyMs: &VerifyTimings{ECDSAVerifyMs: -0.1, PQVerifyMs: 0.1}},
@@ -321,6 +328,21 @@ func TestConfigValidationRejectsBadInputs(t *testing.T) {
 			t.Fatalf("case %d: expected validation error", i)
 		} else if i > 0 && !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("case %d: got %v, want ErrInvalidConfig", i, err)
+		}
+	}
+
+	// Exact upper bound succeeds with zero transactions and never exceeds 1,000,000 base bytes
+	edgeRep, err := Run(Config{
+		Algorithm:        pqc.AlgMLDSA44,
+		AuxPoWBytes:      maxAuxDefault,
+		OverrideVerifyMs: &VerifyTimings{ECDSAVerifyMs: 0.05, PQVerifyMs: 0.10},
+	})
+	if err != nil {
+		t.Fatalf("exact upper-bound auxpow_bytes %d failed: %v", maxAuxDefault, err)
+	}
+	for _, row := range edgeRep.Rows {
+		if row.TxPerBlock != 0 || row.BaseBytesPerBlock > LegacyMaxBlockBytes {
+			t.Fatalf("unexpected upper-bound row: %+v", row)
 		}
 	}
 }

@@ -350,6 +350,36 @@ func Run(cfg Config) (*Report, error) {
 	if auxBytes == 0 {
 		auxBytes = DefaultAuxPoWBytes
 	}
+	// Reject configurations where fixed block overhead + auxBytes alone exceeds either
+	// track's stripped base limit (or weight budget), using subtraction before adding
+	// user-supplied auxBytes to avoid signed integer overflow.
+	hasPositiveAdoption := false
+	for _, pct := range adoptions {
+		if pct > 0 {
+			hasPositiveAdoption = true
+			break
+		}
+	}
+	fixedBaseA := BlockHeaderBytes + TxCountCompactBytes + LegacyCoinbaseBytes
+	fixedBaseB := fixedBaseA
+	fixedWitB := 0
+	if hasPositiveAdoption {
+		fixedBaseB = BlockHeaderBytes + TxCountCompactBytes + V3CoinbaseBaseBytes
+		fixedWitB = V3CoinbaseWitBytes
+	}
+	maxAuxA := LegacyMaxBlockBytes - fixedBaseA
+	maxAuxB := DIP0003MaxBaseBytes - fixedBaseB
+	maxAuxWeightB := (DIP0003MaxBlockWeight-fixedWitB)/4 - fixedBaseB
+	maxAux := maxAuxA
+	if maxAuxB < maxAux {
+		maxAux = maxAuxB
+	}
+	if maxAuxWeightB < maxAux {
+		maxAux = maxAuxWeightB
+	}
+	if auxBytes > maxAux {
+		return nil, fmt.Errorf("%w: auxpow_bytes %d exceeds maximum %d permitted by block base/weight limits", ErrInvalidConfig, auxBytes, maxAux)
+	}
 
 	var timings VerifyTimings
 	if cfg.OverrideVerifyMs != nil {

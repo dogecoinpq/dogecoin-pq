@@ -34,6 +34,7 @@ func TestCompareL1CLIMarkdownAndJSON(t *testing.T) {
 		{"-n", "0"},
 		{"-alg", "unknown"},
 		{"-format", "csv"},
+		{"-alg", "mldsa44", "-n", "1", "-auxpow-bytes", "1000000", "-format", "json"},
 	} {
 		var out bytes.Buffer
 		if err := runCompareL1(bad, &out); err == nil {
