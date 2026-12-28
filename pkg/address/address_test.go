@@ -42,6 +42,15 @@ func TestEncodeDecodeP2PQH(t *testing.T) {
 			if _, err := DecodeP2PQH(string(bad)); err == nil {
 				t.Fatalf("expected checksum error for mutated address %q", string(bad))
 			}
+
+			// EncodeP2PQHHash must match EncodeP2PQH byte-for-byte.
+			hashAddr, err := EncodeP2PQHHash(net, alg, dec.PubKeyHash)
+			if err != nil {
+				t.Fatalf("EncodeP2PQHHash: %v", err)
+			}
+			if hashAddr != addr {
+				t.Fatalf("EncodeP2PQHHash=%q != EncodeP2PQH=%q", hashAddr, addr)
+			}
 		}
 	}
 }
