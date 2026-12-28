@@ -1,6 +1,7 @@
 package regtest
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +13,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 )
 
 func wireID(t *testing.T, id string) [32]byte {
@@ -201,7 +204,27 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
 
 	program, restore := prepareDual(t)
-	unsigned := migrationTemplate(wireID(t, funding), program, changeScript)
+	// Plan from the restored wallet while it is still locked. Cross-check
+	// the wire transaction against the independent legacy fixture builder.
+	var rows json.RawMessage
+	wallet.must(t, "listunspent", &rows, 1, 9999999, []string{source})
+	snapshot, err := json.Marshal(map[string]any{"chain": "regtest", "unspent": rows, "targets": []migration.Target{{Dual: hex.EncodeToString(program), Change: change, Keep: 10 * testCoin}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := migration.ReadInventory(bytes.NewReader(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := migration.PlanRegtest(inv, 1, testCoin)
+	if err != nil || len(plan.Batches) != 1 {
+		t.Fatalf("legacy planning failed: %v", err)
+	}
+	unsigned := plan.Batches[0].Unsigned
+	if unsigned != migrationTemplate(wireID(t, funding), program, changeScript) {
+		t.Fatal("unexpected migration template")
+	}
+	t.Log("automated preview matched the independent transaction template")
 	if old != "" {
 		expectWalletError(t, wallet, -13, "signrawtransaction", unsigned)
 		expectWalletError(t, wallet, -14, "walletpassphrase", rand.Text(), 60)

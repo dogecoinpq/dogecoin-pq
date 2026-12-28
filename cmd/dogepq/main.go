@@ -28,6 +28,8 @@ func main() {
 		cmdKeyGen(os.Args[2:])
 	case "decode-addr":
 		cmdDecodeAddr(os.Args[2:])
+	case "plan-regtest":
+		must(planRegtest(os.Args[2:], os.Stdin, os.Stdout))
 	case "migrate-commit":
 		cmdMigrateCommit(os.Args[2:])
 	case "migrate-verify":
@@ -59,6 +61,7 @@ func usage() {
 Usage:
   dogepq keygen         [-alg hybrid-mldsa44|mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq] [-show-private]
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
+  dogepq plan-regtest   -fee-koinu <per-batch> [-batch-size 1] [-expect <plan-id>] < inventory.json
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
   dogepq sign-message   -net rdq -addr <P2PQH> -message-file <file> -snapshot <backup> [-account 0] [-index 0] < binary-recovery-key
