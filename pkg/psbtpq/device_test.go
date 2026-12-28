@@ -130,7 +130,34 @@ func TestDeviceSigner(t *testing.T) {
 		other[OutpointID{TxID: tx.Inputs[0].PrevTxID}] = coin
 		reject(wire, net, other)
 	}
+	for _, inputs := range []bool{true, false} {
+		b := e.Clone()
+		if inputs {
+			for len(b.Inputs) <= DeviceMaxInputs {
+				b.Inputs = append(b.Inputs, b.Inputs[0])
+				b.tx.Inputs = append(b.tx.Inputs, b.tx.Inputs[0])
+			}
+		} else {
+			for len(b.Outputs) <= DeviceMaxOutputs {
+				b.Outputs = append(b.Outputs, OutputRecord{})
+				b.tx.Outputs = append(b.tx.Outputs, txv3.TxOut{ScriptPubKey: prev[0].ScriptPubKey})
+			}
+		}
+		raw, err := b.MarshalBinary()
+		check(err)
+		result, err := SignOnDevice(bytes.NewReader(raw), net, set, trusted, func(DeviceReview) bool { t.Fatal("oversized display"); return true })
+		if result != nil || !errors.Is(err, ErrBoundsExceeded) {
+			t.Fatal("row limit")
+		}
+	}
 	for _, edit := range []func(*Envelope){
+		func(b *Envelope) { b.tx.Inputs[0].ScriptSig = []byte{0x51} },
+		func(b *Envelope) {
+			// Account 41 owns valid internal change but spends no input here.
+			b.tx.Inputs = b.tx.Inputs[:1]
+			b.Inputs = b.Inputs[:1]
+			b.tx.Outputs[2].ValueKoinu = 60000000
+		},
 		func(b *Envelope) { b.Inputs[1].Origin = nil },
 		func(b *Envelope) { b.Inputs[0].Origin.MasterFingerprint[0] ^= 1 },
 		func(b *Envelope) { b.Inputs[0].Origin = b.Inputs[1].Origin },
