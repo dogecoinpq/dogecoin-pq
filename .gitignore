@@ -32,3 +32,6 @@ dogecoin.conf
 # Encrypted Regtest migration records
 *.dpqj
 .pending-*
+
+# External migration receipts
+*.dpqa

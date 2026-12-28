@@ -207,3 +207,41 @@ cannot establish freshness. Neither encryption nor a hash chain detects
 complete rollback without an independent head. Never automatically retry
 a payment or replace an existing signature. This local prototype assumes
 trusted directories and does not protect against compromise of the host.
+
+## External rollback checks
+
+Keep a second, dedicated 0700 directory on independently protected storage
+outside the journal and export directories. The tool checks directory
+separation. It cannot tell whether two paths share a snapshot or backup
+policy. Keep an independent copy of each acknowledged head as well.
+
+```sh
+dogepq journal-regtest -dir "$store" -anchor "$receipts" -expect "$plan" -head empty -append "$first" < "$journal_key_file"
+dogepq journal-regtest -dir "$store" -anchor "$receipts" -expect "$plan" -head anchored -append "$next" < "$journal_key_file"
+dogepq journal-regtest -dir "$store" -anchor "$receipts" -expect "$plan" -head anchored < "$journal_key_file"
+```
+
+Each successful append publishes a separate non-replacing, synced 32-byte
+receipt in sequence order. HKDF-SHA256 derives a per-plan MAC key from
+the journal key using the decoded plan ID as salt and the NUL-terminated
+ASCII info string `dogecoin-pq:journal-anchor-key:v1`. Each receipt is
+HMAC-SHA256 over `dogecoin-pq:journal-anchor:v1`, a zero byte, the big-endian
+uint32 sequence and the 32-byte journal head at that sequence. No wallet
+data is copied into the receipt directory.
+
+With `-head anchored`, reads, exports and appends require a nonempty journal
+and exact agreement for every receipt. A missing or extra tail, a divergent
+history of the same length and a corrupted receipt stop the operation.
+The legacy unanchored mode remains available and does not consult receipts.
+Do not switch to it to bypass a mismatch.
+
+There is no atomic commit across storage devices. A failure after journal
+publication can leave an unacknowledged suffix. Reconcile with trusted Core
+observations and independent records before proceeding. For an existing
+journal or interrupted receipt publication only, supply both directories
+and `-head "$independently_verified_latest_head"` without append or restore.
+The complete journal and all existing receipts must verify before the tool
+can add missing suffix receipts. Never trust a digest obtained solely by
+inspecting a suspect copy. Keep a single writer during enrollment and
+recovery. Rolling back both directories together still requires an independent
+head or a trusted monotonic service to detect.
