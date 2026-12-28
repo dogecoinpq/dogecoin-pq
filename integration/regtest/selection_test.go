@@ -22,6 +22,7 @@ type selectedPayment struct {
 	Unsigned     string `json:"unsigned_hex"`
 	Signed       string `json:"signed_hex"`
 	ChangeScript string `json:"change_script"`
+	ChangeVout   *int   `json:"change_vout"`
 	ChangeIndex  *int   `json:"change_index"`
 	Fee          int64  `json:"fee_koinu"`
 	Rate         int64  `json:"rate_koinu_per_kb"`
@@ -34,6 +35,12 @@ type selectedPayment struct {
 }
 
 type discoveredAccount struct {
+	BlocksRead *int `json:"blocks_read"`
+	Outputs    []struct {
+		Reserved bool
+		Owner    string `json:"reservation_id"`
+	}
+
 	Seen      [][]int `json:"seen_paths"`
 	Confirmed int64   `json:"confirmed_koinu"`
 	Available int64   `json:"available_koinu"`
@@ -70,7 +77,10 @@ func checkSelectedWire(t *testing.T, p selectedPayment, parent string, prev [2][
 			b = le.AppendUint32(b, 0xffffffff)
 		}
 		b = append(b, 3)
-		outs := append(slices.Clone(payments), paymentRequest{Script: p.ChangeScript, Amount: p.Change})
+		if p.ChangeVout == nil || *p.ChangeVout < 0 || *p.ChangeVout > len(payments) {
+			t.Fatal("invalid change position")
+		}
+		outs := slices.Insert(slices.Clone(payments), *p.ChangeVout, paymentRequest{Script: p.ChangeScript, Amount: p.Change})
 		for _, out := range outs {
 			script, err := hex.DecodeString(out.Script)
 			if err != nil || len(script) != 68 {
@@ -116,30 +126,32 @@ func checkSelectedWire(t *testing.T, p selectedPayment, parent string, prev [2][
 	return tx, second
 }
 
+func newSelectionWallet(t *testing.T, bin string, opts options, zeroDust bool) (*node, string) {
+	t.Helper()
+	plain := startNode(t, bin, opts)
+	pass := rand.Text()
+	encryptedBackup(t, plain, pass)
+	cfg := opts
+	cfg.restore = plain
+	cfg.zeroDust = zeroDust
+	w := startNode(t, bin, cfg)
+	w.must(t, "walletpassphrase", nil, pass, 300)
+	w.must(t, "initdualhd", nil)
+	return w, pass
+}
+
 func TestAutomaticDualPayment(t *testing.T) {
 	bin := os.Getenv("DOGECOIND_NATIVE_WALLET")
 	if bin == "" {
 		t.Skip("requires the wallet-enabled Regtest overlay")
 	}
 	old := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true})
-	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan"} {
+	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs"} {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
-	newHD := func(zeroDust bool) (*node, string) {
-		plain := startNode(t, bin, opts)
-		pass := rand.Text()
-		encryptedBackup(t, plain, pass)
-		cfg := opts
-		cfg.restore = plain
-		cfg.zeroDust = zeroDust
-		w := startNode(t, bin, cfg)
-		w.must(t, "walletpassphrase", nil, pass, 300)
-		w.must(t, "initdualhd", nil)
-		return w, pass
-	}
-	issuer, pass := newHD(true)
-	bob, _ := newHD(false)
+	issuer, pass := newSelectionWallet(t, bin, opts, true)
+	bob, _ := newSelectionWallet(t, bin, opts, false)
 	var src string
 	issuer.must(t, "getnewaddress", &src)
 	issuer.must(t, "backupwallet", nil, backupName)
@@ -170,6 +182,14 @@ func TestAutomaticDualPayment(t *testing.T) {
 	alice.must(t, "walletpassphrase", nil, pass, 300)
 	const total = migrated + 10*testCoin
 	d := discover(t, alice, 7, total, total)
+	checkReads := func(d discoveredAccount, want int) {
+		t.Helper()
+		if d.BlocksRead == nil || *d.BlocksRead != want {
+			t.Fatalf("expected %d new block reads", want)
+		}
+	}
+	checkReads(d, len(history))
+	checkReads(discover(t, alice, 7, total, total), 0)
 	if len(d.Seen) != 2 || !slices.Equal(d.Seen[0], []int{0, 257}) || !slices.Equal(d.Seen[1], []int{1, 0}) {
 		t.Fatal("wrong HD discovery")
 	}
@@ -189,9 +209,39 @@ func TestAutomaticDualPayment(t *testing.T) {
 	exact := []paymentRequest{{r1.Script, r1.ID, 10*testCoin - (single.Rate*(10+3907+77)+999)/1000}}
 	var noChange selectedPayment
 	alice.must(t, plan, &noChange, 7, exact, cap)
-	if noChange.ChangeIndex != nil || noChange.Change != 0 || noChange.Fee+exact[0].Amount != 10*testCoin || len(noChange.Inputs) != 1 {
+	if noChange.ChangeVout != nil || noChange.ChangeIndex != nil || noChange.Change != 0 || noChange.Fee+exact[0].Amount != 10*testCoin || len(noChange.Inputs) != 1 {
 		t.Fatal("exact payment produced change")
 	}
+	// No change output exists to serialize competing calls. Only the
+	// durable input hold can prevent returning two sets of signed bytes.
+	const release = "releasedualinputs"
+	start := make(chan struct{})
+	outcomes := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { <-start; outcomes <- alice.call(sign, nil, 7, exact, cap, noChange.ID) }()
+	}
+	close(start)
+	successes := 0
+	for i := 0; i < 2; i++ {
+		if err := <-outcomes; err == nil {
+			successes++
+		} else if e, ok := err.(*rpcError); !ok || e.Code != -8 {
+			t.Fatalf("unexpected signing result: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatal("competing exact-payment signatures")
+	}
+	held := discover(t, alice, 7, total, migrated)
+	if len(held.Outputs) != 2 || !held.Outputs[1].Reserved || held.Outputs[1].Owner != noChange.ID {
+		t.Fatal("missing exact payment hold")
+	}
+	expectWalletError(t, alice, -8, release, noChange.ID, false)
+	expectWalletError(t, alice, -8, release, strings.Repeat("0", 64), true)
+	alice.must(t, release, nil, noChange.ID, true)
+	expectWalletError(t, alice, -8, release, noChange.ID, true)
+	expectWalletError(t, alice, -8, sign, 7, exact, cap, noChange.ID)
+	checkReads(discover(t, alice, 7, total, total), 0)
 	// Even with every dust threshold at zero, a remainder equal to the
 	// estimated two-output fee must not create an unreserved zero output.
 	boundary := []paymentRequest{{r1.Script, r1.ID, 10*testCoin - single.Fee}}
@@ -216,11 +266,37 @@ func TestAutomaticDualPayment(t *testing.T) {
 	alice.must(t, "lockunspent", nil, true, coins)
 	var signed selectedPayment
 	alice.must(t, sign, &signed, 7, requests, cap, strings.ToUpper(p.ID))
-	if signed.ID != p.ID || signed.Unsigned != p.Unsigned {
+	if signed.ID != p.ID || signed.Unsigned != p.Unsigned || signed.ChangeVout == nil || p.ChangeVout == nil || *signed.ChangeVout != *p.ChangeVout {
 		t.Fatal("signed a different plan")
 	}
 	raw, pos := checkSelectedWire(t, signed, parent, prev, requests)
 	expectWalletError(t, alice, -8, sign, 7, requests, cap, p.ID)
+	held = discover(t, alice, 7, total, 0)
+	if len(held.Outputs) != 2 {
+		t.Fatal("missing held inputs")
+	}
+	for _, out := range held.Outputs {
+		if !out.Reserved || out.Owner != p.ID {
+			t.Fatal("partial reservation")
+		}
+	}
+	checkRange(t, alice, []int{7, 0, 257}, 1, migrated, 0, parent, 257, false, false)
+	expectWalletError(t, alice, -8, "signdualpayment", parent, 0, []int{7, 0, 257}, r1.Script, r1.ID, migrated, testCoin)
+	alice.must(t, "backupwallet", nil, backupName)
+	saved := opts
+	saved.restore = alice
+	saved.savedBackup = true
+	clone := startNode(t, bin, saved)
+	transfer(t, alice, clone, history)
+	expectWalletError(t, clone, -13, release, p.ID, true)
+	clone.must(t, "walletpassphrase", nil, pass, 300)
+	discover(t, clone, 7, total, 0)
+	clone.must(t, release, nil, p.ID, true)
+	var replacement selectedPayment
+	clone.must(t, plan, &replacement, 7, requests, cap)
+	if replacement.ChangeIndex == nil || *replacement.ChangeIndex != 2 || replacement.ID == p.ID {
+		t.Fatal("released change was reused")
+	}
 	bad := bytes.Clone(raw)
 	bad[pos] ^= 1
 	rejectSpend(t, alice, bad, "bad-pq-signature")
@@ -232,12 +308,19 @@ func TestAutomaticDualPayment(t *testing.T) {
 	}
 	var id string
 	alice.must(t, "sendrawtransaction", &id, signed.Signed)
+	expectWalletError(t, alice, -8, release, p.ID, true)
 	discover(t, alice, 7, total, 0)
 	mined := mineBlocks(t, alice, 1, 1)
 	transfer(t, alice, bob, mined)
 	transfer(t, alice, stock, mined)
-	checkCoin(t, stock, id, 1, r2.checked(t), 2)
+	secondOutput := 1
+	if *p.ChangeVout <= 1 {
+		secondOutput++
+	}
+	checkCoin(t, stock, id, secondOutput, r2.checked(t), 2)
 	after := discover(t, alice, 7, p.Change, p.Change)
+	checkReads(after, 1)
+	expectWalletError(t, alice, -8, release, p.ID, true)
 	if len(after.Seen) != 3 {
 		t.Fatal("spent path history lost")
 	}
@@ -246,8 +329,134 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Fatal("missed last recipient")
 	}
 	alice.must(t, "invalidateblock", nil, mined[0])
-	discover(t, alice, 7, total, 0)
+	checkReads(discover(t, alice, 7, total, 0), 0)
 	alice.must(t, "reconsiderblock", nil, mined[0])
-	discover(t, alice, 7, p.Change, p.Change)
+	checkReads(discover(t, alice, 7, p.Change, p.Change), 1)
+	// Switch to a different block at the same height between calls.
+	bob.must(t, "invalidateblock", nil, mined[0])
+	alternate := mineBlocks(t, clone, 1, 1)
+	transfer(t, clone, bob, alternate)
+	checkReads(discover(t, bob, 41, 0, 0), 1)
 	t.Logf("restored sparse HD account, verified two dual inputs, two payments and change; %d bytes <= %d, %d koinu fee; stock block and reorg confirmed", len(raw), p.Limit, p.Fee)
+}
+
+func TestUpperBoundPaymentRelay(t *testing.T) {
+	bin := os.Getenv("DOGECOIND_NATIVE_WALLET")
+	if bin == "" || os.Getenv("DOGECOIND") == "" {
+		t.Skip("requires stock and wallet-enabled Regtest nodes")
+	}
+	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true, listen: true}
+	a, _ := newSelectionWallet(t, bin, opts, false)
+	b, _ := newSelectionWallet(t, bin, opts, false)
+	var src, change string
+	a.must(t, "getnewaddress", &src)
+	a.must(t, "getrawchangeaddress", &change)
+	var blocks []string
+	a.must(t, "generatetoaddress", &blocks, 1, src, 1000000, 0)
+	var block struct{ Tx []string }
+	a.must(t, "getblock", &block, blocks[0], 1)
+	blocks = append(blocks, mineBlocks(t, a, 18, 0)...)
+	blocks = append(blocks, mineBlocks(t, a, 42, 1)...)
+	le := binary.LittleEndian
+	id := wireID(t, block.Tx[0])
+	raw := append(le.AppendUint32(nil, 2), 1)
+	raw = append(raw, id[:]...)
+	raw = le.AppendUint32(raw, 0)
+	raw = le.AppendUint32(append(raw, 0), 0xffffffff)
+	raw = append(raw, 10)
+	var req []paymentRequest
+	for i, amount := range []uint64{30, 24, 25, 25, 25, 25, 25, 25, 21} {
+		r := paymentTarget(t, a, []int{23, 0, i * 250})
+		raw = append(le.AppendUint64(raw, amount*testCoin), 68)
+		raw = append(raw, r.checked(t)...)
+		dest := paymentTarget(t, b, []int{19, 0, i})
+		req = append(req, paymentRequest{dest.Script, dest.ID, 24 * testCoin})
+	}
+	raw = append(le.AppendUint64(raw, uint64(fixtureAmount-226*testCoin)), 25)
+	raw = append(raw, ownedScript(t, a, change)...)
+	raw = le.AppendUint32(raw, 0)
+	var funding string
+	a.must(t, "sendrawtransaction", &funding, signLegacy(t, a, hex.EncodeToString(raw)))
+	blocks = append(blocks, mineBlocks(t, a, 1, 1)...)
+	const preview, sign = "plandualpayment", "signdualplan"
+	const limit = testCoin
+	expectWalletError(t, a, -8, preview, 23, req, limit)
+	req = req[:8]
+	req[0].Amount += 13 * testCoin
+	expectWalletError(t, a, -8, preview, 23, req, limit)
+	req[0].Amount -= 13 * testCoin
+	var plan selectedPayment
+	a.must(t, preview, &plan, 23, req, limit)
+	if len(plan.Inputs) != 8 || plan.ChangeIndex == nil || *plan.ChangeIndex != 0 || plan.Limit != 10+8*3907+9*77 {
+		t.Fatal("wrong maximum shape")
+	}
+	// Largest-first would include 30 DOGE and create change. Select
+	// 24+21 or 25+24+21 and fit the exact fee with no change instead.
+	for n, amount := range map[int]int64{2: 45, 3: 70} {
+		fee := (plan.Rate*int64(10+3907*n+77) + 999) / 1000
+		recipient := req[0]
+		recipient.Amount = amount*testCoin - fee
+		var exact selectedPayment
+		a.must(t, preview, &exact, 23, []paymentRequest{recipient}, fee)
+		if len(exact.Inputs) != n || exact.ChangeVout != nil || exact.Fee != fee || exact.Inputs[0].Vout == 0 {
+			t.Fatal("missed non-prefix exact match")
+		}
+	}
+	blocks = append(blocks, mineBlocks(t, a, 1, 1)...)
+	expectWalletError(t, a, -8, sign, 23, req, limit, plan.ID)
+	a.must(t, preview, &plan, 23, req, limit)
+	var signed selectedPayment
+	a.must(t, sign, &signed, 23, req, limit, plan.ID)
+	if signed.ChangeVout == nil || *signed.ChangeVout < 0 || *signed.ChangeVout > 8 {
+		t.Fatal("wrong change index")
+	}
+	discover(t, a, 23, 225*testCoin, 30*testCoin)
+	tx, err := hex.DecodeString(signed.Signed)
+	if err != nil || len(tx) > plan.Limit || tx[4] != 8 {
+		t.Fatal("wrong input count or size")
+	}
+	off := 5
+	var proof int
+	for i := 0; i < 8; i++ {
+		off += 36
+		if tx[off] != 253 {
+			t.Fatal("bad input framing")
+		}
+		proof = off + 3
+		off = proof + int(le.Uint16(tx[off+1:])) + 4
+	}
+	if tx[off] != 9 {
+		t.Fatal("wrong output count")
+	}
+	tx[proof+150] ^= 1
+	rejectSpend(t, a, tx, "bad-pq-signature")
+	tx[proof+150] ^= 1
+	tx[off+10] ^= 1
+	rejectSpend(t, a, tx, "bad-pq-shape")
+	stock := startNode(t, os.Getenv("DOGECOIND"), options{listen: true})
+	tip := blocks[len(blocks)-1]
+	stock.must(t, "addnode", nil, a.peer, "onetry")
+	awaitTip(t, stock, tip)
+	b.must(t, "addnode", nil, stock.peer, "onetry")
+	awaitTip(t, b, tip)
+	var child string
+	a.must(t, "sendrawtransaction", &child, signed.Signed)
+	awaitNode(t, "three mempools", func() bool { return inPool(t, a, child) && inPool(t, stock, child) && inPool(t, b, child) })
+	mined := mineBlocks(t, b, 1, 1)[0]
+	awaitTip(t, stock, mined)
+	awaitTip(t, a, mined)
+	for _, n := range []*node{a, stock, b} {
+		if inPool(t, n, child) {
+			t.Fatal("stale pool")
+		}
+		var out struct{ Confirmations int }
+		n.must(t, "gettxout", &out, child, *signed.ChangeVout, false)
+		if out.Confirmations != 1 {
+			t.Fatal("missing change")
+		}
+	}
+	t.Logf("three mempools and reverse AuxPoW relay confirmed change at output %d", *signed.ChangeVout)
+	discover(t, b, 19, 192*testCoin, 192*testCoin)
+	discover(t, a, 23, 30*testCoin+plan.Change, 30*testCoin+plan.Change)
+	t.Logf("8 inputs + 8 recipients + change confirmed; %d of %d bytes, fee %d koinu; ninth recipient, ninth required input, stale tip, bad last proof and mixed output refused", len(tx), plan.Limit, plan.Fee)
 }

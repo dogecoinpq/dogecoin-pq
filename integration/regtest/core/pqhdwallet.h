@@ -146,6 +146,7 @@ static UniValue GetDualBalance(const JSONRPCRequest& request)
     size_t entries = 0;
     uint64_t budget = 32 * 1024 * 1024;
     LOCK2(pwalletMain->cs_wallet, mempool.cs);
+    InputDB reservations;
     for (; cursor->Valid(); cursor->Next()) {
         if (++entries > 100000 || cursor->GetValueSize() > budget)
             throw JSONRPCError(RPC_WALLET_ERROR, "Regtest UTXO scan limit exceeded");
@@ -170,13 +171,16 @@ static UniValue GetDualBalance(const JSONRPCRequest& request)
             const bool locked = pwalletMain->IsLockedCoin(id, i);
             const bool pending = !live.IsAvailable(i);
             confirmed += prev.nValue;
-            if (!locked && !pending) available += prev.nValue;
+            uint256 owner;
+            const bool reserved = reservations.Held(COutPoint(id, i), owner);
+            if (!locked && !pending && !reserved) available += prev.nValue;
             UniValue row(UniValue::VOBJ);
             row.pushKV("txid", id.GetHex());
             row.pushKV("vout", int64_t(i));
             row.pushKV("index", int64_t(match->second));
             row.pushKV("value_koinu", prev.nValue);
             row.pushKV("locked", locked);
+            row.pushKV("reserved", reserved);
             row.pushKV("pending_spend", pending);
             rows.push_back(row);
         }

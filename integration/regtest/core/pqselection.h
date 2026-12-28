@@ -21,9 +21,26 @@ struct OwnedCoin
     HDPosition path;
 };
 
+// A single process-local cache. Only public scripts and matching confirmed
+// transactions survive a call. Access and replacement require cs_wallet.
+struct HDHistory
+{
+    struct Block
+    {
+        uint256 hash;
+        uint64_t cumulativeBytes;
+        std::vector<CTransactionRef> matches;
+    };
+    CScript first;
+    uint32_t account;
+    std::map<Bytes, HDPosition> scripts;
+    std::vector<Block> blocks;
+};
+
 struct AccountView
 {
-    std::map<Bytes, HDPosition> scripts;
+    std::shared_ptr<HDHistory> history;
+    unsigned int blocksRead = 0;
     std::set<std::pair<uint32_t, uint32_t>> seen;
     std::vector<OwnedCoin> coins;
     CAmount confirmed = 0, available = 0;
@@ -35,16 +52,27 @@ struct AccountView
         // Do not hold cs_main while deriving. No private material is cached.
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         const CKeyingMaterial profile = LoadProfile();
+        const CScript first = DualKey(profile, account, 0, 0).Script();
+        static std::shared_ptr<HDHistory> last;
+        if (last && last->account == account && last->first == first) {
+            history = last;
+            return;
+        }
+        history = std::make_shared<HDHistory>();
+        history->first = first;
+        history->account = account;
         for (uint32_t branch = 0; branch < 2; ++branch) {
             for (uint32_t i = 0; i < 2048; ++i) {
                 const CScript script = DualKey(profile, account, branch, i).Script();
-                WalletCheck(scripts.emplace(ToByteVector(script), HDPosition{branch, i}).second);
+                WalletCheck(history->scripts.emplace(ToByteVector(script), HDPosition{branch, i}).second);
             }
         }
+        last = history;
     }
 
-    void Observe(const CTransaction& tx, bool inPool)
+    void Observe(const CTransaction& tx, bool inPool, InputDB& reservations)
     {
+        const auto& scripts = history->scripts;
         CCoins chain, live;
         bool loaded = false;
         for (unsigned int n = 0; n < tx.vout.size(); ++n) {
@@ -68,7 +96,9 @@ struct AccountView
             const bool locked = pwalletMain->IsLockedCoin(tx.GetHash(), n);
             const bool pending = !live.IsAvailable(n);
             confirmed += prev.nValue;
-            if (!locked && !pending) {
+            uint256 owner;
+            const bool reserved = reservations.Held(COutPoint(tx.GetHash(), n), owner);
+            if (!locked && !pending && !reserved) {
                 available += prev.nValue;
                 coins.push_back({COutPoint(tx.GetHash(), n), prev, path});
             }
@@ -79,6 +109,8 @@ struct AccountView
             row.pushKV("index", int64_t(path.index));
             row.pushKV("value_koinu", prev.nValue);
             row.pushKV("locked", locked);
+            row.pushKV("reserved", reserved);
+            if (reserved) row.pushKV("reservation_id", HexStr(owner));
             row.pushKV("pending_spend", pending);
             rows.push_back(row);
         }
@@ -92,15 +124,34 @@ struct AccountView
         RequireCustody();
         WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096 && mempool.size() <= 4096);
         tip = chainActive.Tip()->GetBlockHash();
-        uint64_t used = 0;
-        // Bound this disposable-chain experiment and fail on missing blocks.
-        for (int height = 1; height <= chainActive.Height(); ++height) {
+        // Entry i represents height i+1. Roll back to the common ancestor
+        // even for equal-height forks. Publish only complete block entries.
+        auto& blocks = history->blocks;
+        while (!blocks.empty() && (blocks.size() > size_t(chainActive.Height()) ||
+               blocks.back().hash != chainActive[blocks.size()]->GetBlockHash()))
+            blocks.pop_back();
+        uint64_t used = blocks.empty() ? 0 : blocks.back().cumulativeBytes;
+        for (int h = int(blocks.size()) + 1; h <= chainActive.Height(); ++h) {
             CBlock block;
-            WalletCheck(ReadBlockFromDisk(block, chainActive[height], Params().GetConsensus(height)));
+            WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
             used += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
             WalletCheck(used <= 64 * 1024 * 1024);
-            for (const auto& tx : block.vtx) Observe(*tx, false);
+            HDHistory::Block entry{chainActive[h]->GetBlockHash(), used, {}};
+            for (const auto& tx : block.vtx) {
+                for (const auto& out : tx->vout) {
+                    if (out.scriptPubKey.size() == 68 && history->scripts.count(ToByteVector(out.scriptPubKey))) {
+                        entry.matches.push_back(tx);
+                        break;
+                    }
+                }
+            }
+            blocks.push_back(std::move(entry));
+            ++blocksRead;
         }
+        // Never cache availability, wallet locks, reservations or the mempool.
+        InputDB reservations;
+        for (const auto& block : blocks)
+            for (const auto& tx : block.matches) Observe(*tx, false, reservations);
         std::vector<uint256> pending;
         mempool.queryHashes(pending);
         for (const auto& id : pending) {
@@ -108,7 +159,7 @@ struct AccountView
             WalletCheck(bool(tx));
             used += ::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION);
             WalletCheck(used <= 64 * 1024 * 1024);
-            Observe(*tx, true);
+            Observe(*tx, true, reservations);
         }
         RequireCustody();
     }
@@ -133,6 +184,7 @@ static UniValue DiscoverDualHD(const JSONRPCRequest& request)
     }
     result.pushKV("account", int64_t(account));
     result.pushKV("bestblock", view.tip.GetHex());
+    result.pushKV("blocks_read", int64_t(view.blocksRead));
     result.pushKV("seen_paths", paths);
     result.pushKV("confirmed_koinu", view.confirmed);
     result.pushKV("available_koinu", view.available);
@@ -141,29 +193,94 @@ static UniValue DiscoverDualHD(const JSONRPCRequest& request)
 }
 
 // A successful signature can leave the process before the transaction is
-// broadcast. Remember the change path before returning signed bytes.
-class ChangeDB : public CWalletDB
+// broadcast. Commit all input holds and any change path together.
+class PlanDB : public InputDB
 {
-    uint32_t account;
-    std::pair<std::string, uint64_t> Key(uint32_t index) const
+    static std::pair<std::string, uint64_t> Key(uint32_t account, uint32_t index)
     {
         return std::make_pair(std::string("pqchange1"), (uint64_t(account) << 32) | index);
     }
 public:
-    explicit ChangeDB(uint32_t a) : CWalletDB(pwalletMain->strWalletFile), account(a) {}
-    uint32_t Next(const AccountView& view)
+    uint32_t Next(uint32_t account, const AccountView& view)
     {
         for (uint32_t i = 0; i < 2048; ++i)
-            if (!view.seen.count({1, i}) && !Exists(Key(i))) return i;
+            if (!view.seen.count({1, i}) && !Present(Key(account, i))) return i;
         throw JSONRPCError(RPC_WALLET_ERROR, "Change branch exhausted");
     }
-    void Reserve(uint32_t index, const uint256& plan)
+    uint256 Revision()
+    {
+        uint256 last;
+        const std::string key("pqlastplan1");
+        if (Present(key)) WalletCheck(Read(key, last));
+        return last;
+    }
+
+    void Reserve(uint32_t account, const std::vector<OwnedCoin>& inputs, uint32_t index, const uint256& plan)
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        WalletCheck(activeTxn && Write(Key(index), plan, false) && TxnCommit());
+        WalletCheck(activeTxn != nullptr);
+        std::vector<COutPoint> points;
+        for (const auto& coin : inputs) {
+            WalletCheck(Write(InputKey(coin.point), plan, false));
+            points.push_back(coin.point);
+        }
+        if (index < 2048) WalletCheck(Write(Key(account, index), plan, false));
+        WalletCheck(Write(std::make_pair(std::string("pqplan1"), plan), points, false) &&
+                    Write(std::string("pqlastplan1"), plan) && TxnCommit());
+        IncrementUpdateCounter();
+    }
+
+    struct InputList
+    {
+        std::vector<COutPoint> points;
+        template <typename Stream> void Unserialize(Stream& stream)
+        {
+            const uint64_t n = ReadCompactSize(stream);
+            if (!n || n > MAX_DUAL_INPUTS || stream.size() != 36*n)
+                throw std::ios_base::failure("Invalid reservation size");
+            points.resize(n);
+            for (auto& point : points) stream >> point;
+        }
+    };
+
+    void Release(const uint256& plan)
+    {
+        const auto key = std::make_pair(std::string("pqplan1"), plan);
+        InputList list;
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn != nullptr);
+        PlanCheck(Present(key), "Unknown input reservation");
+        WalletCheck(Read(key, list));
+        for (const auto& point : list.points) {
+            uint256 owner;
+            CCoins coins;
+            WalletCheck(Held(point, owner) && owner == plan);
+            PlanCheck(pcoinsTip->GetCoins(point.hash, coins), "Input no longer confirmed");
+            mempool.pruneSpent(point.hash, coins);
+            PlanCheck(coins.IsAvailable(point.n), "Input spent or pending");
+            WalletCheck(Erase(InputKey(point)));
+        }
+        // Never recycle a revealed change script or rewind the revision.
+        WalletCheck(Erase(key) && TxnCommit());
         IncrementUpdateCounter();
     }
 };
+
+static UniValue ReleaseInputs(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 2, "releasedualinputs plan_id acknowledge_signed_tx_remains_valid");
+    PlanCheck(request.params[0].isStr() && request.params[1].isBool() && request.params[1].get_bool(),
+              "Acknowledge that signed bytes remain valid");
+    const std::string id = request.params[0].get_str();
+    PlanCheck(id.size() == 64 && IsHex(id), "Invalid reservation ID");
+    LOCK(cs_main);
+    LOCK(pwalletMain->cs_wallet);
+    LOCK(cs_nWalletUnlockTime);
+    LOCK(mempool.cs);
+    RequireCustody();
+    PlanDB().Release(uint256(ParseHex(id)));
+    return UniValue(true);
+}
 
 struct DualPlan
 {
@@ -171,7 +288,7 @@ struct DualPlan
     std::vector<OwnedCoin> inputs;
     CAmount target = 0, fee = 0, change = 0, rate = 0, limit = 0;
     uint32_t changeIndex = 2048;
-    unsigned int maxBytes = 0;
+    unsigned int maxBytes = 0, changeOutput = 0;
 
     DualPlan(const UniValue& recipients, const UniValue& cap)
     {
@@ -214,20 +331,86 @@ struct DualPlan
                remainder - withChange >= std::max(CWallet::discardThreshold, nDustLimit);
     }
 
-    bool Fits(CAmount sum, unsigned int n) const
+    // Use a private, reproducible position so a preview and its signature
+    // agree without exposing a fixed change slot or storing a preview nonce.
+    unsigned int Position(const CKeyingMaterial& profile, uint32_t account) const
     {
-        if (sum < target) return false;
-        const CAmount remainder = sum-target;
-        const CAmount withChange = Estimate(n, tx.vout.size()+1);
-        if (MakeChange(remainder, withChange))
-            return withChange <= limit;
-        return remainder >= Estimate(n, tx.vout.size()) && remainder <= limit;
+        static const unsigned char tag[] = "dogecoin-pq:regtest:change-position:v1";
+        CDataStream s(SER_NETWORK, PROTOCOL_VERSION);
+        s.write(reinterpret_cast<const char*>(tag), sizeof(tag));
+        s << account << changeIndex << tx;
+        CKeyingMaterial mac(32);
+        size_t len = 0;
+        WalletCheck(EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, profile.data(), profile.size(),
+                              reinterpret_cast<const unsigned char*>(s.data()), s.size(),
+                              mac.data(), mac.size(), &len) && len == mac.size());
+        return ReadBE32(mac.data()) % (tx.vout.size()+1);
+    }
+
+    // Minimize the fee actually charged (including any discarded remainder),
+    // then prefer fewer inputs and smaller change. Keep the first exact tie.
+    void Choose(const std::vector<OwnedCoin>& coins)
+    {
+        std::vector<size_t> best, candidate;
+        auto consider = [&](CAmount sum) {
+            if (sum < target) return;
+            const auto n = candidate.size();
+            const CAmount rest = sum-target;
+            const CAmount extra = Estimate(n, tx.vout.size()+1);
+            const CAmount cost = MakeChange(rest, extra) ? extra : rest;
+            if (cost > limit || cost < Estimate(n, tx.vout.size())) return;
+            const CAmount back = rest-cost;
+            if (!best.empty() && std::make_tuple(cost, n, back) >=
+                                 std::make_tuple(fee, best.size(), change)) return;
+            best = candidate;
+            fee = cost;
+            change = back;
+        };
+        for (size_t i = 0; i < coins.size(); ++i) {
+            candidate = {i};
+            consider(coins[i].prev.nValue);
+        }
+        // For each first coin, check the two breakpoints for the second:
+        // the cheapest no-change pair and the smallest viable change pair.
+        const CAmount dust = std::max<CAmount>(1, std::max(CWallet::discardThreshold, nDustLimit));
+        for (size_t i = 0; i+1 < coins.size(); ++i) {
+            for (bool withChange : {false, true}) {
+                const CAmount base = Estimate(2, tx.vout.size()+int(withChange));
+                const CAmount minimum = withChange ? dust : 0;
+                if (base > limit || base > MAX_MONEY-target || minimum > MAX_MONEY-target-base) continue;
+                const CAmount need = target+base+minimum-coins[i].prev.nValue;
+                const auto begin = coins.begin()+i+1;
+                const auto end = std::partition_point(begin, coins.end(),
+                    [need](const OwnedCoin& c) { return c.prev.nValue >= need; });
+                if (end == begin) continue;
+                candidate = {i, size_t(end-coins.begin()-1)};
+                consider(coins[i].prev.nValue + (end-1)->prev.nValue);
+            }
+        }
+        // Bound the higher-order search regardless of wallet size. Includes
+        // every largest-first prefix; no claim of global optimality.
+        candidate.clear();
+        const size_t width = std::min<size_t>(16, coins.size());
+        auto visit = [&](auto&& self, size_t start, CAmount sum) -> void {
+            for (size_t i = start; i < width; ++i) {
+                const CAmount next = sum + coins[i].prev.nValue;
+                candidate.push_back(i);
+                if (candidate.size() >= 3) consider(next);
+                if (candidate.size() < MAX_DUAL_INPUTS &&
+                    (best.empty() || Estimate(candidate.size()+1, tx.vout.size()) <= fee))
+                    self(self, i+1, next);
+                candidate.pop_back();
+            }
+        };
+        visit(visit, 0, 0);
+        PlanCheck(!best.empty(), "Insufficient available funds or fee budget");
+        for (const auto i : best) inputs.push_back(coins[i]);
     }
 
     void Select(AccountView& view, uint32_t account)
     {
         for (const CTxOut& out : tx.vout)
-            PlanCheck(!view.scripts.count(ToByteVector(out.scriptPubKey)), "Use a different recipient account");
+            PlanCheck(!view.history->scripts.count(ToByteVector(out.scriptPubKey)), "Use a different recipient account");
         const int64_t poolMB = GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE);
         WalletCheck(poolMB > 0 && uint64_t(poolMB) <= SIZE_MAX/1000000);
         rate = std::max({CWallet::minTxFee.GetFeePerK(), minRelayTxFeeRate.GetFeePerK(),
@@ -237,42 +420,24 @@ struct DualPlan
             if (a.prev.nValue != b.prev.nValue) return a.prev.nValue > b.prev.nValue;
             return a.point < b.point;
         });
-        // Prefer the smallest sufficient single coin. Otherwise take a
-        // deterministic largest-first prefix, with a hard input budget.
-        CAmount sum = 0;
-        for (auto it = view.coins.rbegin(); it != view.coins.rend(); ++it) {
-            if (!Fits(it->prev.nValue, 1)) continue;
-            inputs.push_back(*it);
-            sum = it->prev.nValue;
-            break;
-        }
-        if (inputs.empty()) {
-            for (const auto& coin : view.coins) {
-                if (inputs.size() == MAX_DUAL_INPUTS) break;
-                inputs.push_back(coin);
-                sum += coin.prev.nValue;
-                if (Fits(sum, inputs.size())) break;
-            }
-        }
-        PlanCheck(!inputs.empty() && Fits(sum, inputs.size()), "Insufficient available funds or fee budget");
+        Choose(view.coins);
         for (const auto& coin : inputs) tx.vin.emplace_back(coin.point);
-        const CAmount withChange = Estimate(inputs.size(), tx.vout.size()+1);
-        if (MakeChange(sum-target, withChange)) {
-            change = sum-target-withChange;
-            changeIndex = ChangeDB(account).Next(view);
-            const auto script = DualKey(LoadProfile(), account, 1, changeIndex).Script();
-            tx.vout.emplace_back(change, script);
+        if (change) {
+            changeIndex = PlanDB().Next(account, view);
+            const CKeyingMaterial profile = LoadProfile();
+            const auto script = DualKey(profile, account, 1, changeIndex).Script();
+            changeOutput = Position(profile, account);
+            tx.vout.insert(tx.vout.begin()+changeOutput, CTxOut(change, script));
         }
-        fee = sum-target-change;
         maxBytes = Bound(inputs.size(), tx.vout.size());
         WalletCheck(fee >= CWallet::GetRequiredFee(tx, maxBytes) && fee <= limit);
     }
 
     uint256 ID(const uint256& tip, uint32_t account) const
     {
-        static const unsigned char domain[] = "dogecoin-pq:regtest:dual-plan:v1";
+        static const unsigned char domain[] = "dogecoin-pq:regtest:dual-plan:v2";
         CDataStream s(SER_NETWORK, PROTOCOL_VERSION);
-        s << tip << account << rate << limit << changeIndex << tx;
+        s << tip << account << PlanDB().Revision() << rate << limit << changeIndex << tx;
         for (const auto& coin : inputs) s << coin.prev << coin.path.branch << coin.path.index;
         uint256 hash;
         CSHA256().Write(domain, sizeof(domain)).Write(reinterpret_cast<const unsigned char*>(s.data()), s.size()).Finalize(hash.begin());
@@ -313,7 +478,8 @@ static UniValue PlanPayment(const JSONRPCRequest& request, bool sign)
     result.pushKV("payment_koinu", plan.target);
     if (plan.change) {
         result.pushKV("change_index", int64_t(plan.changeIndex));
-        result.pushKV("change_script", HexStr(plan.tx.vout.back().scriptPubKey));
+        result.pushKV("change_vout", int64_t(plan.changeOutput));
+        result.pushKV("change_script", HexStr(plan.tx.vout[plan.changeOutput].scriptPubKey));
     }
     UniValue rows(UniValue::VARR);
     for (const auto& coin : plan.inputs) {
@@ -336,7 +502,7 @@ static UniValue PlanPayment(const JSONRPCRequest& request, bool sign)
     const std::string hex = EncodeHexTx(plan.tx);
     WalletCheck(hex.size()/2 <= plan.maxBytes);
     RequireCustody();
-    if (plan.change) ChangeDB(account).Reserve(plan.changeIndex, id);
+    PlanDB().Reserve(account, plan.inputs, plan.changeIndex, id);
     result.pushKV("signed_hex", hex);
     return result;
 }
@@ -348,6 +514,7 @@ static void RegisterSelection(CRPCTable& table)
 {
     if (!HDEnabled() || !MultiEnabled()) return;
     static const CRPCCommand commands[] = {
+        {"regtest", "releasedualinputs", &ReleaseInputs, false, {"plan_id","acknowledge_signed_tx_remains_valid"}},
         {"regtest", "discoverdualhd", &DiscoverDualHD, true, {"account"}},
         {"regtest", "plandualpayment", &PreviewPayment, false, {"account","recipients","max_fee_koinu"}},
         {"regtest", "signdualplan", &SignPayment, false, {"account","recipients","max_fee_koinu","plan_id"}}
