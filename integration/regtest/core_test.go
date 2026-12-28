@@ -19,6 +19,7 @@ import (
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/audit"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
 )
@@ -308,6 +309,32 @@ func checkWire(t *testing.T, n *node) {
 			t.Fatal("stock wallet unexpectedly accepts a draft address")
 		}
 	}
+	// Compare against the exact same checksum-valid synthetic legacy destinations.
+	dest, err := address.EncodeP2PQH(address.Regtest, kp.Algorithm, kp.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		legacy   string
+		accepted bool
+	}{
+		{"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z", false},
+		{"9rSHsR8xxKEkKW8Tbv3SGBdiwnQGWZ4bdM", false},
+		{"nUCBUJGBZjQUjwpLq6MSPbQKDgr7DPLQiL", false},
+		{"mfWyW5fc9NUj75YAnFgoRLrjxgLDn2MMth", true},
+		{"2MsFFCK16VhsCcvPXruztdzzcTZEQCbNKjJ", true},
+	} {
+		var info struct{ IsValid bool }
+		n.must(t, "validateaddress", &info, tc.legacy)
+		_, err := migration.BuildCommitment(migration.Intent{
+			LegacyAddress: tc.legacy, DestPQAddress: dest,
+			UTXO: migration.UTXORef{TxID: fmt.Sprintf("%064x", 1)}, SaltHex: fmt.Sprintf("%064x", 2),
+		})
+		if info.IsValid != tc.accepted || (err == nil) != info.IsValid {
+			t.Fatalf("legacy %s, Regtest Core accepts=%v, migration error=%v", tc.legacy, info.IsValid, err)
+		}
+	}
+	t.Log("five legacy P2PKH/P2SH version checks agree with stock Regtest")
 	t.Log("stock Core accepts legacy Regtest P2PKH and rejects dq, tdq and rdq P2PQH")
 	h, err := address.PubKeyHash(kp.Algorithm, kp.PublicKey)
 	if err != nil {
