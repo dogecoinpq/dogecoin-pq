@@ -35,3 +35,4 @@ export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
 go test -race -count=1 -timeout=5m -v ./integration/regtest
+DOGEPQ_CPP_CHECKSIGPQ=1 go test -race -count=1 -v -run '^TestCppOpenSSLCheckSigPQ' ./pkg/checksigpq
