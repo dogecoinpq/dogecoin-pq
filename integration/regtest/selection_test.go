@@ -126,19 +126,20 @@ func TestAutomaticDualPayment(t *testing.T) {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
-	newHD := func() (*node, string) {
+	newHD := func(zeroDust bool) (*node, string) {
 		plain := startNode(t, bin, opts)
 		pass := rand.Text()
 		encryptedBackup(t, plain, pass)
 		cfg := opts
 		cfg.restore = plain
+		cfg.zeroDust = zeroDust
 		w := startNode(t, bin, cfg)
 		w.must(t, "walletpassphrase", nil, pass, 300)
 		w.must(t, "initdualhd", nil)
 		return w, pass
 	}
-	issuer, pass := newHD()
-	bob, _ := newHD()
+	issuer, pass := newHD(true)
+	bob, _ := newHD(false)
 	var src string
 	issuer.must(t, "getnewaddress", &src)
 	issuer.must(t, "backupwallet", nil, backupName)
@@ -190,6 +191,14 @@ func TestAutomaticDualPayment(t *testing.T) {
 	alice.must(t, plan, &noChange, 7, exact, cap)
 	if noChange.ChangeIndex != nil || noChange.Change != 0 || noChange.Fee+exact[0].Amount != 10*testCoin || len(noChange.Inputs) != 1 {
 		t.Fatal("exact payment produced change")
+	}
+	// Even with every dust threshold at zero, a remainder equal to the
+	// estimated two-output fee must not create an unreserved zero output.
+	boundary := []paymentRequest{{r1.Script, r1.ID, 10*testCoin - single.Fee}}
+	var zero selectedPayment
+	issuer.must(t, plan, &zero, 7, boundary, cap)
+	if zero.Limit != 10+3907+77 || zero.Change != 0 || zero.ChangeIndex != nil || zero.Fee != single.Fee {
+		t.Fatalf("zero-dust boundary: max bytes %d, change %d, fee %d", zero.Limit, zero.Change, zero.Fee)
 	}
 	var p selectedPayment
 	alice.must(t, plan, &p, 7, requests, cap)

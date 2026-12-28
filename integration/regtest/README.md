@@ -258,7 +258,8 @@ use the highest wallet minimum, configured payment rate, relay floor
 and current mempool minimum, in koinu per 1,000 bytes. This is a local
 policy estimate without a confirmation-time prediction. The conservative
 byte bound is 10 + 3,907 per input + 77 per output. Round up to integral
-koinu. If a separate change output would fall below the dust or discard
+koinu. Change must be positive even at zero dust limits. If a separate
+change output would fall below the dust or discard
 threshold after its marginal fee, the remainder becomes part of the
 displayed fee, subject to the explicit cap and wallet policy.
 

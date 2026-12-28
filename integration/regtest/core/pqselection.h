@@ -206,12 +206,20 @@ struct DualPlan
         return (rate * Bound(n, m) + 999) / 1000;
     }
 
+    static bool MakeChange(CAmount remainder, CAmount withChange)
+    {
+        // Core allows all three dust settings to be zero. Check by
+        // subtraction so even a high configured threshold cannot overflow.
+        return remainder > withChange &&
+               remainder - withChange >= std::max(CWallet::discardThreshold, nDustLimit);
+    }
+
     bool Fits(CAmount sum, unsigned int n) const
     {
         if (sum < target) return false;
         const CAmount remainder = sum-target;
         const CAmount withChange = Estimate(n, tx.vout.size()+1);
-        if (remainder >= withChange + std::max(CWallet::discardThreshold, nDustLimit))
+        if (MakeChange(remainder, withChange))
             return withChange <= limit;
         return remainder >= Estimate(n, tx.vout.size()) && remainder <= limit;
     }
@@ -249,7 +257,7 @@ struct DualPlan
         PlanCheck(!inputs.empty() && Fits(sum, inputs.size()), "Insufficient available funds or fee budget");
         for (const auto& coin : inputs) tx.vin.emplace_back(coin.point);
         const CAmount withChange = Estimate(inputs.size(), tx.vout.size()+1);
-        if (sum-target >= withChange + std::max(CWallet::discardThreshold, nDustLimit)) {
+        if (MakeChange(sum-target, withChange)) {
             change = sum-target-withChange;
             changeIndex = ChangeDB(account).Next(view);
             const auto script = DualKey(LoadProfile(), account, 1, changeIndex).Script();
