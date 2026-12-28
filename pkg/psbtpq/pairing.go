@@ -41,7 +41,7 @@ func (s PairStore) open() (*os.Root, error) {
 		return nil, ErrPairing
 	}
 	actual, err := r.Stat(".")
-	if err != nil || !os.SameFile(st, actual) {
+	if err != nil || actual.Mode().Perm() != 0700 || !os.SameFile(st, actual) {
 		r.Close()
 		return nil, ErrPairing
 	}
@@ -182,7 +182,7 @@ func readPair(root *os.Root, expected string) (DevicePin, error) {
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !os.SameFile(info, st) {
+	if err != nil || st.Mode().Perm() != 0600 || !os.SameFile(info, st) {
 		return DevicePin{}, ErrPairing
 	}
 	spec, err := pqc.SpecOf(pqc.AlgMLDSA44)

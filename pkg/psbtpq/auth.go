@@ -35,7 +35,7 @@ type DevicePin struct {
 	MLDSA44        []byte
 }
 
-// SimulatorIdentity is disposable, independent of wallet keys and not a
+// SimulatorIdentity is independent of wallet keys and is not a
 // manufacturer credential. Close after all sessions have ended.
 type SimulatorIdentity struct {
 	certificate tls.Certificate

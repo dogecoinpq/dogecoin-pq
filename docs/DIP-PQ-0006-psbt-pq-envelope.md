@@ -361,7 +361,40 @@ process reopens the registry and revokes the device. The same signer
 checks that a fresh socket receives EOF before even a TLS handshake.
 Re-enrollment is rejected. The demo removes its temporary registry at
 exit. Applications using PairStore retain records across host restarts.
-Device keys remain ephemeral. Protect the registry from deletion and
+The process demo uses ephemeral keys. Protect the registry from deletion and
 rollback. There is no remote revocation service, host authentication,
 trusted physical display or hardware attestation. The child runs as the
 same OS user and provides process separation only.
+
+### Opt-in persistent simulator (Linux and macOS)
+
+Use separate trusted, private (0700) device and host registry directories.
+Feed a dedicated, independently stored, uniformly random 32-byte **binary**
+wrapping key on stdin, never a password, a wallet seed or a journal key.
+Keep all files out of version control. The host and signer still run as
+the same user. The inherited stdin and simulated display provide no
+isolation from an untrusted host.
+
+1. Run `device-sim provision DEVICE` with the wrapping key on stdin.
+   Save stdout privately as public pin JSON. The fingerprint goes to
+   stderr. Provisioning never replaces an existing identity. Use
+   `device-sim export-pin DEVICE` with the same key to recover the pin.
+2. Independently check the full fingerprint against the intended signer.
+   Run `device-sim pair REGISTRY FINGERPRINT` with pin JSON on stdin.
+   Do not derive the expected fingerprint from the received JSON.
+3. Run `device-sim paired approve DEVICE REGISTRY FINGERPRINT` or
+   substitute `decline`, supplying the wrapping key on stdin. Each
+   invocation starts a new signer. The host enforces its stored pin.
+   Only the device identity persists. Each payment and spending wallet
+   is generated anew for Regtest.
+4. Run `device-sim revoke REGISTRY FINGERPRINT` to block later sessions.
+   Keep the registry and its denial markers intact across restarts.
+
+The mode-0600 file `identity.dpqi` uses AES-256-GCM with a prefixed random
+nonce and authenticated context ASCII `dogecoin-pq:device-identity:regtest:v1`
+plus a zero byte. Plaintext consists of independent 32-byte Ed25519 and
+ML-DSA-44 seeds followed by the original TLS certificate in DER. The
+certificate lasts 365 days. On expiry, key loss or replacement, revoke
+the old pairing and provision a new identity in a new directory. There
+is no automatic rotation, hardware binding or protection against cloning
+both the file and key. This format does not change PSBT-PQ or consensus.
