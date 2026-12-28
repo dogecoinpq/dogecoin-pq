@@ -1,5 +1,5 @@
 // Package checksigpq checks public signature material for dogecoin/dips PR 12.
-// It does not evaluate scripts, derive transaction digests or establish spend validity.
+// It supports selected input templates, never full Script or chain validation.
 // The draft's algorithm bytes are independent of pkg/pqc and pkg/address.
 package checksigpq
 
@@ -43,17 +43,9 @@ func Verify(commitment []byte, digest [32]byte, publicKey, signature []byte) err
 		return ErrCommitment
 	}
 	id := draftID(commitment[0])
-	var keyLen, sigLen int
-	switch id {
-	case ml44:
-		keyLen, sigLen = mldsa44.PublicKeySize, mldsa44.SignatureSize
-	case ml87:
-		keyLen, sigLen = mldsa87.PublicKeySize, mldsa87.SignatureSize
-	case slh128s:
-		scheme := slhdsa.SHA2_128s.Scheme()
-		keyLen, sigLen = scheme.PublicKeySize(), scheme.SignatureSize()
-	default:
-		return ErrAlgorithm
+	keyLen, sigLen, err := sizes(id)
+	if err != nil {
+		return err
 	}
 	if len(publicKey) != keyLen {
 		return ErrKey
@@ -92,4 +84,20 @@ func Verify(commitment []byte, digest [32]byte, publicKey, signature []byte) err
 		return ErrSignature
 	}
 	return nil
+}
+
+func sizes(id draftID) (int, int, error) {
+	var keyLen, sigLen int
+	switch id {
+	case ml44:
+		keyLen, sigLen = mldsa44.PublicKeySize, mldsa44.SignatureSize
+	case ml87:
+		keyLen, sigLen = mldsa87.PublicKeySize, mldsa87.SignatureSize
+	case slh128s:
+		scheme := slhdsa.SHA2_128s.Scheme()
+		keyLen, sigLen = scheme.PublicKeySize(), scheme.SignatureSize()
+	default:
+		return 0, 0, ErrAlgorithm
+	}
+	return keyLen, sigLen, nil
 }

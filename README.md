@@ -9,6 +9,10 @@
 
 ## Current research track
 
+**Target: the existing Dogecoin L1.** Read the [fork decision, Bitcoin proposal
+comparison and input verification experiment](docs/l1-upgrade-path.md). No
+mainnet changes are active through this repository.
+
 Start with the [upstream comparison and regtest acceptance criteria](docs/upstream-interop.md).
 Treat the local L1 roadmap below as a candidate for comparison. Block capacity
 figures are model estimates. The local P2PQH and DPQ1 formats are experimental. They do not enable mainnet
@@ -47,7 +51,7 @@ The research baseline is Dogecoin Core v1.14.9. Mainnet SegWit is disabled. The 
 Signature adapters use [CIRCL](https://github.com/cloudflare/circl) and [Decred secp256k1](https://github.com/decred/dcrd). The composition remains experimental.
 
 - **`pkg/pqc`** — Domain-separated `Hybrid secp256k1 + ML-DSA-44` (`0x11`), NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`), and NIST FIPS 205 (`SLH-DSA-SHA2-128s`).
-- **`pkg/checksigpq`** — Offline public-data verifier for pinned upstream `dogecoin/dips#12` fixtures (strictly isolated from local `pkg/pqc` algorithm IDs).
+- **`pkg/checksigpq`** — Offline signature and selected input-template verifier for pinned upstream `dogecoin/dips#12` fixtures (strictly isolated from local `pkg/pqc` algorithm IDs).
 - **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` / `tdq1...` / `rdq1...`).
 - **`pkg/migration`** — Two-phase **Commit-Reveal** proof generator/verifier with strict Dogecoin Base58Check + network-match validation and constant-time digest checks.
 - **`pkg/bench`** — Live keygen/sign/verify benchmark comparing legacy `1 MB` vs. `DIP-PQ-0003` `8 MB` PQ-weight blocks.
@@ -90,7 +94,7 @@ Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte comp
 - [`vectors/p2pqh_v1.json`](vectors/p2pqh_v1.json) — Positive & negative Bech32m `P2PQH` vectors across `dq`/`tdq`/`rdq` and `0x01`/`0x02`/`0x03`/`0x11`.
 - [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
 
-## Contributing & Multi-Agent Collaboration
+## Contributing
 
 Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) before opening a PR. All PRs to `main` require passing CI (`go vet`, `go test -race -count=1 ./...`, `go build ./cmd/dogepq`) and maintainer review.
 

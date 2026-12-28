@@ -1,8 +1,8 @@
-# AGENTS.md — Maintainer & Multi-Agent Engineering Guide (`dogecoin-pq`)
+# AGENTS.md — Contributor Engineering Guide (`dogecoin-pq`)
 
 This repository is the open-source Post-Quantum Cryptography (PQC) specification, migration protocol, and Go reference implementation for the **Dogecoin** ecosystem (`github.com/dogecoinpq/dogecoin-pq`).
 
-This file defines the architectural invariants, collaboration workflow (Human Maintainers, Antigravity Chief Architect, and Codex Contributors), and PR review/merge gates.
+This file defines the architectural invariants, contribution workflow, and PR review/merge gates.
 
 ---
 
@@ -45,11 +45,11 @@ All code MUST stay strictly synchronized with the DIP specifications:
 
 ---
 
-## 3. Collaboration Workflow (Antigravity Architect ↔ Codex PR Reviewer)
+## 3. Contribution workflow
 
-### Role Split
-- **Antigravity (Chief Architect & Core R&D)**: Designs architecture, drafts DIP specs, implements core packages/vectors, opens focused PRs, resolves merge conflicts, and keeps CI green.
-- **Codex (Dedicated PR Reviewer & Interop Contributor)**: **All PR reviews are delegated to Codex.** Do NOT self-merge open feature PRs before Codex review completes.
+Authors submit focused changes for independent maintainer review. Do not
+self-merge a feature PR before that review is complete. Keep private task
+assignments, review transcripts and local machine details out of the tree.
 
 ### Branching & PR Conventions
 - Create focused feature branches from `main`: `feat/<topic>`, `fix/<topic>`, `dip/<num>-<topic>`, `test/<topic>`.
@@ -64,7 +64,7 @@ go test -race -count=1 -v ./...
 go build ./cmd/dogepq
 ```
 
-### PR Review & Merge Checklist (Enforced by Codex Reviewer)
+### PR Review & Merge Checklist
 1. **Spec Alignment**: Does wire/binary encoding match `docs/DIP-PQ-000*.md` and `docs/upstream-interop.md` byte-for-byte?
 2. **Negative Tests**: Are tampered messages, tampered signatures (including single-component tamper for Hybrid), wrong domain contexts, wrong lengths, high-S ECDSA, immature commits, and corrupted Bech32m checksums explicitly tested?
 3. **Cross-Language Vectors**: If address encoding, commitment hashing, or signature layout changes, are `vectors/*.json` updated and passing?
@@ -72,12 +72,6 @@ go build ./cmd/dogepq
 
 ---
 
-## 4. Active Roadmap & Issue Ownership
+## 4. Public roadmap
 
-| Issue / Track | Scope | Status |
-|---|---|---|
-| **#1** | Hybrid `secp256k1 + ML-DSA-44` (`AlgID 0x11`) | Done |
-| **#2** | Cross-language deterministic JSON test vectors (`vectors/`) | Done |
-| **#3** | Read-only Dogecoin mainnet UTXO exposure auditor (`pkg/audit` + `dogepq audit-exposure`) | Open (ideal for Codex parallel PR) |
-| **#4** | `docs/DIP-PQ-0003-op-checkpqsig.md` byte-level consensus spec | Done |
-| **Next** | `pkg/txv3` Go reference implementation of `DIP-PQ-0003` (`Tx v3`, structured PQ witness, `txid`/`wtxid`, `PQSigHash`, weight/SigOps validator) | In Progress |
+Track proposals and implementation progress in [project issues](https://github.com/dogecoinpq/dogecoin-pq/issues).
