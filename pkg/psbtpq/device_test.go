@@ -85,6 +85,7 @@ func TestDeviceSigner(t *testing.T) {
 	for i, in := range tx.Inputs {
 		trusted[OutpointID{in.PrevTxID, in.PrevVout}] = prev[i]
 	}
+	t.Run("Transport", func(t *testing.T) { testDeviceExchange(t, wire, set, trusted) })
 	var expected int
 	signed, err := SignOnDevice(iotest.OneByteReader(bytes.NewReader(wire)), net, set, trusted, func(r DeviceReview) bool {
 		sum := r.Summary
