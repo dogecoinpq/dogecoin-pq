@@ -3,8 +3,10 @@
 // (Tx v3) transactions.
 //
 // Design goals:
-//   - Mandatory prevout values & scriptPubKeys on every input (eliminating
-//     fee-overpayment attacks on hardware wallet displays).
+//   - Mandatory prevout values & scriptPubKeys on every input for supplied-envelope
+//     fee accounting (requires independent on-chain prevout verification and
+//     SIGHASH_ALL to bind the final mined fee; restricted sighash modes are
+//     flagged explicitly by Inspect).
 //   - Constant-time change-address verification (VerifyOutputChange) so signers
 //     never blindly trust host-supplied change labels.
 //   - Invariant EnvelopeID across Creator -> Signer -> Combiner -> Finalizer.
@@ -289,11 +291,12 @@ type OutputSummary struct {
 // Script validation is not performed by this package or pkg/txv3.
 //
 // Fee-binding invariant: FeeKoinu reflects the supplied envelope only; Inspect
-// cannot prove on-chain prevout authenticity. Furthermore, when any P2PQH input
-// uses SIGHASH_SINGLE (0x03), SIGHASH_ALL|ANYONECANPAY (0x81), or
-// SIGHASH_SINGLE|ANYONECANPAY (0x83), HasRestrictedSigHash is true and
-// EnvelopeFeeBoundByAllP2PQH is false because those signatures omit aggregate
-// input commitments and/or non-matching outputs.
+// cannot prove on-chain prevout authenticity. EnvelopeFeeBoundByAllP2PQH
+// describes the *requested* sighash configuration (even on unsigned envelopes)
+// and is NOT evidence that signatures are already attached — check
+// AllP2PQHInputsSigned as well. When any P2PQH input uses SIGHASH_SINGLE (0x03),
+// SIGHASH_ALL|ANYONECANPAY (0x81), or SIGHASH_SINGLE|ANYONECANPAY (0x83),
+// HasRestrictedSigHash is true and EnvelopeFeeBoundByAllP2PQH is false.
 type Summary struct {
 	EnvelopeID                    [32]byte
 	Network                       address.Network
@@ -627,6 +630,12 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 			IsLegacyOrOther: !isP2PQH,
 		}
 		if isP2PQH {
+			if !in.SigHashType.Valid() {
+				return nil, fmt.Errorf("%w: input %d sighash 0x%02x", txv3.ErrInvalidSigHashType, i, byte(in.SigHashType))
+			}
+			if (in.SigHashType&0x1f) == txv3.SigHashSingle && i >= len(e.tx.Outputs) {
+				return nil, fmt.Errorf("%w: input %d >= outputs %d", txv3.ErrMissingSingleOutput, i, len(e.tx.Outputs))
+			}
 			s.P2PQHInputCount++
 			row.Algorithm = alg
 			row.CommitsAllInputs, row.CommitsAllOutputs, row.RestrictedSigHashScope, row.SigHashScopeLabel = describeSigHashScope(in.SigHashType)

@@ -1028,4 +1028,20 @@ func TestSigHashScopeDisplayAllFourModes(t *testing.T) {
 	if err := txv3.VerifyAllP2PQHInputs(finalMixed, prevouts, address.Regtest); err != nil {
 		t.Fatal(err)
 	}
+
+	// 3. Direct mutation of exported InputRecord.SigHashType must still be rejected by Inspect.
+	mutBadMode := mixedEnv.Clone()
+	mutBadMode.Inputs[0].SigHashType = txv3.SigHashType(0x99)
+	if _, err := mutBadMode.Inspect(); !errors.Is(err, txv3.ErrInvalidSigHashType) {
+		t.Fatalf("expected ErrInvalidSigHashType on direct invalid sighash mutation, got %v", err)
+	}
+	singleMissingTx := &txv3.Tx{Version: txv3.Version3, Inputs: inputs[:2], Outputs: outputs[:1]}
+	mutSingle, err := New(address.Regtest, singleMissingTx, prevouts[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutSingle.Inputs[1].SigHashType = txv3.SigHashSingle
+	if _, err := mutSingle.Inspect(); !errors.Is(err, txv3.ErrMissingSingleOutput) {
+		t.Fatalf("expected ErrMissingSingleOutput on direct SIGHASH_SINGLE mutation, got %v", err)
+	}
 }
