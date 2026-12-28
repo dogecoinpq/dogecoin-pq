@@ -119,6 +119,10 @@ type Report struct {
 	ImmediatelyExposedKoinu uint64        `json:"immediately_exposed_koinu"`
 	ImmediatelyExposedDOGE  string        `json:"immediately_exposed_doge"`
 	ImmediatelyExposedPct   float64       `json:"immediately_exposed_pct_supply"`
+	PQTemplateUTXOs         uint64        `json:"pq_template_utxos"`
+	PQTemplateKoinu         uint64        `json:"pq_template_koinu"`
+	PQTemplateDOGE          string        `json:"pq_template_doge"`
+	PQTemplatePct           float64       `json:"pq_template_pct_supply"`
 	ByClass                 []ClassStats  `json:"by_class"`
 	DistributionBuckets     []BucketStats `json:"distribution_buckets"`
 }
@@ -281,6 +285,9 @@ var orderedClasses = []ScriptClass{
 	ClassP2PKHUnexposed,
 	ClassP2SH,
 	ClassBareMultisig,
+	ClassP2PQH,
+	ClassDualRegtest,
+	ClassCheckSigPQBare,
 	ClassOther,
 }
 
@@ -309,6 +316,7 @@ func (a *Auditor) Report() (*Report, error) {
 
 	var totalUTXOs, totalKoinu uint64
 	var exposedUTXOs, exposedKoinu uint64
+	var pqUTXOs, pqKoinu uint64
 
 	for _, entry := range a.utxos {
 		class := entry.baseClass
@@ -336,6 +344,13 @@ func (a *Auditor) Report() (*Report, error) {
 		if isExposed {
 			exposedUTXOs++
 			exposedKoinu, err = safeAddUint64(exposedKoinu, entry.koinu)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if class.IsPQTemplate() {
+			pqUTXOs++
+			pqKoinu, err = safeAddUint64(pqKoinu, entry.koinu)
 			if err != nil {
 				return nil, err
 			}
@@ -402,6 +417,10 @@ func (a *Auditor) Report() (*Report, error) {
 		ImmediatelyExposedKoinu: exposedKoinu,
 		ImmediatelyExposedDOGE:  FormatDOGE(exposedKoinu),
 		ImmediatelyExposedPct:   pct(exposedKoinu, totalKoinu),
+		PQTemplateUTXOs:         pqUTXOs,
+		PQTemplateKoinu:         pqKoinu,
+		PQTemplateDOGE:          FormatDOGE(pqKoinu),
+		PQTemplatePct:           pct(pqKoinu, totalKoinu),
 		ByClass:                 byClass,
 		DistributionBuckets:     buckets,
 	}, nil
@@ -421,6 +440,10 @@ func (r *Report) RenderMarkdown() string {
 	fmt.Fprintf(&b, "- **Total Spendable UTXOs**: `%d` | **Total Supply Audited**: `%s DOGE` (`%d` koinu)\n", r.TotalUTXOs, r.TotalDOGE, r.TotalKoinu)
 	fmt.Fprintf(&b, "- **Immediately Quantum-Exposed (P2PK + Reused P2PKH + Bare Multisig)**: `%d` UTXOs / **`%s DOGE` (%.2f%%)**\n",
 		r.ImmediatelyExposedUTXOs, r.ImmediatelyExposedDOGE, r.ImmediatelyExposedPct)
+	if r.PQTemplateUTXOs > 0 {
+		fmt.Fprintf(&b, "- **PQ Output Templates Matched (pattern estimate; requires consensus activation)**: `%d` UTXOs / **`%s DOGE` (%.2f%%)**\n",
+			r.PQTemplateUTXOs, r.PQTemplateDOGE, r.PQTemplatePct)
+	}
 	if r.UnspendableSkipped > 0 {
 		fmt.Fprintf(&b, "- **Unspendable `OP_RETURN` Outputs Skipped**: `%d`\n", r.UnspendableSkipped)
 	}

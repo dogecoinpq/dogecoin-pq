@@ -4,6 +4,7 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/sha256"
 
 	"golang.org/x/crypto/ripemd160" //nolint:staticcheck // Required by Dogecoin HASH160 (RIPEMD160(SHA256(x))).
@@ -18,6 +19,9 @@ const (
 	ClassP2PKHUnexposed ScriptClass = "p2pkh_unexposed"
 	ClassP2SH           ScriptClass = "p2sh"
 	ClassBareMultisig   ScriptClass = "bare_multisig_exposed"
+	ClassP2PQH          ScriptClass = "p2pqh_local"
+	ClassDualRegtest    ScriptClass = "dual_regtest_local"
+	ClassCheckSigPQBare ScriptClass = "checksigpq_draft_bare"
 	ClassOpReturn       ScriptClass = "op_return_unspendable"
 	ClassOther          ScriptClass = "other"
 )
@@ -26,6 +30,13 @@ const (
 // already visible on-chain (vulnerable to offline Shor attacks while dormant).
 func (c ScriptClass) IsImmediatelyExposed() bool {
 	return c == ClassP2PK || c == ClassP2PKHExposed || c == ClassBareMultisig
+}
+
+// IsPQTemplate reports whether the output matches a recognized post-quantum
+// script template (either local research format or pinned upstream draft).
+// A pattern match does not imply mainnet consensus enforcement.
+func (c ScriptClass) IsPQTemplate() bool {
+	return c == ClassP2PQH || c == ClassDualRegtest || c == ClassCheckSigPQBare
 }
 
 // Hash160 computes Dogecoin's standard HASH160 = RIPEMD160(SHA256(data)).
@@ -70,7 +81,71 @@ func ClassifyScriptPubKey(script []byte) (class ScriptClass, p2pkhHash [20]byte,
 	if isBareMultisig(script) {
 		return ClassBareMultisig, p2pkhHash, false
 	}
+	// Local DIP-PQ-0003 native P2PQH: OP_0 PUSH34 <ver=0x00 || local algID || 32B non-zero pk_hash>
+	if isLocalP2PQH(script) {
+		return ClassP2PQH, p2pkhHash, false
+	}
+	// Local Regtest 68-byte dual-signature template (pqdual.h)
+	if isLocalDualRegtest(script) {
+		return ClassDualRegtest, p2pkhHash, false
+	}
+	// Pinned upstream dogecoin/dips#12 canonical bare OP_CHECKSIGPQ (0xb8) template
+	if isUpstreamCheckSigPQBare(script) {
+		return ClassCheckSigPQBare, p2pkhHash, false
+	}
 	return ClassOther, p2pkhHash, false
+}
+
+func isZeroSlice(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isLocalP2PQH(script []byte) bool {
+	if len(script) != 36 || script[0] != 0x00 || script[1] != 0x22 || script[2] != 0x00 {
+		return false
+	}
+	switch script[3] {
+	case 0x01, 0x02, 0x03, 0x11:
+		return !isZeroSlice(script[4:36])
+	default:
+		return false
+	}
+}
+
+func isLocalDualRegtest(script []byte) bool {
+	if len(script) != 68 {
+		return false
+	}
+	return bytes.HasPrefix(script, []byte{37, 'D', 'P', 'Q', 'H', 0x01}) &&
+		bytes.Equal(script[38:46], []byte{0x75, 0x6d, 0x6d, 0x6d, 0x6d, 0x76, 0xa9, 0x14}) &&
+		bytes.Equal(script[66:], []byte{0x88, 0xac}) &&
+		!isZeroSlice(script[6:38]) &&
+		!isZeroSlice(script[46:66])
+}
+
+func isUpstreamCheckSigPQBare(script []byte) bool {
+	if len(script) < 41 || script[0] != 33 || script[34] != 0xb8 || isZeroSlice(script[2:34]) {
+		return false
+	}
+	// Upstream draft IDs (strictly isolated from local DIP-PQ-0001 IDs):
+	//   0x02 SLH-DSA-SHA2-128s -> 45B (9 OP_2DROP + OP_1)
+	//   0x03 ML-DSA-44         -> 41B (4 OP_2DROP + OP_DROP + OP_1)
+	//   0x05 ML-DSA-87         -> 44B (7 OP_2DROP + OP_DROP + OP_1)
+	switch script[1] {
+	case 0x02:
+		return bytes.Equal(script[35:], []byte{0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x51})
+	case 0x03:
+		return bytes.Equal(script[35:], []byte{0x6d, 0x6d, 0x6d, 0x6d, 0x75, 0x51})
+	case 0x05:
+		return bytes.Equal(script[35:], []byte{0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x75, 0x51})
+	default:
+		return false
+	}
 }
 
 func isP2PK(script []byte) bool {
