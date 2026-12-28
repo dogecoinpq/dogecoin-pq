@@ -2,6 +2,7 @@ package migration
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
@@ -156,6 +157,27 @@ func TestReconcileCheckpoint(t *testing.T) {
 	reject()
 	*o.InPool = false
 	check("confirmed", false)
+	// Durable recovery must not forget a signed transaction or a prior confirmation.
+	journalKey := make([]byte, 32)
+	rand.Read(journalKey)
+	defer clear(journalKey)
+	q := JournalRequest{Directory: journalDir(t), PlanID: p.Digest, Head: "empty"}
+	record := func(ok bool) {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.Append = bytes.NewReader(raw)
+		result, err := JournalRegtest(q, journalKey)
+		if (err == nil) != ok {
+			t.Fatal("journal transition", err)
+		}
+		if ok {
+			q.Head = result.Head
+		}
+	}
+	record(true)
 	other := c.Observations[1]
 	otherRaw := sign(p.Batches[1])
 	c.Observations[1].SignedHex = hex.EncodeToString(otherRaw)
@@ -169,14 +191,40 @@ func TestReconcileCheckpoint(t *testing.T) {
 	*other.Inputs[0].Available = true
 	c.Observations[1] = other
 	*o.Confirmations = 0
+	record(false)
 	*o.WasConfirmed = true
 	*o.InPool = true
 	check("mempool", true)
+	record(true)
 	*o.InPool = false
 	for _, in := range o.Inputs {
 		*in.Available = true
 	}
 	check("reorg_review", true)
+	record(true)
+	// Both missing and substituted signatures are forbidden even without
+	// a previous confirmation. This unit check isolates the continuity rule.
+	prior := *o
+	unseen := *o
+	never := false
+	unseen.WasConfirmed = &never
+	history := Checkpoint{Observations: []Observation{unseen}}
+	changed := unseen
+	changed.SignedHex = ""
+	changed.TxID = ""
+	if continuous(&history, &Checkpoint{Observations: []Observation{changed}}) {
+		t.Fatal("forgot signed transaction")
+	}
+	changed = unseen
+	changed.SignedHex += "00"
+	if continuous(&history, &Checkpoint{Observations: []Observation{changed}}) {
+		t.Fatal("replaced signature")
+	}
+	o.TxID, o.SignedHex = "", ""
+	*o.WasConfirmed = false
+	record(false)
+	*o = prior
+	*o.WasConfirmed = true
 	*o.Confirmations = -1
 	reject()
 	*o.Inputs[0].Available = false

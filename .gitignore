@@ -28,3 +28,7 @@ dogecoin.conf
 /keygen*.json
 /*-intent.json
 /*-proof.json
+
+# Encrypted Regtest migration records
+*.dpqj
+.pending-*

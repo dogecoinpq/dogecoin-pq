@@ -162,3 +162,48 @@ must be rechecked after a chain change.
 
 Any inconsistent batch invalidates the whole report. An unseen transaction
 may already have reached another peer. No state authorizes a replacement.
+
+## Encrypted Regtest migration journal
+
+The CLI can keep a sequence of complete checkpoints across restarts. Use
+a dedicated empty directory with mode 0700 on a trusted local Unix filesystem
+supporting hard links and directory sync. Use a separate private directory
+for plaintext checkpoints and restore files. Keep all artifacts outside
+the repository. Supply a fresh independent random 32-byte journal key on
+stdin, never a password, wallet key, command argument or environment value.
+Back up this key separately. Losing it makes the records unreadable.
+
+```sh
+dogepq journal-regtest -dir "$store" -expect "$plan" -head empty -append "$first" < "$journal_key_file"
+dogepq journal-regtest -dir "$store" -expect "$plan" -head "$saved_head" -append "$next" < "$journal_key_file"
+dogepq journal-regtest -dir "$store" -expect "$plan" -head "$saved_head" < "$journal_key_file"
+dogepq journal-regtest -dir "$store" -expect "$plan" -head "$saved_head" -restore "$new_file" < "$journal_key_file"
+```
+
+Save the returned head independently after **each** successful append.
+Replace saved_head before the next operation. Append a signed checkpoint
+before submission and record fresh observations as the transaction moves.
+Keep the original inventory, order, batch policy and signed transaction
+unchanged. After the first confirmation keep was_confirmed true even during
+a reorg. Only an explicitly requested restore creates a plaintext copy,
+at a new path with mode 0600. Append input must also be mode 0600. Treat
+the restored file and any interrupted export in that directory as sensitive
+signed payments. Status output contains no transaction or addresses.
+
+Each numbered .dpqj file contains an AES-256-GCM random nonce, ciphertext
+and tag. Authenticated data binds the v1 journal domain, original plan ID,
+sequence number and previous encrypted record digest. The head is a
+domain-separated SHA-256 digest of authenticated data and sealed bytes.
+Reads verify every record. Limits are 16 MiB per checkpoint, 128 MiB sealed
+and 256 records per directory. Plan capacity before signing.
+
+Files are synced before publication by a non-replacing hard link, followed
+by directory sync. Writers racing for the same number cannot both succeed.
+An interrupted write may leave an ignored .pending- file. A crash or output
+failure after publication may leave a committed record without a receipt.
+Use `-head inspect` for read-only discovery, compare with independently saved
+history and reconcile with Core before accepting a new head. Inspection
+cannot establish freshness. Neither encryption nor a hash chain detects
+complete rollback without an independent head. Never automatically retry
+a payment or replace an existing signature. This local prototype assumes
+trusted directories and does not protect against compromise of the host.
