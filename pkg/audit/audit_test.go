@@ -319,6 +319,28 @@ func TestReadOnlyRPCAllowlistAndScan(t *testing.T) {
 	if !partialRep.PartialHistoryCaveat || partialRep.CaveatNote == "" {
 		t.Fatalf("expected PartialHistoryCaveat=true for start_height=1, got %+v", partialRep)
 	}
+
+	// Reject endHeight < -1
+	if _, err := ScanBlockRange(context.Background(), client, "regtest", 0, -2); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ScanBlockRange(0, -2) err = %v, want ErrInvalidInput", err)
+	}
+
+	// Reject mismatched block height returned by RPC node
+	badHeightSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "getblockhash" {
+			_, _ = w.Write([]byte(`{"result":"h0","error":null,"id":"1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"result":{"height":99,"tx":[]},"error":null,"id":"1"}`))
+	}))
+	defer badHeightSrv.Close()
+	badClient, _ := NewRPCClient(badHeightSrv.URL, "", "", 5*time.Second)
+	if _, err := ScanBlockRange(context.Background(), badClient, "regtest", 0, 0); !errors.Is(err, ErrRPCFailure) {
+		t.Fatalf("mismatched RPC height err = %v, want ErrRPCFailure", err)
+	}
 }
 
 func TestValidationAndAmountParsingEdgeCases(t *testing.T) {

@@ -170,7 +170,10 @@ func ScanBlockRange(ctx context.Context, client *RPCClient, network string, star
 	if startHeight < 0 {
 		return nil, fmt.Errorf("%w: start height must be >= 0", ErrInvalidInput)
 	}
-	if endHeight < 0 {
+	if endHeight < -1 {
+		return nil, fmt.Errorf("%w: end height must be -1 (tip) or >= 0", ErrInvalidInput)
+	}
+	if endHeight == -1 {
 		var tip int64
 		if err := client.Call(ctx, "getblockcount", nil, &tip); err != nil {
 			return nil, err
@@ -191,6 +194,9 @@ func ScanBlockRange(ctx context.Context, client *RPCClient, network string, star
 		// verbosity=2 returns full decoded transactions inline without calling getrawtransaction.
 		if err := client.Call(ctx, "getblock", []any{hash, 2}, &rb); err != nil {
 			return nil, err
+		}
+		if rb.Height != h {
+			return nil, fmt.Errorf("%w: requested height %d but RPC returned block height %d", ErrRPCFailure, h, rb.Height)
 		}
 		blk := Block{
 			Height:       rb.Height,

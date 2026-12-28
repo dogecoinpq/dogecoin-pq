@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,15 @@ func runAuditExposure(args []string, out io.Writer) error {
 	if hasSnapshot {
 		report, err = runAuditFromSnapshot(*snapshotPath, *network)
 	} else {
+		if *timeoutSec <= 0 {
+			return errors.New("-timeout must be positive")
+		}
+		if *startHeight < 0 {
+			return errors.New("-start-height must be >= 0")
+		}
+		if *endHeight < -1 {
+			return errors.New("-end-height must be -1 (tip) or >= 0")
+		}
 		client, cerr := audit.NewRPCClient(*rpcURL, *rpcUser, *rpcPass, time.Duration(*timeoutSec)*time.Second)
 		if cerr != nil {
 			return cerr
@@ -91,8 +101,13 @@ func runAuditFromSnapshot(path, network string) (*audit.Report, error) {
 		return nil, fmt.Errorf("snapshot exceeds %d bytes", maxAuditSnapshotBytes)
 	}
 	var snap audit.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
 		return nil, fmt.Errorf("parse snapshot JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("parse snapshot JSON: unexpected trailing data")
 	}
 	aud := audit.NewAuditor("snapshot", network)
 	if err := aud.ApplySnapshot(snap); err != nil {

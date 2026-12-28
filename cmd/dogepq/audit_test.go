@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -40,10 +42,25 @@ func TestAuditExposureCLISnapshotJSONAndMarkdown(t *testing.T) {
 }
 
 func TestAuditExposureCLIArgumentValidation(t *testing.T) {
+	dir := t.TempDir()
+	unknownFieldPath := filepath.Join(dir, "unknown.json")
+	if err := os.WriteFile(unknownFieldPath, []byte(`{"network":"regtest","height":1,"exposed_hashes":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trailingPath := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingPath, []byte(`{"network":"regtest","height":1}{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	cases := [][]string{
 		{},
 		{"-snapshot", "a.json", "-rpc-url", "http://127.0.0.1:22555"},
 		{"-snapshot", "../../pkg/audit/testdata/synthetic_regtest_snapshot.json", "-format", "xml"},
+		{"-snapshot", unknownFieldPath},
+		{"-snapshot", trailingPath},
+		{"-rpc-url", "http://127.0.0.1:22555", "-timeout", "0"},
+		{"-rpc-url", "http://127.0.0.1:22555", "-start-height", "-1"},
+		{"-rpc-url", "http://127.0.0.1:22555", "-end-height", "-2"},
 	}
 	for i, args := range cases {
 		var out bytes.Buffer
