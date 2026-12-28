@@ -76,7 +76,7 @@ Use fresh data directories. No public network activation is defined.
 
 The Linux runner sets `DOGECOIND_WALLET` to the checksum-verified stock
 binary, alongside `DOGECOIND` and `DOGECOIND_PQ`. The optional
-`TestRestoredLegacyMigration` creates two disposable stock wallet directories,
+`TestRestoredLegacyMigration` creates disposable stock wallet directories,
 backs up and restores only the synthetic test wallet, and uses an upgraded
 wallet-disabled node for validation. It accepts no wallet path or private key.
 Before funding, the harness saves a P2PQH address and two dual scripts,
@@ -89,3 +89,21 @@ reject the draft P2PQH forms. See [the migration checklist](../../docs/legacy-wa
 `TestDualPeerFork` checks that the stock and RPC-only nodes accept a branch
 the enforcing node marks invalid over P2P, then checks convergence when the
 enforcing node produces a longer valid branch. All peers use loopback.
+
+### Wallet recovery across processes
+
+Both wallet-enabled scenarios build the local `dogepq` binary. Each
+operation runs in a new process with a minimal environment. The harness
+compares a second Core inventory with the reviewed plan and an independent
+transaction template before passing unsigned bytes to the temporary stock
+wallet. It tests rejection of an incorrect plan ID, journal key and reuse of
+an export path. Each restored checkpoint must match the original bytes and
+produce the same redacted batch status across append, restore and reconcile.
+
+A fresh stock node then loads a backup taken before signing. It replays
+the funding and migration blocks and spends the recovered legacy change.
+An independent restored dual signer spends the other output. No CLI
+process receives a wallet passphrase, node credentials or wallet path.
+The test harness alone drives signing and broadcast on isolated Regtest.
+Without Core, `TestWalletCLIRecovery` still runs a two-entry unsigned
+recovery exercise using the same subprocess path.

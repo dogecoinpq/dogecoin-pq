@@ -106,6 +106,7 @@ type options struct {
 	pq, dual, listen, standard bool
 	wallet                     bool
 	restore                    *node
+	savedBackup                bool // reuse the pre-signing snapshot without taking another backup
 	historical                 bool
 }
 
@@ -164,7 +165,7 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			if opts.restore.backupDir == "" {
 				t.Fatal("expected a disposable wallet node")
 			}
-			if !opts.restore.stopped {
+			if !opts.restore.stopped && !opts.savedBackup {
 				opts.restore.must(t, "backupwallet", nil, backupName)
 			}
 			chainDir := filepath.Join(dir, "regtest")
