@@ -75,7 +75,7 @@ func SignOnDevice(src io.Reader, network address.Network, wallets *recovery.Mult
 		id := OutpointID{txin.PrevTxID, txin.PrevVout}
 		coin, ok := trusted[id]
 		alg, _, pq := txv3.ParseP2PQHScriptPubKey(in.Prevout.ScriptPubKey)
-		if !ok || seen[id] || !pq || txin.IsCoinbaseOutPoint() || txin.Sequence != math.MaxUint32 ||
+		if !ok || seen[id] || !pq || len(txin.ScriptSig) != 0 || txin.IsCoinbaseOutPoint() || txin.Sequence != math.MaxUint32 ||
 			in.SigHashType != txv3.SigHashAll || in.PartialSig != nil || in.Origin == nil ||
 			coin.ValueKoinu != in.Prevout.ValueKoinu || !bytes.Equal(coin.ScriptPubKey, in.Prevout.ScriptPubKey) {
 			return nil, ErrDevicePolicy
@@ -96,9 +96,12 @@ func SignOnDevice(src io.Reader, network address.Network, wallets *recovery.Mult
 			return nil, ErrDevicePolicy
 		}
 	}
+	// This request-local cache contains only public receive-zero data for
+	// accounts whose inputs are checked before change classification.
+	accounts := make(map[hd.Path]deviceAccount)
 	paths := make([]hd.Path, len(e.Inputs))
 	for i, in := range e.Inputs {
-		p, _, err := deviceSlot(wallets, network, in.Origin, in.Prevout.ScriptPubKey, false)
+		p, _, err := deviceSlot(wallets, accounts, network, in.Origin, in.Prevout.ScriptPubKey, false)
 		if err != nil {
 			return nil, err
 		}
@@ -110,19 +113,9 @@ func SignOnDevice(src io.Reader, network address.Network, wallets *recovery.Mult
 		if out.ChangeOrigin == nil {
 			continue
 		}
-		p, pub, err := deviceSlot(wallets, network, out.ChangeOrigin, e.tx.Outputs[i].ScriptPubKey, true)
+		p, pub, err := deviceSlot(wallets, accounts, network, out.ChangeOrigin, e.tx.Outputs[i].ScriptPubKey, true)
 		if err != nil {
 			return nil, err
-		}
-		owned := false
-		for _, input := range paths {
-			if input.Algorithm == p.Algorithm && input.Account == p.Account {
-				owned = true
-				break
-			}
-		}
-		if !owned {
-			return nil, ErrDevicePolicy
 		}
 		change[i], changePaths[i] = pub, p
 	}
@@ -161,7 +154,12 @@ func SignOnDevice(src io.Reader, network address.Network, wallets *recovery.Mult
 	return result, nil
 }
 
-func deviceSlot(wallets *recovery.MultiWallet, net address.Network, origin *KeyOrigin, script []byte, change bool) (hd.Path, []byte, error) {
+type deviceAccount struct {
+	fingerprint [4]byte
+	public      []byte
+}
+
+func deviceSlot(wallets *recovery.MultiWallet, accounts map[hd.Path]deviceAccount, net address.Network, origin *KeyOrigin, script []byte, change bool) (hd.Path, []byte, error) {
 	p, err := origin.ToHDPath(net)
 	if err != nil || (change && p.Change != hd.ChangeInternal) {
 		return hd.Path{}, nil, ErrDevicePolicy
@@ -170,24 +168,40 @@ func deviceSlot(wallets *recovery.MultiWallet, net address.Network, origin *KeyO
 	if err != nil || w.Plan().Network != net {
 		return hd.Path{}, nil, ErrDevicePolicy
 	}
-	_, first, err := w.P2PQHKey(hd.ChangeExternal, 0)
-	if err != nil {
-		return hd.Path{}, nil, err
+	root := hd.Path{Network: net, Algorithm: p.Algorithm, Account: p.Account}
+	account, found := accounts[root]
+	if !found {
+		if change {
+			return hd.Path{}, nil, ErrDevicePolicy
+		}
+		_, first, err := w.P2PQHKey(hd.ChangeExternal, 0)
+		if err != nil {
+			return hd.Path{}, nil, err
+		}
+		clear(first.PrivateKey)
+		fp, err := AccountFingerprint(net, p.Algorithm, p.Account, first.PublicKey)
+		if err != nil {
+			return hd.Path{}, nil, err
+		}
+		account = deviceAccount{fp, first.PublicKey}
+		accounts[root] = account
 	}
-	clear(first.PrivateKey)
-	fp, err := AccountFingerprint(net, p.Algorithm, p.Account, first.PublicKey)
-	if err != nil || subtle.ConstantTimeCompare(fp[:], origin.MasterFingerprint[:]) != 1 {
+	if subtle.ConstantTimeCompare(account.fingerprint[:], origin.MasterFingerprint[:]) != 1 {
 		return hd.Path{}, nil, ErrDevicePolicy
 	}
-	_, kp, err := w.P2PQHKey(p.Change, p.Index)
-	if err != nil {
-		return hd.Path{}, nil, err
+	pub := account.public
+	if p != root {
+		_, kp, err := w.P2PQHKey(p.Change, p.Index)
+		if err != nil {
+			return hd.Path{}, nil, err
+		}
+		clear(kp.PrivateKey)
+		pub = kp.PublicKey
 	}
-	clear(kp.PrivateKey)
 	alg, want, ok := txv3.ParseP2PQHScriptPubKey(script)
-	got, err := address.PubKeyHash(p.Algorithm, kp.PublicKey)
+	got, err := address.PubKeyHash(p.Algorithm, pub)
 	if err != nil || !ok || alg != p.Algorithm || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 		return hd.Path{}, nil, ErrDevicePolicy
 	}
-	return p, kp.PublicKey, nil
+	return p, pub, nil
 }
