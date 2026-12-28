@@ -172,17 +172,21 @@ func (m *BackupManifest) Validate() error {
 		switch e.Kind {
 		case EntryKindP2PQH:
 			if !hasPath(e.Path) || e.Policy != nil {
-				return fmt.Errorf("%w: entries[%d] missing path", ErrManifestInvalid, i)
-			}
-			if err := e.Path.Validate(); err != nil {
-				return fmt.Errorf("%w: entries[%d]: %v", ErrManifestInvalid, i, err)
-			}
-			if e.Path.Network != m.Network {
-				return fmt.Errorf("%w: entries[%d] network %q != manifest %q", ErrManifestInvalid, i, e.Path.Network, m.Network)
+				return fmt.Errorf("%w: entries[%d] requires a registered path and no policy", ErrManifestInvalid, i)
 			}
 			outBytes, err := hex.DecodeString(e.ExpectedOutputHex)
 			if err != nil || len(outBytes) != 36 {
 				return fmt.Errorf("%w: entries[%d] expected_output_hex must be 36-byte P2PQH scriptPubKey", ErrManifestInvalid, i)
+			}
+			alg, _, ok := txv3.ParseP2PQHScriptPubKey(outBytes)
+			if !ok || alg != e.Path.Algorithm {
+				return ErrManifestInvalid
+			}
+			if e.ExpectedAddress != "" {
+				script, decoded, err := txv3.ScriptPubKeyFromAddress(e.ExpectedAddress)
+				if err != nil || decoded.Network != m.Network || subtle.ConstantTimeCompare(script, outBytes) != 1 {
+					return ErrManifestInvalid
+				}
 			}
 		case EntryKindPolicyTree:
 			if e.Policy == nil || len(e.Policy.Participants) == 0 || len(e.Policy.Leaves) == 0 {
@@ -195,7 +199,7 @@ func (m *BackupManifest) Validate() error {
 				return fmt.Errorf("%w: entries[%d] leaves %d > %d", ErrManifestInvalid, i, len(e.Policy.Leaves), MaxPolicyLeaves)
 			}
 			if e.Policy.LeafDomain != PolicyLeafDomain || e.Policy.BranchDomain != PolicyBranchDomain {
-				return fmt.Errorf("%w: entries[%d] policy domains are required", ErrMissingPolicyMetadata, i)
+				return fmt.Errorf("%w: entries[%d] unsupported policy domains", ErrMissingPolicyMetadata, i)
 			}
 			ids := make(map[string]bool)
 			for _, part := range e.Policy.Participants {
@@ -490,6 +494,14 @@ func ComputePolicyBranchHash(branchDomain string, a, b [32]byte) [32]byte {
 // VerifyPolicyLeafSpend checks inclusion and one signature. It never executes
 // a leaf script, checks a timelock or establishes transaction validity.
 func VerifyPolicyLeafSpend(expectedRoot [32]byte, leafDomain, branchDomain string, alg pqc.AlgorithmID, pubKey, script []byte, proof [][32]byte, msg, sig, ctx []byte) error {
+	// 64 leaves imply at most six sibling hashes in the v1 tree.
+	if leafDomain != PolicyLeafDomain || branchDomain != PolicyBranchDomain || len(proof) > 6 || len(script) > 10000 {
+		return ErrPolicyProofInvalid
+	}
+	spec, err := pqc.SpecOf(alg)
+	if err != nil || len(pubKey) != spec.PubKeyBytes || len(sig) != spec.SigBytes {
+		return ErrPolicyProofInvalid
+	}
 	cur := ComputePolicyLeafHash(leafDomain, alg, pubKey, script)
 	for _, sibling := range proof {
 		cur = ComputePolicyBranchHash(branchDomain, cur, sibling)

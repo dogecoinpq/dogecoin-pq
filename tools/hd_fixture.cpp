@@ -14,6 +14,11 @@ int main(int argc, char** argv)
 {
     if (argc != 2) return 1;
     unsigned char seed[49]{}, pub[1952]{};
+    struct Cleanse {
+        unsigned char* p;
+        size_t n;
+        ~Cleanse() { OPENSSL_cleanse(p, n); }
+    } cleanup{seed, sizeof(seed)};
     const size_t n = fread(seed, 1, sizeof(seed), stdin);
     if (n != 32 && n != 48) return 2;
     size_t size = sizeof(pub);
@@ -42,6 +47,5 @@ int main(int argc, char** argv)
         std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(raw, EVP_PKEY_free);
         if (EVP_PKEY_get_raw_public_key(key.get(), pub, &size) != 1) return 8;
     }
-    OPENSSL_cleanse(seed, sizeof(seed));
     return fwrite(pub, 1, size, stdout) == size ? 0 : 9;
 }

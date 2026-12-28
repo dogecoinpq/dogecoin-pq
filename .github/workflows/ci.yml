@@ -71,6 +71,7 @@ jobs:
           cache: false
       - name: Reproduce HD public keys with OpenSSL
         run: |
+          pkg-config --atleast-version=3.5 libcrypto
           c++ -std=c++14 tools/hd_fixture.cpp -lcrypto -o "$RUNNER_TEMP/hd-fixture"
           python3 tools/check_p2pqh_vectors.py --openssl-oracle "$RUNNER_TEMP/hd-fixture"
       - name: Compare stock Core and the C++ PQ Regtest overlay

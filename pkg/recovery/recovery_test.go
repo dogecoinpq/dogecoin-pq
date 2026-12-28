@@ -259,3 +259,22 @@ func TestAccountBounds(t *testing.T) {
 		t.Fatal("unsupported authenticated profile accepted")
 	}
 }
+
+func TestWalletLifetime(t *testing.T) {
+	for _, w := range []*Wallet{nil, {}} {
+		w.Close()
+		if _, kp, err := w.P2PQHKey(0, 0); kp != nil || !errors.Is(err, ErrPlan) {
+			t.Fatal("inactive wallet derived a key")
+		}
+	}
+	w, _, key, err := Generate(Plan{address.Regtest, P2PQH, pqc.AlgMLDSA44, 0, [3]uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	alias := *w
+	w.Close()
+	if _, kp, err := alias.P2PQHKey(0, 0); kp != nil || !errors.Is(err, hd.ErrMasterRetired) {
+		t.Fatal("wallet copy survived retirement")
+	}
+}

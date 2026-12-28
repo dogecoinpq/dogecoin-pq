@@ -121,10 +121,13 @@ Do not publish real descriptors, labels, paths or co-signer keys.
   and a 32-byte expected root. Preserve local paths and external public keys.
   At most 64 participants and 64 leaves are accepted per tree. Leaf hashes
   commit to the fixed domain, a zero separator, algorithm byte, and public
-  key and script each prefixed by its uint32 little-endian byte length.
+  key and script each prefixed by its uint32 big-endian byte length.
   The leaf domain is `dogecoin-pq:policy-leaf:v1`. Branches hash the domain
   `dogecoin-pq:policy-branch:v1`, a zero separator and two sorted hashes.
   Both operations use SHA-256. Odd nodes are promoted unchanged.
+  For the public SLH-DSA fixture in `vectors/hd_pq_v1.json` and script
+  `010203`, the two length fields are `00000020` and `00000003`. The leaf
+  digest is `0c8e4259512358c64704a608c3b8e255dc49db8b863baadbc35cacacdf0edbe1`. This checks serialization only.
 - This tree is a local recovery fixture. Its root does not represent a
   DIP-PQ-0004 address. The verifier checks a selected signature and inclusion
   proof only. It does not execute scripts, enforce timelocks or implement

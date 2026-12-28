@@ -306,6 +306,12 @@ func TestBackupManifestRoundTripAndSpendability(t *testing.T) {
 
 	t.Run("descriptor-bounds", func(t *testing.T) {
 		bad := *manifest
+		bad.Entries = append([]ManifestEntry(nil), manifest.Entries...)
+		bad.Entries[0].ExpectedAddress = "invalid"
+		if err := bad.Validate(); err == nil {
+			t.Fatal("malformed address accepted")
+		}
+		bad = *manifest
 		bad.Accounts = manifest.Accounts[:1]
 		if err := bad.Validate(); err == nil {
 			t.Fatal("missing account registrations accepted")
@@ -385,6 +391,18 @@ func TestBackupManifestRoundTripAndSpendability(t *testing.T) {
 			recPol.KeyPair.Algorithm, recPol.KeyPair.PublicKey, recPol.SpendScript, recPol.MerkleProof,
 			spendDigest[:], sig, ctx); err != nil {
 			t.Fatalf("VerifyPolicyLeafSpend(leaf=%d): %v", leafIdx, err)
+		}
+		// Check format bounds before proof evaluation.
+		for _, tc := range []struct {
+			domain string
+			proof  [][32]byte
+		}{
+			{"other", recPol.MerkleProof}, {PolicyBranchDomain, make([][32]byte, 7)},
+		} {
+			if err := VerifyPolicyLeafSpend(expectedRoot, PolicyLeafDomain, tc.domain, recPol.KeyPair.Algorithm,
+				recPol.KeyPair.PublicKey, recPol.SpendScript, tc.proof, spendDigest[:], sig, ctx); err != ErrPolicyProofInvalid {
+				t.Fatal("unexpected policy proof domain or depth accepted")
+			}
 		}
 		// Tampering one proof byte must fail clearly.
 		badProof := append([][32]byte(nil), recPol.MerkleProof...)
@@ -583,5 +601,18 @@ func TestConcurrentRetirement(t *testing.T) {
 	}
 	if kp, err := m.DeriveKeyPair(p); kp != nil || !errors.Is(err, ErrInactiveMaster) {
 		t.Fatal("retired master still active")
+	}
+}
+
+// Expected digest computed independently from the public SLH-DSA fixture
+// with literal length bytes 00 00 00 20 and 00 00 00 03.
+func TestPolicyLeafBigEndianLengths(t *testing.T) {
+	pub, err := hex.DecodeString("03ed541907a92fc1653b1ce7cce8cdb04e3d2774c58a4b7336fd125ef611f44e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ComputePolicyLeafHash(PolicyLeafDomain, pqc.AlgSLHDSASHA2128s, pub, []byte{1, 2, 3})
+	if hex.EncodeToString(got[:]) != "0c8e4259512358c64704a608c3b8e255dc49db8b863baadbc35cacacdf0edbe1" {
+		t.Fatal("policy leaf length framing changed")
 	}
 }

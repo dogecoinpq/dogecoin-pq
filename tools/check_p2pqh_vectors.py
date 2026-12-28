@@ -42,6 +42,8 @@ def decode(text):
 
 def check_generation(oracle, hd):
     """Reproduce the four published paths independently of Go."""
+    if hd["master_salt"] != "dogecoin-pq:hd-master:v1" or hd["derive_domain"] != "dogecoin-pq:hd-derive:v1":
+        raise ValueError("unexpected HD domain")
     seed = bytes.fromhex(hd["public_test_seed_hex"])
     prk = hmac.digest(b"dogecoin-pq:hd-master:v1", seed, "sha256")
     if hashlib.sha256(prk).hexdigest() != hd["prk_sha256_hex"]:
