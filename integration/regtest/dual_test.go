@@ -109,6 +109,10 @@ func prepareDual(t *testing.T) ([]byte, func() dualFixture) {
 			t.Fatal(err)
 		}
 		defer accounts.Close()
+		states := accounts.States()
+		if len(states) != 2 || states[0].Next != [3]uint32{1} || states[1].Next != [3]uint32{1, 1} {
+			t.Fatal("restored issuance cursors differ")
+		}
 		standard, err := accounts.Lookup(recovery.P2PQH, plan.Algorithm, plan.Account)
 		if err != nil {
 			t.Fatal(err)

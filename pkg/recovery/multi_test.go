@@ -74,6 +74,9 @@ func TestMultiBoundsAndAtomicity(t *testing.T) {
 	}
 	reject := func(raw, k []byte, n address.Network) {
 		t.Helper()
+		if blob, key, err := AdvanceMulti(raw, k, n, nil); blob != nil || key != nil || !errors.Is(err, ErrBackup) {
+			t.Fatal("checkpoint accepted an invalid source or processed metadata first")
+		}
 		if m, err := RestoreMulti(raw, k, n); m != nil || !errors.Is(err, ErrBackup) {
 			t.Fatal("partial restore or incorrect error")
 		}
@@ -117,6 +120,43 @@ func TestMultiBoundsAndAtomicity(t *testing.T) {
 	}
 	defer clear(k)
 	reject(dup, k, net)
+}
+
+func TestMultiAccountLifetime(t *testing.T) {
+	for _, empty := range []*MultiWallet{nil, {}} {
+		empty.Close()
+		if w, err := empty.Lookup(P2PQH, pqc.AlgMLDSA44, 0); w != nil || !errors.Is(err, ErrPlan) || len(empty.States()) != 0 {
+			t.Fatal("empty set")
+		}
+	}
+	p := multiPlans()
+	a, b := newSource(t, p[0]), newSource(t, p[1])
+	for _, bad := range [][]AccountSource{nil, {a, a}, {a, {Snapshot: b.Snapshot, Key: b.Key, State: AccountState{Plan: p[1], Next: [3]uint32{3}}}}} {
+		if _, _, err := PackMulti(bad, address.Regtest); !errors.Is(err, ErrPlan) {
+			t.Fatal("metadata error")
+		}
+	}
+	raw, k, err := PackMulti([]AccountSource{a, b}, address.Regtest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(k)
+	m, err := RestoreMulti(raw, k, address.Regtest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	w, err := m.Lookup(P2PQH, p[0].Algorithm, p[0].Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if _, err := m.Lookup(P2PQH, p[0].Algorithm, p[0].Account); !errors.Is(err, hd.ErrMasterRetired) {
+		t.Fatal("retired wallet")
+	}
+	if _, err := m.Lookup(P2PQH, p[1].Algorithm, p[1].Account); err != nil {
+		t.Fatal("other account retired")
+	}
 }
 
 func TestMultiAdvanceAndRetire(t *testing.T) {
@@ -227,10 +267,11 @@ func TestMultiFreshProcess(t *testing.T) {
 	plans := multiPlans()
 	net := address.Regtest
 	if os.Getenv("DPQ_MULTI_CHILD") == "1" {
-		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 16384))
+		const maxFixture = 1 << 20
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxFixture+1))
 		defer clear(raw)
 		size := 33 + len(plans)*63
-		if err != nil || len(raw) <= size+32 {
+		if err != nil || len(raw) <= size+32 || len(raw) > maxFixture {
 			t.Fatal("missing input")
 		}
 		m, err := RestoreMulti(raw[:size], raw[size:size+32], net)
@@ -254,6 +295,7 @@ func TestMultiFreshProcess(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			at := size + 32 + len(got)
 			got = append(got, publicSlots(t, w)...)
 			if p.Profile != P2PQH {
 				continue
@@ -261,8 +303,8 @@ func TestMultiFreshProcess(t *testing.T) {
 			// Each account has four fixed slots. Use its original external
 			// and change scripts from the public record supplied by the parent.
 			const width = 36
-			at := size + 32 + i*4*width
-			if at+4*width > len(raw) {
+			change := at + int(p.Counts[0])*width
+			if p.Counts[0] < 2 || p.Counts[1] == 0 || change+width > len(raw) {
 				t.Fatal("missing original scripts")
 			}
 			_, kp, err := w.P2PQHKey(hd.ChangeExternal, 1)
@@ -273,7 +315,7 @@ func TestMultiFreshProcess(t *testing.T) {
 			signers = append(signers, kp)
 			prev = append(prev, txv3.TxOut{ValueKoinu: 200000000, ScriptPubKey: raw[at+width : at+2*width]})
 			tx.Inputs = append(tx.Inputs, txv3.TxIn{PrevTxID: [32]byte{byte(i + 1)}, Sequence: 0xffffffff})
-			tx.Outputs = append(tx.Outputs, txv3.TxOut{ValueKoinu: 190000000, ScriptPubKey: raw[at+2*width : at+3*width]})
+			tx.Outputs = append(tx.Outputs, txv3.TxOut{ValueKoinu: 190000000, ScriptPubKey: raw[change : change+width]})
 		}
 		if !bytes.Equal(got, raw[size+32:]) {
 			t.Fatal("public outputs changed")

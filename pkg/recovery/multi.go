@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/hd"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
 )
 
@@ -58,11 +59,15 @@ func (m *MultiWallet) States() []AccountState {
 }
 
 // Lookup selects an exact identity. A short fingerprint or a positional index
-// cannot distinguish accounts safely. The result shares lifetime with m.
+// cannot distinguish accounts safely. Close the set after use.
+// Closing a returned wallet retires that account for every alias of the set.
 func (m *MultiWallet) Lookup(profile Profile, alg pqc.AlgorithmID, account uint32) (*Wallet, error) {
 	if m != nil {
 		w := m.wallets[accountID{profile, alg, account}]
-		if w != nil && w.master.IsActive() {
+		if w != nil {
+			if !w.master.IsActive() {
+				return nil, hd.ErrMasterRetired
+			}
 			alias := *w
 			return &alias, nil
 		}
@@ -94,15 +99,18 @@ func parseStates(body []byte, expected address.Network) ([]AccountState, error) 
 	for i := range states {
 		record := body[i*recordSize:][:recordSize]
 		p, err := decodePlan(record[:bodySize], expected)
-		if err != nil || seen[p.id()] {
+		if err != nil {
 			return nil, ErrBackup
+		}
+		if seen[p.id()] {
+			return nil, ErrPlan
 		}
 		seen[p.id()] = true
 		states[i].Plan = p
 		for b, limit := range p.Counts {
 			cursor := binary.BigEndian.Uint32(record[bodySize+b*4:])
 			if cursor > limit {
-				return nil, ErrBackup
+				return nil, ErrPlan
 			}
 			states[i].Next[b] = cursor
 		}
@@ -123,9 +131,11 @@ func sealMulti(body []byte) ([]byte, []byte, error) {
 
 // PackMulti consolidates independently generated v1 snapshots without
 // replacing their seeds. Store the new random key separately from the blob.
+// ErrPlan indicates invalid caller metadata or a duplicate identity.
+// ErrBackup indicates an invalid source artifact, key or network.
 func PackMulti(sources []AccountSource, expected address.Network) (snapshot, key []byte, err error) {
 	if len(sources) == 0 || len(sources) > MaxAccounts {
-		return nil, nil, ErrBackup
+		return nil, nil, ErrPlan
 	}
 	body := make([]byte, len(sources)*recordSize)
 	defer clear(body)
@@ -167,7 +177,8 @@ func openMulti(snapshot, key []byte, expected address.Network) ([]byte, []Accoun
 	states, err := parseStates(body, expected)
 	if err != nil {
 		clear(body)
-		return nil, nil, err
+		// Invalid state read from an archive is a backup error.
+		return nil, nil, ErrBackup
 	}
 	return body, states, nil
 }
