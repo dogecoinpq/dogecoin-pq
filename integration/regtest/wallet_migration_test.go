@@ -109,7 +109,11 @@ func TestHistoricalEncryptedMigration(t *testing.T) {
 	if old == "" {
 		t.Skip("set DOGECOIND_HISTORICAL for the Core 1.14.6 encrypted wallet test")
 	}
-	runWalletMigration(t, os.Getenv("DOGECOIND_WALLET"), old)
+	bin := os.Getenv("DOGECOIND_WALLET")
+	if bin == "" || os.Getenv("DOGECOIND_PQ") == "" {
+		t.Fatal("historical migration requires DOGECOIND_WALLET and DOGECOIND_PQ")
+	}
+	runWalletMigration(t, bin, old)
 }
 
 // Core shuts down on encryption. Make a cold copy only after a clean exit,
@@ -121,7 +125,7 @@ func encryptedBackup(t *testing.T, n *node, pass string) {
 	case err := <-n.done:
 		n.stopped = true
 		if err != nil {
-			t.Fatal("historical wallet shutdown failed")
+			t.Fatalf("historical wallet shutdown failed: %v", err)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("historical wallet did not stop after encryption")
@@ -137,8 +141,11 @@ func encryptedBackup(t *testing.T, n *node, pass string) {
 	}
 	size, err := io.Copy(dst, src)
 	closeErr := dst.Close()
-	if err != nil || closeErr != nil || size == 0 {
-		t.Fatal("cold wallet backup failed")
+	if err != nil || closeErr != nil {
+		t.Fatalf("cold wallet backup failed: copy=%v close=%v", err, closeErr)
+	}
+	if size == 0 {
+		t.Fatal("empty cold wallet backup")
 	}
 }
 
