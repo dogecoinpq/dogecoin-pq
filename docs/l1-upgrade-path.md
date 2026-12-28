@@ -77,3 +77,8 @@ boundaries, reorg and restart before considering any public deployment.
 The [stock Core Regtest test](../integration/regtest/README.md) checks the audit
 against the node's UTXO totals across a tip replacement. It also distinguishes
 a matching stripped txid from support for the full local Tx v3 encoding.
+
+The [C++ Regtest overlay](../integration/regtest/README.md#c-signature-experiment)
+checks a local ML-DSA-44 signature against a live funding output. It keeps the
+ordinary transaction decoder, mempool and consensus rules unchanged. Its result
+is specific to the reported tip and cannot authorize a spend.

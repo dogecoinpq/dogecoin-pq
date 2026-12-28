@@ -45,3 +45,27 @@ jobs:
           tar -xzf "$dir/$archive" -C "$dir" dogecoin-1.14.9/bin/dogecoind
           export DOGECOIND="$dir/dogecoin-1.14.9/bin/dogecoind"
           go test -race -count=1 -v -timeout=3m ./integration/regtest
+
+  core-pq-interop:
+    runs-on: ubuntu-24.04
+    container: debian:13-slim
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - name: Prepare isolated Core build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git patch pkg-config libevent-dev libssl-dev \
+            libboost-system-dev libboost-filesystem-dev libboost-thread-dev \
+            libboost-chrono-dev libboost-program-options-dev
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Compare stock Core and the C++ PQ Regtest overlay
+        run: bash integration/regtest/core/run-linux.sh

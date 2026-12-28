@@ -1,0 +1,15 @@
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -1347,3 +1347,5 @@
+ /* ************************************************************************** */
+-
++
++#include "rpc/pqregtest.h"
++
+ static const CRPCCommand commands[] =
+@@ -1371,4 +1373,5 @@
+ void RegisterMiningRPCCommands(CRPCTable &t)
+ {
++    pqregtest::Register(t);
+     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+         t.appendCommand(commands[vcidx].name, &commands[vcidx]);
