@@ -63,7 +63,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential python3 ca-certificates curl git patch pkg-config libevent-dev libssl-dev \
+            build-essential python3 ca-certificates curl git patch pkg-config libevent-dev libssl-dev libdb5.3++-dev \
             libboost-system-dev libboost-filesystem-dev libboost-thread-dev \
             libboost-chrono-dev libboost-program-options-dev
       - uses: actions/checkout@v4

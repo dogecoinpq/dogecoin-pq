@@ -26,12 +26,14 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
   patch --batch --fuzz=0 -p1 < "$here/core.patch"
   cp "$here/pqregtest.h" src/rpc/
   cp "$here/pqdual.h" src/
+  cp "$here/pqwallet.h" src/wallet/
   CXXFLAGS="-O0 -g0 -std=c++14 -Wno-deprecated-declarations" \
-    ./configure --disable-wallet --disable-tests --disable-bench --disable-zmq \
+    ./configure --enable-wallet --disable-tests --disable-bench --disable-zmq \
     --without-gui --without-miniupnpc --without-utils
   make -j"${JOBS:-3}" -C src dogecoind
 )
 export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
+export DOGECOIND_NATIVE_WALLET="$DOGECOIND_PQ"
 go test -race -count=1 -timeout=5m -v ./integration/regtest
