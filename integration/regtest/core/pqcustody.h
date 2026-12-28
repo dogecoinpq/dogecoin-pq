@@ -7,16 +7,22 @@
 #include "random.h"
 #include "txmempool.h"
 
-// A slot holds a compressed-key scalar and an independent ML-DSA-44 seed.
+// The internal HD record is outside the 0..255 random-slot RPC namespace.
+namespace pqregtest { constexpr uint32_t HD_ROOT = 256; }
+
+// A random slot holds an EC scalar and an independent ML-DSA-44 seed.
+// The reserved HD slot holds only a 32-byte profile-2 root.
 // The wrapping key is specific to the wallet, network, format and slot.
 // No caller receives vMasterKey. Only release plaintext after authentication.
 bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial& seed,
                                       std::vector<unsigned char>& record) const
 {
     LOCK(cs_KeyStore);
+    const int size = slot == pqregtest::HD_ROOT ? 32 : 64;
     if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot > 255 ||
-        (seal ? seed.size() != 64 : (!seed.empty() || record.size() != 92)))
+        (slot == pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
+        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_ROOT ||
+        (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";
     unsigned char label[sizeof(domain) + 4];
@@ -28,21 +34,21 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                    label, sizeof(label), key.data(), key.size(), &len) || len != key.size())
         return false;
 
-    // Fixed encoding: 12-byte random nonce | 64-byte ciphertext | 16-byte tag.
+    // Fixed encoding: 12-byte random nonce | 32- or 64-byte ciphertext | 16-byte tag.
     if (seal) {
-        record.resize(92);
+        record.resize(size+28);
         GetStrongRandBytes(record.data(), 12);
     }
     unsigned char* nonce = record.data();
     unsigned char* ciphertext = nonce + 12;
-    unsigned char* tag = ciphertext + 64;
-    CKeyingMaterial plain(64);
+    unsigned char* tag = ciphertext + size;
+    CKeyingMaterial plain(size);
     std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
     int written = 0, final = 0;
     unsigned char tail[EVP_MAX_BLOCK_LENGTH];
     if (!ctx || EVP_CipherInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, key.data(), nonce, seal) != 1 ||
         EVP_CipherUpdate(ctx.get(), seal ? ciphertext : plain.data(), &written,
-                         seal ? seed.data() : ciphertext, 64) != 1 || written != 64 ||
+                         seal ? seed.data() : ciphertext, size) != 1 || written != size ||
         (!seal && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, tag) != 1) ||
         EVP_CipherFinal_ex(ctx.get(), tail, &final) != 1 || final != 0)
         return false;
@@ -86,11 +92,12 @@ static uint32_t Slot(const UniValue& number)
 static const char SLOT_MARKER[] = "DPQ-SLOT-v1";
 struct SealedSlot
 {
+    size_t size;
     Bytes record;
 
     template<typename Stream> void Serialize(Stream& stream) const
     {
-        WalletCheck(record.size() == 92);
+        WalletCheck(record.size() == size);
         stream.write(SLOT_MARKER, sizeof(SLOT_MARKER));
         stream.write(reinterpret_cast<const char*>(record.data()), record.size());
     }
@@ -98,10 +105,10 @@ struct SealedSlot
     template<typename Stream> void Unserialize(Stream& stream)
     {
         char marker[sizeof(SLOT_MARKER)];
-        if (stream.size() != sizeof(marker) + 92) throw std::ios_base::failure("Invalid slot length");
+        if (stream.size() != sizeof(marker) + size) throw std::ios_base::failure("Invalid slot length");
         stream.read(marker, sizeof(marker));
         if (memcmp(marker, SLOT_MARKER, sizeof(marker))) throw std::ios_base::failure("Invalid slot version");
-        record.resize(92);
+        record.resize(size);
         stream.read(reinterpret_cast<char*>(record.data()), record.size());
     }
 };
@@ -116,13 +123,15 @@ public:
         // Do not acknowledge a key until the non-overwriting insert commits
         // synchronously. The DB destructor aborts any unfinished transaction.
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        WalletCheck(activeTxn && Write(std::make_pair(std::string("pqdual1"), slot), SealedSlot{record}, false));
+        const SealedSlot sealed{slot == HD_ROOT ? 60U : 92U, record};
+        WalletCheck(activeTxn && Write(std::make_pair(std::string("pqdual1"), slot), sealed, false));
         WalletCheck(TxnCommit());
+        IncrementUpdateCounter();
     }
 
     void Load(uint32_t slot, Bytes& record)
     {
-        SealedSlot sealed;
+        SealedSlot sealed{slot == HD_ROOT ? 60U : 92U, {}};
         WalletCheck(Read(std::make_pair(std::string("pqdual1"), slot), sealed));
         record.swap(sealed.record);
     }
@@ -150,7 +159,19 @@ struct DualKey
             WalletCheck(pwalletMain->CryptRegtestSlot(false, slot, seed, record));
             ec.Set(seed.begin(), seed.begin()+32, true);
         }
-        WalletCheck(ec.IsValid());
+        InitPQ(seed);
+        if (create) {
+            WalletCheck(pwalletMain->CryptRegtestSlot(true, slot, seed, record));
+            db.Store(slot, record);
+        }
+    }
+
+    DualKey(const CKeyingMaterial& profile, uint32_t account, uint32_t branch, uint32_t index);
+
+private:
+    void InitPQ(CKeyingMaterial& seed)
+    {
+        WalletCheck(ec.IsValid() && seed.size() == 64);
         OSSL_PARAM params[] = {
             OSSL_PARAM_construct_octet_string("seed", seed.data()+32, 32),
             OSSL_PARAM_construct_end()
@@ -163,12 +184,9 @@ struct DualKey
         pq.reset(raw);
         size_t n = pub.size();
         WalletCheck(EVP_PKEY_get_raw_public_key(pq.get(), pub.data(), &n) == 1 && n == pub.size());
-        if (create) {
-            WalletCheck(pwalletMain->CryptRegtestSlot(true, slot, seed, record));
-            db.Store(slot, record);
-        }
     }
 
+public:
     CScript Script() const
     {
         return DualScript(ToByteVector(KeyHash(pub)), ToByteVector(ec.GetPubKey().GetID()));
@@ -220,6 +238,34 @@ static UniValue WalletSlot(const JSONRPCRequest& request, bool create)
 static UniValue CreateDualKey(const JSONRPCRequest& request) { return WalletSlot(request, true); }
 static UniValue GetDualKeyScript(const JSONRPCRequest& request) { return WalletSlot(request, false); }
 
+static UniValue SignToScript(const uint256& id, int32_t vout, const DualKey& source,
+                             const CScript& destination, CAmount value, CAmount fee)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pwalletMain->cs_wallet);
+    CCoins coins;
+    if (!pcoinsTip->GetCoins(id, coins) || coins.IsCoinBase() || pwalletMain->IsLockedCoin(id, vout))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected confirmed unlocked non-coinbase input");
+    {
+        LOCK(mempool.cs);
+        mempool.pruneSpent(id, coins);
+    }
+    if (!coins.IsAvailable(vout) || coins.vout[vout].nValue != value)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unavailable input or amount mismatch");
+    const CTxOut& prev = coins.vout[vout];
+    if (source.Script() != prev.scriptPubKey || destination == prev.scriptPubKey)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Source or destination mismatch");
+    CMutableTransaction tx;
+    tx.nVersion = 2;
+    tx.vin.emplace_back(COutPoint(id, vout));
+    tx.vout.emplace_back(value - fee, destination);
+    if (tx.vout[0].IsDust(CWallet::discardThreshold))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Output below wallet discard threshold");
+    RequireCustody();
+    source.Sign(tx, prev);
+    return EncodeHexTx(tx);
+}
+
 // Narrow self-transfer only. No caller-supplied digests, arbitrary scripts,
 // implicit fee calculation, automatic coin selection, reservation or relay.
 static UniValue SignDualTransfer(const JSONRPCRequest& request)
@@ -242,36 +288,25 @@ static UniValue SignDualTransfer(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dual transfer parameters");
 
     LOCK2(cs_main, pwalletMain->cs_wallet);
-    const uint256 id = uint256S(txid);
-    CCoins coins;
-    if (!pcoinsTip->GetCoins(id, coins) || coins.IsCoinBase() || pwalletMain->IsLockedCoin(id, vout))
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected confirmed unlocked non-coinbase input");
-    {
-        LOCK(mempool.cs);
-        mempool.pruneSpent(id, coins);
-    }
-    if (!coins.IsAvailable(vout) || coins.vout[vout].nValue != value)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unavailable input or amount mismatch");
-    const CTxOut& prev = coins.vout[vout];
     LOCK(cs_nWalletUnlockTime);
+    RequireCustody();
     const DualKey source(from);
     const CScript destination = DualKey(to).Script();
-    if (source.Script() != prev.scriptPubKey || dest != HexStr(destination) || destination == prev.scriptPubKey)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Slot or destination mismatch");
-    CMutableTransaction tx;
-    tx.nVersion = 2;
-    tx.vin.emplace_back(COutPoint(id, vout));
-    tx.vout.emplace_back(value - fee, destination);
-    if (tx.vout[0].IsDust(CWallet::discardThreshold))
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Output below wallet discard threshold");
-    RequireCustody();
-    source.Sign(tx, prev);
-    return EncodeHexTx(tx);
+    if (dest != HexStr(destination))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Destination mismatch");
+    return SignToScript(uint256S(txid), vout, source, destination, value, fee);
 }
+
+} // namespace pqregtest
+
+#include "wallet/pqhdwallet.h"
+
+namespace pqregtest {
 
 static void RegisterCustody(CRPCTable& table)
 {
     if (!CustodyEnabled()) return;
+    RegisterHDWallet(table);
     static const CRPCCommand commands[] = {
         {"regtest", "createdualkey", &CreateDualKey, false, {"slot"}},
         {"regtest", "getdualkeyscript", &GetDualKeyScript, true, {"slot"}},

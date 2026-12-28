@@ -174,3 +174,52 @@ signatures with Go and confirms the explicit spend on two nodes. Negative
 cases include disabled custody, plaintext wallets, corrupt record tags,
 occupied and absent slots, wallet locks, unlock expiry, locked coins,
 incorrect destinations and inputs already spent in the mempool or chain.
+
+### Deterministic recovery and dual payments
+
+Only the isolated Regtest overlay supports these methods. Add
+`-pqhdwallet=1` to the three custody flags above. An encrypted unlocked test
+wallet is required. Enabling this option permits signing payments to other
+wallets. The existing `signdualtransfer` method remains self-transfer only.
+All tests use disposable wallets.
+
+1. Call `initdualhd` once. This creates an independent random 32-byte root
+   in reserved DB slot 256 using the existing slot key derivation and marker,
+   a 12-byte nonce, 32-byte ciphertext and 16-byte tag. The public result is
+   the first recipient at [0,0,0]. No path can select slot 256. Creation
+   cannot replace an existing or damaged record.
+2. Make a full encrypted `backupwallet` **after initialization**. Restore
+   a copy in a fresh isolated node and compare the first recipient before
+   funding. If a root is absent or corrupt, stop and check the backup.
+   Creating a new root cannot recover a missing one. Earlier random slots
+   still require backups taken after their individual creation.
+3. Call `getdualrecipient path` to reproduce a script and recipient ID. A
+   path is [account,branch,index] for HD or [slot] for existing random
+   slots. Account is uint32, branch is receive (0) or change (1), and
+   index is 0..2047. Record issued paths and public scripts independently.
+   No automatic issue counter, rollback protection or address reuse check
+   is provided. A root backup reproduces later keys, not later metadata.
+4. Replay the chain and call `getdualbalance start_path count`. Scan one
+   branch in windows of 1..64 sequential indices, or a single old slot
+   with count 1. Each result is specific to the returned path range and
+   best block. Never add overlapping ranges or results from different tips.
+   The RPC uses the Core UTXO cursor after a chainstate flush. It excludes
+   coinbase and incoming unconfirmed payments. Confirmed totals include
+   locked and mempool-spent coins. Available totals exclude both.
+   This scan fails on a stale cursor or over 100,000 entries, 32 MiB of
+   serialized coin values or 1,024 matched outputs. It holds the chain
+   lock during the scan and is for small local chains. It leaves legacy
+   `getbalance`, automatic coin selection and transaction history unchanged.
+5. Independently confirm the recipient ID with the payee. The ID is the
+   hex of SHA256 over ASCII `dogecoin-pq:regtest:dual-recipient:v1`, NUL
+   and the 68 script bytes, in digest byte order. It detects a mismatched
+   script but cannot authenticate the payee if both values are substituted.
+   Use `signdualpayment txid vout path script recipient_id input_koinu fee_koinu`.
+   The caller selects one available input and the lowercase destination
+   script. **The entire input minus the fee goes to that destination.**
+   There is no change or additional output. Review the signed bytes before
+   separate broadcast. Signing does not reserve the input.
+
+The root follows the [profile 2 derivation](../../docs/DIP-PQ-0005-wallet-derivation-and-recovery.md).
+It does not reuse the Core BIP-32 seed or export a Go snapshot. The new
+methods issue existing Regtest v2 dual scripts, not mainnet addresses.
