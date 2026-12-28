@@ -1,0 +1,52 @@
+{
+  "derive_domain": "dogecoin-pq:hd-derive:v1",
+  "derived_addresses": [
+    {
+      "account": 0,
+      "alg_id": 17,
+      "change": 0,
+      "ecdsa_pubkey_hex": "02947a49ecbb67f2537d4a4ae36f4f5b3e0b452b71223303ed6d4c62b85a8c971c",
+      "index": 0,
+      "name": "mainnet_hybrid_0x11_receive_0",
+      "network": "dq",
+      "p2pqh_address": "dq1qqgnjm5ca2xgrcan98gjk6jzg2kutegc6hlx5jus5l7mnqp7n4hk3mg7vcrne",
+      "pubkey_hash_hex": "396e98ea8c81e3b329d12b6a4242adc5e518d5fe6a4b90a7fdb9803e9d6f68ed"
+    },
+    {
+      "account": 0,
+      "alg_id": 1,
+      "change": 0,
+      "index": 0,
+      "name": "mainnet_mldsa44_receive_0",
+      "network": "dq",
+      "p2pqh_address": "dq1qqqe598ftm5wry7vu0a0m7dthzudfxnrh6vqew32jlejwr4d6cv25hs08tfv0",
+      "pubkey_hash_hex": "9a14e95ee8e193cce3fafdf9abb8b8d49a63be980cba2a97f3270eadd618aa5e"
+    },
+    {
+      "account": 0,
+      "alg_id": 2,
+      "change": 1,
+      "index": 5,
+      "name": "testnet_mldsa65_change_5",
+      "network": "tdq",
+      "p2pqh_address": "tdq1qqp2fexwygzr20mhr3mfc084gp7d3ezdf2uk39zat7yqeg6fc7jr80cg07x6l",
+      "pubkey_hash_hex": "a4e4ce2204353f771c769c3cf5407cd8e44d4ab968945d5f880ca349c7a433bf"
+    },
+    {
+      "account": 0,
+      "alg_id": 3,
+      "change": 2,
+      "index": 0,
+      "name": "regtest_slhdsa128s_emergency_0",
+      "network": "rdq",
+      "p2pqh_address": "rdq1qqpcu94hefzycmpsdu4nl796c20mytcxmszeuwk73wmhukclapzpzfgpe7xn3",
+      "pubkey_hash_hex": "8e16b7ca444c6c306f2b3ff8bac29fb22f06dc059e3ade8bb77e5b1fe8441125",
+      "slhdsa_pubkey_hex": "03ed541907a92fc1653b1ce7cce8cdb04e3d2774c58a4b7336fd125ef611f44e"
+    }
+  ],
+  "master_salt": "dogecoin-pq:hd-master:v1",
+  "prk_sha256_hex": "e5366f26201465070abeb39f32064bcc703e7fcb4d7b75a90482a6544a5609ef",
+  "public_test_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "schema": "dogecoin-pq/hd-vectors/v1",
+  "warning": "PUBLIC SYNTHETIC TEST SEED ONLY — NEVER USE FOR REAL FUNDS"
+}
