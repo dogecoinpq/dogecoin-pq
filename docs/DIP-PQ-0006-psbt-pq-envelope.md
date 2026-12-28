@@ -311,3 +311,57 @@ manufacturer attestation, persistent enrollment, revocation service,
 firmware integrity check, human presence proof or isolated screen.
 The Go host and signer share a process. Board memory, USB drivers and
 physical hardware remain outside this simulation.
+
+## Local pairing, revocation and separate signer process
+
+Use the following additional synthetic scenarios on Linux and macOS.
+
+```sh
+go run ./cmd/device-sim process approve
+go run ./cmd/device-sim process decline
+go run ./cmd/device-sim process revoke
+```
+
+The host starts the same executable as a child with an isolated environment,
+an inherited one-way bootstrap pipe and a Unix socket pair. The child creates
+the disposable wallet, trusted coins, signing keys and identity. It provides
+the host with public pins, their fingerprint and one synthetic unsigned
+envelope over the private bootstrap pipe. That pipe models trusted enrollment
+and carries no private keys. The TLS session uses a separate socket.
+Simulated review rows go to stderr and the host summary goes to stdout.
+A scenario selects the simulated button. There is no network listener.
+
+PairStore is a host registry on a trusted local Unix filesystem. Create a
+dedicated mode-0700 directory. For real enrollment the operator would have
+to compare the **entire** fingerprint over an independent trusted path.
+Do not enroll a key discovered through an untrusted connection.
+
+- PairFingerprint is SHA-256 over ASCII `dogecoin-pq:pair:regtest:v1`, a
+  zero byte, the fixed-size 1,312-byte ML-DSA-44 public key and the exact
+  TLS leaf certificate DER. Enroll requires a matching fingerprint and
+  publishes a non-replacing mode-0600 file named by the hex fingerprint
+  plus `.pair`. Its payload is the public key followed by the certificate.
+- PairStore.Exchange reloads the record, verifies the fingerprint and
+  checks for revocation before TLS, after authentication and before
+  returning the signed envelope. The host must use this entry point to
+  enforce registry policy. The older raw and direct-pin APIs do not
+  consult this local store.
+- Revoke writes a durable denial marker named by the hex SHA-256 digest
+  of ASCII `dogecoin-pq:revoke:regtest:v1`, a zero byte and the ML-DSA
+  public key, followed by `.revoked`. Any marker blocks the identity,
+  including enrollment under a replacement TLS certificate. Keep both
+  records. Provision a new independent key pair for replacement.
+  `device-sim revoke <directory> <fingerprint>` applies this change to
+  an existing local registry. Revocation cannot undo prior signing or
+  recall a transaction already sent. A concurrent session can still
+  reach the device before the host observes a revocation.
+
+The revoke scenario first verifies a signed payment. A separate host
+process reopens the registry and revokes the device. The same signer
+checks that a fresh socket receives EOF before even a TLS handshake.
+Re-enrollment is rejected. The demo removes its temporary registry at
+exit. Applications using PairStore retain records across host restarts.
+Device keys remain ephemeral. Protect the registry from deletion and
+rollback. There is no remote revocation service, host authentication,
+trusted physical display or hardware attestation. The child runs as the
+same OS user and provides process separation only.

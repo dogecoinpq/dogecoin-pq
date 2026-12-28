@@ -94,7 +94,9 @@ go run ./cmd/dogepq migrate-commit \
 Run `go run ./cmd/device-sim approve` to inspect a synthetic Regtest payment,
 verified change and fee. Use `decline` or `wrong-pin` to exercise refusal
 and failed pairing. The [authenticated simulator](docs/DIP-PQ-0006-psbt-pq-envelope.md#paired-regtest-simulator-experimental)
-uses an in-memory link and accepts no real wallet data.
+uses an in-memory link and accepts no real wallet data. On macOS or Linux,
+run `go run ./cmd/device-sim process revoke` to exercise a separate signer
+process, on-disk host revocation and a blocked reconnect.
 
 ## Cross-Language Test Vectors
 
