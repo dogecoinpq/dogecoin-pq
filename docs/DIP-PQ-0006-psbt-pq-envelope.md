@@ -11,7 +11,7 @@
 
 Post-quantum Dogecoin transactions carry multi-kilobyte public keys and signatures (`ML-DSA-44`: 3,732 B pubkey+sig; `Hybrid 0x11`: 3,837 B; `SLH-DSA-SHA2-128s`: 7,888 B). Constrained hardware signers, cold-storage devices, and multi-party watch-only coordinators need a deterministic, strictly bounded interchange format that closes three real-world wallet failure modes:
 
-1. **Fee-Overpayment Attacks**: A compromised watch-only host could omit or falsify prevout values so a hardware display under-reports the miner fee. `PSBT-PQ v1` **mandates** the exact `Prevout` (`ValueKoinu` + `ScriptPubKey`) for **every** input in the envelope, and every `DIP-PQ-0003` `PQSigHash` commits to `hashAmounts` and `hashScriptPubKeys` across all inputs.
+1. **Fee review**. The displayed fee is the difference between the supplied input and output totals. Independently verify input values and scripts against a trusted chain view. A signature covers only the fields specified by its mode.
 2. **Fake Change-Label Attacks**: A compromised host could label an attacker-controlled address as "change". `PSBT-PQ v1` carries optional `ChangeOrigin` derivation metadata (`MasterFingerprint`, `AlgID`, hardened path) that the signer treats strictly as **unverified hint data** (`UnverifiedDeclaredChangeKoinu`). `Inspect()` **never** subtracts unverified change from `ExternalOutputKoinu` (so `ExternalOutputKoinu == TotalOutputKoinu` conservatively). Only after the signer independently derives its own public key for that path and passes constant-time `VerifyOutputChange` via `InspectVerified()` is that output counted in `VerifiedChangeKoinu` and excluded from `ExternalOutputKoinu`.
 3. **Silent Legacy-Rule Fallback**: During opt-in migration ([`docs/legacy-wallet-migration.md`](legacy-wallet-migration.md)), a transaction may mix P2PQH outputs with legacy change or `OP_RETURN` outputs. `Inspect()` explicitly decodes every native `P2PQH` output to its network-bound Bech32m address (`dq`/`tdq`/`rdq`) and flags every non-P2PQH output (`IsLegacyOrOther = true`) so wallet UIs warn users clearly.
 
@@ -129,10 +129,25 @@ EnvelopeID = SHA256(
 
 ## 5. Air-Gapped Role Pipeline
 
+The two display flags describe the requested native signing mode, including
+before signing. Prevout coverage includes outpoints, amounts and scripts.
+SINGLE selects the output at the input index. ANYONECANPAY covers only
+the current input's prevout. Both flags are false for legacy rows.
+
+| Mode | CommitsAllPrevouts | CommitsAllOutputs |
+|---|---|---|
+| 0x01 ALL | true | true |
+| 0x03 SINGLE | true | false |
+| 0x81 ALL + ANYONECANPAY | false | true |
+| 0x83 SINGLE + ANYONECANPAY | false | false |
+
+
 1. **Creator (`New`)**: Builds an unsigned envelope from a `Tx v3` and full `prevouts`, validates fee non-negativity, deep-copies all slices, and optionally attaches `KeyOrigin` / `ChangeOrigin` hints.
 2. **Inspector / Hardware Display (`Inspect`, `InspectVerified`, `VerifyOutputChange`)**:
    - `Inspect()` displays `EnvelopeID`, `Network`, exact `TotalInputKoinu`, `TotalOutputKoinu`, `FeeKoinu`, conservative `ExternalOutputKoinu == TotalOutputKoinu`, `UnverifiedDeclaredChangeKoinu`, per-output Bech32m addresses, and explicit warnings for non-P2PQH outputs (`IsLegacyOrOther`) and outstanding legacy input verification (`LegacyVerificationOutstanding`).
+   - Review each input mode before approval. Warn when `HasRestrictedP2PQHScope` is set. An individual restricted signature cannot guarantee the final fee. Inspect the final transaction again. Legacy signature scope is unknown here. The envelope identifier excludes mode choices, so compare those separately.
    - `InspectVerified(derivedChangePubKeys)` runs constant-time `VerifyOutputChange` on every supplied change output; only cryptographically verified change outputs are counted in `VerifiedChangeKoinu` and subtracted from `ExternalOutputKoinu`.
+   - Pin the network and account independently. For automatic DIP-PQ-0005 change recognition use the internal branch, verify the account and algorithm, and derive the public key locally. A four-byte fingerprint is a lookup hint only.
 3. **Air-Gapped Signer (`SignInput`, `SignMatching`)**:
    - Verifies `KeyPair` algorithm and constant-time `PubKeyHash` match against the input's `prevout_spk`.
    - Computes `PQSigHash` via a single `txv3.PrecomputeHashes` pass and attaches the verified `PartialSig`.

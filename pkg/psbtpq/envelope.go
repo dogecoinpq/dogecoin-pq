@@ -3,8 +3,8 @@
 // (Tx v3) transactions.
 //
 // Design goals:
-//   - Mandatory prevout values & scriptPubKeys on every input (eliminating
-//     fee-overpayment attacks on hardware wallet displays).
+//   - Mandatory prevout values and scripts for envelope fee calculation.
+//     Signers independently verify prevouts and review each signing scope.
 //   - Constant-time change-address verification (VerifyOutputChange) so signers
 //     never blindly trust host-supplied change labels.
 //   - Invariant EnvelopeID across Creator -> Signer -> Combiner -> Finalizer.
@@ -258,6 +258,10 @@ type InputSummary struct {
 	HasOrigin       bool
 	Signed          bool
 	IsLegacyOrOther bool
+	// Scope describes the requested P2PQH mode even before signing.
+	// Both fields are false on legacy inputs, whose scope is unknown here.
+	CommitsAllPrevouts bool
+	CommitsAllOutputs  bool
 }
 
 // OutputSummary describes one output for hardware display inspection.
@@ -288,7 +292,8 @@ type Summary struct {
 	Network                       address.Network
 	TotalInputKoinu               uint64
 	TotalOutputKoinu              uint64
-	FeeKoinu                      uint64
+	FeeKoinu                      uint64 // Computed from supplied prevouts only.
+	HasRestrictedP2PQHScope       bool   // At least one P2PQH mode omits other prevouts or outputs.
 	VerifiedChangeKoinu           uint64
 	UnverifiedDeclaredChangeKoinu uint64
 	ExternalOutputKoinu           uint64 // Conservative: TotalOutputKoinu - VerifiedChangeKoinu
@@ -614,6 +619,14 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 			IsLegacyOrOther: !isP2PQH,
 		}
 		if isP2PQH {
+			if !in.SigHashType.Valid() {
+				return nil, txv3.ErrInvalidSigHashType
+			}
+			row.CommitsAllPrevouts = in.SigHashType == txv3.SigHashAll || in.SigHashType == txv3.SigHashSingle
+			row.CommitsAllOutputs = in.SigHashType == txv3.SigHashAll || in.SigHashType == txv3.SigHashAllAnyoneCanPay
+			if !row.CommitsAllPrevouts || !row.CommitsAllOutputs {
+				s.HasRestrictedP2PQHScope = true
+			}
 			s.P2PQHInputCount++
 			row.Algorithm = alg
 			addr, err := address.EncodeP2PQHHash(e.Network, alg, pkHash)

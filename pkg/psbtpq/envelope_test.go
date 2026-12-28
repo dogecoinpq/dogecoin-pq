@@ -905,3 +905,63 @@ func TestDIP0005OriginMappingAndRecoveryInterop(t *testing.T) {
 		t.Fatalf("VerifyAllP2PQHInputs: %v", err)
 	}
 }
+
+func TestSigningScopeDisplay(t *testing.T) {
+	kp, err := pqc.GenerateKey(pqc.AlgMLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(kp.PrivateKey)
+	spk := mustP2PQHScript(t, kp)
+	legacy := makeLegacyP2PKHScript(2)
+	tx := &txv3.Tx{Version: 3, Inputs: []txv3.TxIn{{PrevTxID: [32]byte{1}}, {PrevTxID: [32]byte{2}}},
+		Outputs: []txv3.TxOut{{ValueKoinu: 70, ScriptPubKey: spk}, {ValueKoinu: 20, ScriptPubKey: legacy}}}
+	prev := []txv3.TxOut{{ValueKoinu: 80, ScriptPubKey: spk}, {ValueKoinu: 20, ScriptPubKey: legacy}}
+	base, err := New(address.Regtest, tx, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode            txv3.SigHashType
+		inputs, outputs bool
+	}{
+		{txv3.SigHashAll, true, true},
+		{txv3.SigHashSingle, true, false},
+		{txv3.SigHashAllAnyoneCanPay, false, true},
+		{txv3.SigHashSingleAnyoneCanPay, false, false},
+	} {
+		e := base.Clone()
+		if err := e.SetInputSigHash(0, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		for _, signed := range []bool{false, true} {
+			if signed {
+				if err := e.SignInput(0, kp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, err := e.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := UnmarshalBinary(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := decoded.Inspect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, other := s.Inputs[0], s.Inputs[1]
+			if in.Signed != signed || in.SigHashType != tc.mode || in.CommitsAllPrevouts != tc.inputs ||
+				in.CommitsAllOutputs != tc.outputs || s.HasRestrictedP2PQHScope != (!tc.inputs || !tc.outputs) ||
+				other.CommitsAllPrevouts || other.CommitsAllOutputs || !s.LegacyVerificationOutstanding || s.FeeKoinu != 10 {
+				t.Fatalf("incorrect signing scope for mode %02x (signed=%v)", tc.mode, signed)
+			}
+		}
+	}
+	base.Inputs[0].SigHashType = 0
+	if _, err := base.Inspect(); !errors.Is(err, txv3.ErrInvalidSigHashType) {
+		t.Fatal("invalid display mode")
+	}
+}
