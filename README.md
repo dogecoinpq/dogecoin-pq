@@ -101,3 +101,21 @@ Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) be
 ## Disclaimer
 
 This repository contains **experimental cryptographic research and draft proposals**. Do **not** use these experimental keys or address formats to custody real mainnet funds until formally audited and adopted by consensus.
+
+### Read-only exposure report
+
+Use a public snapshot or a trusted local Core node. The RPC client accepts a
+numeric loopback address only, without URL credentials, paths or query strings.
+Set `DOGECOIN_RPC_USER` and `DOGECOIN_RPC_PASS` in the environment of the audit
+process if authentication is required. Do not put credentials in command lines.
+Only `getblockcount`, `getblockhash` and `getblock` are requested.
+
+```sh
+dogepq audit-exposure -snapshot pkg/audit/testdata/synthetic_regtest_snapshot.json
+dogepq audit-exposure -rpc-url http://127.0.0.1:18443 -net regtest -end-height 10
+```
+
+The network name is a report label. Scans use memory proportional to the UTXO
+set and observed public key hashes. Use a stable chain tip and repeat the scan
+after a reorganization. Partial ranges omit earlier outputs and disclosures.
+The report is a script-pattern estimate, not a wallet balance or a safety guarantee.

@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
 )
 
 func TestExactWireFramingHelpers(t *testing.T) {
@@ -44,6 +46,58 @@ func TestExactWireFramingHelpers(t *testing.T) {
 	base, wit := DIP0003TxV3Sizes(1, 2, 1312, 2420)
 	if base != 141 || wit != 3743 {
 		t.Fatalf("DIP0003TxV3Sizes(1,2,1312,2420) = (%d, %d), want (141, 3743)", base, wit)
+	}
+}
+
+func TestDIP0003TxV3SizesMatchesRealTxV3(t *testing.T) {
+	for _, alg := range []pqc.AlgorithmID{pqc.AlgMLDSA44, pqc.AlgHybridSecp256k1MLDSA44} {
+		spec, err := pqc.SpecOf(alg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kp, err := pqc.GenerateKey(alg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := address.PubKeyHash(alg, kp.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spk, err := txv3.P2PQHScriptPubKey(alg, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := []txv3.TxOut{
+			{ValueKoinu: 500_000_000, ScriptPubKey: spk},
+			{ValueKoinu: 500_000_000, ScriptPubKey: spk},
+		}
+		tx := &txv3.Tx{
+			Version: txv3.Version3,
+			Inputs: []txv3.TxIn{
+				{PrevTxID: [32]byte{1}, PrevVout: 0, Sequence: 0xffffffff},
+				{PrevTxID: [32]byte{2}, PrevVout: 1, Sequence: 0xffffffff},
+			},
+			Outputs: []txv3.TxOut{
+				{ValueKoinu: 600_000_000, ScriptPubKey: spk},
+				{ValueKoinu: 399_000_000, ScriptPubKey: spk},
+			},
+		}
+		if err := txv3.SignP2PQHInputs(tx, prev, address.Regtest, []txv3.InputSignRequest{
+			{InputIndex: 0, SigHashType: txv3.SigHashAll, KeyPair: kp},
+			{InputIndex: 1, SigHashType: txv3.SigHashAll, KeyPair: kp},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, realBase, realFull, err := tx.Weight()
+		if err != nil {
+			t.Fatal(err)
+		}
+		realWit := realFull - realBase
+		wantBase, wantWit := DIP0003TxV3Sizes(2, 2, spec.PubKeyBytes, spec.SigBytes)
+		if wantBase != realBase || wantWit != realWit {
+			t.Fatalf("%s 2-in-2-out size mismatch: model=(base=%d, wit=%d) vs real txv3=(base=%d, wit=%d)",
+				spec.Name, wantBase, wantWit, realBase, realWit)
+		}
 	}
 }
 

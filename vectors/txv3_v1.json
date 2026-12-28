@@ -1,0 +1,81 @@
+{
+  "schema": "dogecoin-pq/txv3-vectors/v1",
+  "sighash_tag": "dogecoin-pq:sighash:v3",
+  "tx": {
+    "version": 3,
+    "locktime": 500000,
+    "inputs": [
+      {
+        "prev_txid_wire_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "prev_vout": 0,
+        "sequence": 4294967295
+      },
+      {
+        "prev_txid_wire_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "prev_vout": 1,
+        "sequence": 4294967294
+      }
+    ],
+    "prevouts": [
+      {
+        "value_koinu": 100000000000,
+        "script_pubkey_hex": "00220011aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "value_koinu": 50000000000,
+        "script_pubkey_hex": "00220001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ],
+    "outputs": [
+      {
+        "value_koinu": 90000000000,
+        "script_pubkey_hex": "00220011cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      {
+        "value_koinu": 59900000000,
+        "script_pubkey_hex": "00220001dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    ],
+    "stripped_hex": "030000000211111111111111111111111111111111111111111111111111111111111111110000000000ffffffff22222222222222222222222222222222222222222222222222222222222222220100000000feffffff0200046bf4140000002400220011cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc007751f20d0000002400220001dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd20a10700",
+    "txid_wire_hex": "2f2db9acb1ba63d3414b9d77add62f0666ce85fcfc419acaf8fc688ee70afa93"
+  },
+  "sighash_cases": [
+    {
+      "name": "input0_hybrid_all",
+      "input_index": 0,
+      "sighash_type": 1,
+      "alg_id": 17,
+      "digest_hex": "c893ad645034bdd23cba6d4a2656988b9b9df07aa5c1249dae6b8f4785e27a1c"
+    },
+    {
+      "name": "input0_hybrid_single",
+      "input_index": 0,
+      "sighash_type": 3,
+      "alg_id": 17,
+      "digest_hex": "75fcb7e2788ba3e7fd26f590a2435ca0b2a05f1d13074f7071cfe92b2e62bdc1"
+    },
+    {
+      "name": "input0_hybrid_all_acp",
+      "input_index": 0,
+      "sighash_type": 129,
+      "alg_id": 17,
+      "digest_hex": "5a5278a6ca5223532043ee94625d04055d33624e118214f8a0dfeeda7b5e2855"
+    },
+    {
+      "name": "input1_mldsa44_single_acp",
+      "input_index": 1,
+      "sighash_type": 131,
+      "alg_id": 1,
+      "digest_hex": "b200b8c28dfb0a24b214deb4dde380a35f62b6577b7625cd1c426d9346dcf7de"
+    }
+  ],
+  "coinbase_commitment": {
+    "tx_wtxids_wire_hex": [
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    ],
+    "witness_merkle_root_hex": "827e6e137f5dca3f7ea0cd17215b3f21bec92045a475eae1c43874ea8435090e",
+    "nonce_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "commitment_script_hex": "6a24647071773ab3452b6db27fd71d3ec012910ebb24d906a5959f248d094bf337453162460d"
+  }
+}

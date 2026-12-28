@@ -42,6 +42,8 @@ func main() {
 			os.Exit(2)
 		}
 		must(verifyDraft(os.Stdin, os.Stdout))
+	case "audit-exposure":
+		cmdAuditExposure(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -60,6 +62,7 @@ Usage:
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
   dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
+  dogepq audit-exposure (-snapshot <file.json> | -rpc-url <url>) [-format json|markdown]
   dogepq bench          [-n 5]
   dogepq compare-l1     [-alg mldsa44|hybrid-mldsa44|mldsa65|slhdsa128s] [-format markdown|json]`)
 }
