@@ -25,10 +25,13 @@ import (
 )
 
 type node struct {
-	url, auth string
-	peer      string
-	backupDir string
-	client    *http.Client
+	url, auth  string
+	peer       string
+	backupDir  string
+	walletFile string
+	done       <-chan error
+	stopped    bool
+	client     *http.Client
 }
 
 type rpcError struct {
@@ -103,6 +106,7 @@ type options struct {
 	pq, dual, listen, standard bool
 	wallet                     bool
 	restore                    *node
+	historical                 bool
 }
 
 func startNode(t *testing.T, bin string, opts options) *node {
@@ -154,18 +158,20 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	if opts.wallet {
 		// Only brand new test directories. Never accept a user wallet path.
 		n.backupDir = t.TempDir()
+		n.walletFile = filepath.Join(dir, "regtest", "wallet.dat")
 		cmd.Args = append(cmd.Args, "-backupdir="+n.backupDir, "-keypool=10")
 		if opts.restore != nil {
 			if opts.restore.backupDir == "" {
 				t.Fatal("expected a disposable wallet node")
 			}
-			const name = "regtest-copy.dat"
-			opts.restore.must(t, "backupwallet", nil, name)
+			if !opts.restore.stopped {
+				opts.restore.must(t, "backupwallet", nil, backupName)
+			}
 			chainDir := filepath.Join(dir, "regtest")
 			if err := os.Mkdir(chainDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Rename(filepath.Join(opts.restore.backupDir, name), filepath.Join(chainDir, "wallet.dat")); err != nil {
+			if err := os.Rename(filepath.Join(opts.restore.backupDir, backupName), filepath.Join(chainDir, "wallet.dat")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -191,10 +197,14 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
+	n.done = done
 	go func() { done <- cmd.Wait(); close(done) }()
 	ready := false
 	t.Cleanup(func() {
 		defer n.client.CloseIdleConnections()
+		if n.stopped {
+			return
+		}
 		if ready {
 			if err := n.call("stop", nil); err != nil {
 				t.Errorf("stop private test daemon: %v", err)
@@ -234,8 +244,12 @@ func startNode(t *testing.T, bin string, opts options) *node {
 				Connections int
 			}
 			n.must(t, "getnetworkinfo", &network)
-			if network.Version != 1140900 || network.Connections != 0 {
-				t.Fatalf("expected isolated Core 1.14.9, got version %d with %d peers", network.Version, network.Connections)
+			wantVersion := 1140900
+			if opts.historical {
+				wantVersion = 1140600
+			}
+			if network.Version != wantVersion || network.Connections != 0 {
+				t.Fatalf("expected isolated Core %d, got version %d with %d peers", wantVersion, network.Version, network.Connections)
 			}
 			return n
 		}
