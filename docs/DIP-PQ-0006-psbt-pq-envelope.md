@@ -258,3 +258,56 @@ Run `python3 tools/check_device_link.py` on Unix. This connects the host and
 signer through a fresh raw pseudo-terminal using disposable Regtest accounts.
 It also runs the in-memory approval, rejection and policy checks. Real HID
 adapters, APDUs, device memory, physical displays and firmware remain untested.
+
+## Paired Regtest simulator (experimental)
+
+The optional authenticated profile carries the same DPQF records inside
+one fresh TLS connection. It has separate entry points and never retries
+a failed handshake using the raw transport. It does not change Tx v3,
+wallet derivation or signature layouts.
+
+1. Provision a trusted host with both fields of DevicePin over an independent
+   pairing path. The simulator generates a disposable Ed25519 TLS certificate
+   valid for 24 hours and a separate local ML-DSA-44 identity key. Neither
+   key comes from the wallet. Pin the exact certificate DER and the 1,312-byte
+   ML-DSA public key together. Never adopt keys offered by a live peer.
+2. Require TLS 1.3, X25519MLKEM768, ALPN `dpqf-regtest/1`, no resumption
+   and name `regtest-device.invalid`. The host checks the normal certificate
+   validation result using only the paired certificate as a trust root,
+   then checks exact leaf bytes. The name is local and requires no lookup.
+3. Both ends export 32 bytes using label `EXPORTER-dogecoin-pq-device-v1`
+   and context bytes `dpqf-regtest/1`. Let D be the ASCII string
+   `dogecoin-pq:device-auth:regtest:v1`. The server signs D followed by
+   one zero byte and the exporter bytes using pure ML-DSA-44 with context
+   D. Its first application message is the fixed 2,420-byte signature.
+   The client verifies this proof against its paired public key before
+   sending any transaction data. A proof for another session is invalid.
+4. Exchange exactly one request and response under the existing device
+   policy. Both endpoints use one absolute deadline and close the underlying
+   connection on every path. The device must still check its independent
+   prevouts and require local approval. The host still verifies the signed
+   envelope against the full original request.
+
+Run the three disposable scenarios from the repository root.
+
+```sh
+go run ./cmd/device-sim approve
+go run ./cmd/device-sim decline
+go run ./cmd/device-sim wrong-pin
+```
+
+On Unix, `python3 tools/check_device_link.py` runs both raw and authenticated
+signing on separate fresh pseudo-terminal pairs.
+
+Each run of device-sim creates a new simulated host, a signer restored from an encrypted
+test backup, an unrelated recipient and a synthetic Hybrid transaction.
+The in-memory pairing step models prior enrollment. The scenario selects
+the simulated button decision. It accepts no external transaction, seed,
+PIN or wallet file and never broadcasts. Output includes synthetic
+addresses and amounts for display verification.
+
+This prototype authenticates the device to the host only. It provides no
+manufacturer attestation, persistent enrollment, revocation service,
+firmware integrity check, human presence proof or isolated screen.
+The Go host and signer share a process. Board memory, USB drivers and
+physical hardware remain outside this simulation.
