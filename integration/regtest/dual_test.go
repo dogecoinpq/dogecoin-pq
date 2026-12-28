@@ -67,8 +67,34 @@ func prepareDual(t *testing.T) ([]byte, func() dualFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { clear(key) })
+	defer clear(key)
+	defer clear(blob)
+	// An independent P2PQH account deliberately shares the account number
+	// and algorithm with the v2 signer. Profile selection must be exact.
+	plan := w.Plan()
+	plan.Profile = recovery.P2PQH
+	pqWallet, pqBlob, pqKey, err := recovery.Generate(plan)
+	if err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	defer pqWallet.Close()
+	defer clear(pqKey)
+	defer clear(pqBlob)
 	defer w.Close()
+	expected, pair, err := pqWallet.P2PQHKey(hd.ChangeExternal, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(pair.PrivateKey)
+	backup, recoveryKey, err := recovery.PackMulti([]recovery.AccountSource{
+		{Snapshot: pqBlob, Key: pqKey, State: recovery.AccountState{Plan: plan, Next: [3]uint32{1}}},
+		{Snapshot: blob, Key: key, State: recovery.AccountState{Plan: w.Plan(), Next: [3]uint32{1, 1}}},
+	}, address.Regtest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { clear(recoveryKey) })
 	receive, change := dualSlot(t, w, hd.ChangeExternal), dualSlot(t, w, hd.ChangeInternal)
 	spk, next := receive.program, change.program
 	receive.retire()
@@ -78,11 +104,27 @@ func prepareDual(t *testing.T) ([]byte, func() dualFixture) {
 	}
 	return spk, func() dualFixture {
 		t.Helper()
-		recovered, err := recovery.Restore(blob, key, address.Regtest)
+		accounts, err := recovery.RestoreMulti(backup, recoveryKey, address.Regtest)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer recovered.Close()
+		defer accounts.Close()
+		standard, err := accounts.Lookup(recovery.P2PQH, plan.Algorithm, plan.Account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, pair, err := standard.P2PQHKey(hd.ChangeExternal, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(pair.PrivateKey)
+		if addr != expected {
+			t.Fatal("restored P2PQH account mismatch")
+		}
+		recovered, err := accounts.Lookup(recovery.DualRegtest, plan.Algorithm, plan.Account)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f := dualSlot(t, recovered, hd.ChangeExternal)
 		t.Cleanup(f.retire)
 		rotated := dualSlot(t, recovered, hd.ChangeInternal)
@@ -91,7 +133,7 @@ func prepareDual(t *testing.T) ([]byte, func() dualFixture) {
 			t.Fatal("restored dual receive or change script mismatch")
 		}
 		f.destination = rotated.program
-		t.Log("restored both dual scripts from the encrypted snapshot after funding")
+		t.Log("restored P2PQH address and both dual scripts from one multi-account snapshot after funding")
 		return f
 	}
 }
