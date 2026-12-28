@@ -2,6 +2,7 @@ package regtest
 
 import (
 	"encoding/hex"
+	"math/big"
 	"os"
 	"slices"
 	"testing"
@@ -81,6 +82,9 @@ func TestDualCompetingAuxPoWDeepReorg(t *testing.T) {
 	}
 	var fundBlk struct{ Tx []string }
 	nodeA.must(t, "getblock", &fundBlk, fundBlocks[0], 1)
+	if len(fundBlk.Tx) != 1 {
+		t.Fatal("unexpected funding block contents")
+	}
 	fundIDBytes, err := hex.DecodeString(fundBlk.Tx[0])
 	if err != nil || len(fundIDBytes) != 32 {
 		t.Fatal("bad funding txid")
@@ -173,17 +177,61 @@ func TestDualCompetingAuxPoWDeepReorg(t *testing.T) {
 	rogueStock.must(t, "sendrawtransaction", &txBadCID, hex.EncodeToString(txBadCRaw))
 	branchC := mineBlocks(t, rogueStock, 4, 1)
 
-	for i, h := range branchC {
-		var rawHex, reason string
-		rogueStock.must(t, "getblock", &rawHex, h, 0)
-		nodeA.must(t, "submitblock", &reason, rawHex)
-		if i == 0 && reason != "bad-pq-signature" {
-			t.Fatalf("expected invalid Branch C block 61C rejection bad-pq-signature, got %q", reason)
+	// Separate an immediate ConnectBlock rejection from delayed validation
+	// of a competing branch. A shorter side chain may be stored without
+	// connecting its blocks, so submitblock can return "inconclusive".
+	var first struct{ Tx []string }
+	rogueStock.must(t, "getblock", &first, branchC[0], 1)
+	if !slices.Contains(first.Tx, txBadCID) {
+		t.Fatal("control spend not mined in 61C")
+	}
+	work := func(n *node, hash string) *big.Int {
+		t.Helper()
+		var h struct{ Chainwork string }
+		n.must(t, "getblockheader", &h, hash, true)
+		w, ok := new(big.Int).SetString(h.Chainwork, 16)
+		if !ok || w.Sign() <= 0 {
+			t.Fatal("invalid cumulative chainwork")
 		}
-		if i > 0 && reason == "" {
-			t.Fatalf("upgraded nodeA unexpectedly accepted descendant invalid block %d", i)
+		return w
+	}
+	if work(rogueStock, branchC[3]).Cmp(work(nodeA, tip63B)) <= 0 {
+		t.Fatal("control branch must have greater work")
+	}
+	direct := startNode(t, pqBin, options{pq: true, dual: true})
+	transfer(t, nodeA, direct, history)
+	var rawFirst, reason string
+	rogueStock.must(t, "getblock", &rawFirst, branchC[0], 0)
+	direct.must(t, "submitblock", &reason, rawFirst)
+	if reason != "bad-pq-signature" {
+		t.Fatalf("direct extension: expected bad-pq-signature, got %q", reason)
+	}
+	awaitTip(t, direct, tip60)
+	for _, h := range branchC {
+		var raw, result string
+		rogueStock.must(t, "getblock", &raw, h, 0)
+		nodeA.must(t, "submitblock", &result, raw)
+		if result != "inconclusive" && result != "bad-pq-signature" {
+			t.Fatalf("unexpected side-branch result %q", result)
 		}
+		awaitTip(t, nodeA, tip63B)
+	}
+	// An inconclusive submission alone is never evidence of rejection.
+	// Verify receipt of the heavier tip and the failed status of its exact
+	// ancestor, then recheck the active UTXO and the original mempool.
+	if work(nodeA, branchC[3]).Cmp(work(rogueStock, branchC[3])) != 0 {
+		t.Fatal("missing heavier branch tip")
+	}
+	var duplicate string
+	nodeA.must(t, "submitblock", &duplicate, rawFirst)
+	if duplicate != "duplicate-invalid" {
+		t.Fatalf("61C not marked invalid after more work: %q", duplicate)
 	}
 	awaitTip(t, nodeA, tip63B)
-	t.Log("control passed: heavier 4-block invalid-PQ Branch C rejected; nodeA stayed pinned on valid 63B")
+	checkCoin(t, nodeA, txBID, 0, destB.program, slot0.outputValue/testCoin)
+	checkCoin(t, nodeA, txBadCID, 0, nil, 0)
+	if inPool(t, nodeA, txBadCID) || inPool(t, nodeA, txAID) || inPool(t, nodeA, txBID) {
+		t.Fatal("unexpected mempool state after invalid fork")
+	}
+	t.Log("61C rejected directly and marked invalid after heavier 64C arrived; 63B and its spend stayed active")
 }
