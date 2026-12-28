@@ -30,11 +30,13 @@ var ErrJournal = errors.New("migration: journal unavailable, inconsistent or sta
 // or a previously saved digest for a checked read, append or export.
 type JournalRequest struct {
 	Directory, PlanID, Head string
+	Anchor                  string // Optional independent private receipt directory.
 	Append                  io.Reader
 	Restore                 string
 }
 
 type JournalStatus struct {
+	Anchored      bool    `json:"anchored,omitempty"`
 	Count         int     `json:"count"`
 	Head          string  `json:"head"`
 	InspectedOnly bool    `json:"inspect_only"`
@@ -54,7 +56,7 @@ func privateRoot(path string) (*os.Root, error) {
 		return nil, ErrJournal
 	}
 	actual, err := root.Stat(".")
-	if err != nil || !os.SameFile(info, actual) {
+	if err != nil || actual.Mode().Perm() != 0700 || !os.SameFile(info, actual) {
 		root.Close()
 		return nil, ErrJournal
 	}
@@ -107,6 +109,16 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 	if count > maxRecords {
 		return nil, ErrJournal
 	}
+	var receipts *receiptLog
+	if req.Anchor != "" {
+		receipts, err = openReceipts(req, count, plan, key)
+		if err != nil {
+			return nil, err
+		}
+		defer receipts.close()
+	} else if req.Head == "anchored" {
+		return nil, ErrAnchor
+	}
 	status := &JournalStatus{Head: "empty", InspectedOnly: req.Head == "inspect"}
 	var prev [32]byte
 	var previous *Checkpoint
@@ -116,7 +128,7 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 	for seq := 1; seq <= count+1; seq++ {
 		appending := seq > count
 		if appending {
-			if !status.InspectedOnly && !(req.Head == "empty" && count == 0) && !sameID(req.Head, status.Head) {
+			if req.Head != "anchored" && !status.InspectedOnly && !(req.Head == "empty" && count == 0) && !sameID(req.Head, status.Head) {
 				return nil, ErrJournal
 			}
 			if req.Append == nil {
@@ -168,8 +180,17 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 		h.Write(aad)
 		h.Write(sealed)
 		prev = [32]byte(h.Sum(nil))
+		if receipts != nil && receipts.check(seq, prev) != nil {
+			return nil, ErrAnchor
+		}
 		status.Count, status.Head, status.Report = seq, hex.EncodeToString(prev[:]), report
 		previous = &c
+	}
+	if receipts != nil {
+		if err := receipts.commit(); err != nil {
+			return nil, err
+		}
+		status.Anchored = true
 	}
 	if req.Restore != "" {
 		if status.Count == 0 || filepath.Clean(req.Restore) != req.Restore || strings.HasPrefix(filepath.Base(req.Restore), ".pending-") || strings.HasSuffix(req.Restore, ".dpqj") {
@@ -219,7 +240,7 @@ func readRecord(root *os.Root, name string, limit int) ([]byte, error) {
 	}
 	defer f.Close()
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(st, actual) {
+	if err != nil || actual.Mode().Perm() != 0600 || !os.SameFile(st, actual) {
 		return nil, ErrJournal
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))

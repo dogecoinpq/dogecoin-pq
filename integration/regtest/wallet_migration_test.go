@@ -252,8 +252,8 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	wallet.must(t, "sendrawtransaction", &id, signed)
 	// Persist each verified observation, then reopen and export it before
 	// rechecking the restored snapshot. No in-memory history is required.
-	journalDir, exportDir := t.TempDir(), t.TempDir()
-	for _, dir := range []string{journalDir, exportDir} {
+	journalDir, exportDir, anchorDir := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, dir := range []string{journalDir, exportDir, anchorDir} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -287,12 +287,15 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := migration.JournalRequest{Directory: journalDir, PlanID: plan.Digest, Head: head, Append: bytes.NewReader(raw)}
+		req := migration.JournalRequest{Directory: journalDir, Anchor: anchorDir, PlanID: plan.Digest, Head: head, Append: bytes.NewReader(raw)}
 		receipt, err := migration.JournalRegtest(req, journalKey)
 		if err != nil {
 			t.Fatal(err)
 		}
-		head = receipt.Head
+		if !receipt.Anchored {
+			t.Fatal("unanchored migration")
+		}
+		head = "anchored"
 		req.Append = nil
 		req.Head = head
 		req.Restore = filepath.Join(exportDir, fmt.Sprintf("checkpoint-%d.local.json", receipt.Count))
@@ -303,7 +306,7 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		if err != nil || !bytes.Equal(restored, raw) {
 			t.Fatal("restored journal differs")
 		}
-		t.Logf("reopened encrypted migration record %d", receipt.Count)
+		t.Logf("reopened externally anchored migration record %d", receipt.Count)
 		report, err := migration.ReconcileRegtest(bytes.NewReader(restored), plan.Digest)
 		if err != nil || report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
 			t.Fatalf("checkpoint mismatch: %v", err)
