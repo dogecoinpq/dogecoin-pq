@@ -28,5 +28,6 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
   make -j"${JOBS:-3}" -C src dogecoind
 )
 export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
+export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
 go test -race -count=1 -timeout=5m -v ./integration/regtest
