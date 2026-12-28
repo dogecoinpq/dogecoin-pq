@@ -6,11 +6,12 @@ package hd
 
 import (
 	"bytes"
-	"crypto/hmac"
+	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -35,6 +36,7 @@ const (
 )
 
 var (
+	ErrInactiveMaster    = errors.New("hd: uninitialized or retired master")
 	ErrInvalidSeedLength = errors.New("hd: master seed must be between 32 and 128 bytes")
 	ErrInvalidPath       = errors.New("hd: invalid derivation path")
 	ErrScalarDerivation  = errors.New("hd: failed to derive valid secp256k1 scalar")
@@ -65,8 +67,13 @@ func (p Path) Validate() error {
 
 // Master holds the HKDF-Extract-SHA256 master pseudorandom key (PRK).
 // Call Zeroize when finished deriving keys.
-type Master struct {
-	prk [32]byte
+// Copies share the same lifetime. The zero value cannot derive keys.
+type Master struct{ *masterState }
+
+type masterState struct {
+	mu     sync.RWMutex
+	active bool
+	prk    [32]byte
 }
 
 // NewMaster derives a Master PRK from a 32..128-byte seed via RFC 5869 HKDF-Extract-SHA256.
@@ -74,16 +81,25 @@ func NewMaster(seed []byte) (*Master, error) {
 	if len(seed) < MinSeedBytes || len(seed) > MaxSeedBytes {
 		return nil, fmt.Errorf("%w: got %d bytes", ErrInvalidSeedLength, len(seed))
 	}
-	prk := hkdfExtractSHA256([]byte(MasterSalt), seed)
-	return &Master{prk: prk}, nil
+	prk, err := hkdf.Extract(sha256.New, seed, []byte(MasterSalt))
+	if err != nil {
+		return nil, err
+	}
+	defer clear(prk)
+	m := &Master{&masterState{active: true}}
+	copy(m.prk[:], prk)
+	return m, nil
 }
 
 // Zeroize overwrites the master PRK in memory.
 func (m *Master) Zeroize() {
-	if m == nil {
+	if m == nil || m.masterState == nil {
 		return
 	}
-	Zeroize(m.prk[:])
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.active = false
+	clear(m.prk[:])
 }
 
 // Zeroize overwrites a byte slice with zeros.
@@ -96,8 +112,13 @@ func Zeroize(b []byte) {
 // DeriveKeyPair deterministically derives a pkg/pqc KeyPair for path with zero
 // external randomness, enabling exact backup-and-restore across devices.
 func (m *Master) DeriveKeyPair(path Path) (*pqc.KeyPair, error) {
-	if m == nil {
-		return nil, ErrInvalidSeedLength
+	if m == nil || m.masterState == nil {
+		return nil, ErrInactiveMaster
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.active {
+		return nil, ErrInactiveMaster
 	}
 	if err := path.Validate(); err != nil {
 		return nil, err
@@ -180,6 +201,7 @@ func (m *Master) DeriveKeyPair(path Path) (*pqc.KeyPair, error) {
 			return nil, err
 		}
 
+		defer clear(pqPriv)
 		pub := make([]byte, 0, len(ecPub)+len(pqPub))
 		pub = append(pub, ecPub...)
 		pub = append(pub, pqPub...)
@@ -223,10 +245,12 @@ func deriveSecp256k1(prk []byte, path Path) ([32]byte, []byte, error) {
 		var scalar secp256k1.ModNScalar
 		if overflow := scalar.SetByteSlice(candidate[:]); !overflow && !scalar.IsZero() {
 			sk := secp256k1.NewPrivateKey(&scalar)
+			scalar.Zero()
 			pub := sk.PubKey().SerializeCompressed()
 			sk.Zero()
 			return candidate, pub, nil
 		}
+		scalar.Zero()
 	}
 	Zeroize(candidate[:])
 	return [32]byte{}, nil, ErrScalarDerivation
@@ -252,33 +276,12 @@ func deriveInfo(p Path, role string) []byte {
 	return out
 }
 
-// --- Self-contained RFC 5869 HKDF-SHA256 ---
-
-func hkdfExtractSHA256(salt, ikm []byte) [32]byte {
-	mac := hmac.New(sha256.New, salt)
-	mac.Write(ikm)
-	var out [32]byte
-	copy(out[:], mac.Sum(nil))
-	return out
-}
-
 func hkdfExpandSHA256(prk, info, dst []byte) error {
-	if len(dst) == 0 || len(dst) > 255*sha256.Size {
-		return errors.New("hd: invalid HKDF-Expand output length")
+	out, err := hkdf.Expand(sha256.New, prk, string(info), len(dst))
+	if err != nil {
+		return err
 	}
-	var t []byte
-	pos := 0
-	var counter byte = 1
-	for pos < len(dst) {
-		mac := hmac.New(sha256.New, prk)
-		mac.Write(t)
-		mac.Write(info)
-		mac.Write([]byte{counter})
-		t = mac.Sum(t[:0])
-		n := copy(dst[pos:], t)
-		pos += n
-		counter++
-	}
-	Zeroize(t)
+	defer clear(out)
+	copy(dst, out)
 	return nil
 }

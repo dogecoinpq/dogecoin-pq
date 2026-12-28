@@ -47,8 +47,7 @@ and convergence on a longer valid branch.
 
 An external builder supplies the experimental script. Raw signing proves
 neither safe display by the old wallet UI nor a production migration workflow.
-The harness generates transient destination keys and does not implement
-destination backup recovery. It exercises one unencrypted Core wallet and
+The harness restores the new destination from a separate [encrypted account snapshot](DIP-PQ-0005-wallet-derivation-and-recovery.md). It exercises one unencrypted Core wallet and
 one script type under permissive Regtest policy. Hardware devices, encrypted
 and historical wallet backups, multi-party policies, fee selection and
 standard network relay require separate tests.

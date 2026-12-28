@@ -50,6 +50,8 @@ func TestDeterministicRecoveryAndIsolation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DeriveP2PQHAddress 2: %v", err)
 			}
+			defer clear(kp1.PrivateKey)
+			defer clear(kp2.PrivateKey)
 			if addr1 != addr2 || !bytes.Equal(kp1.PublicKey, kp2.PublicKey) || !bytes.Equal(kp1.PrivateKey, kp2.PrivateKey) {
 				t.Fatal("deterministic recovery produced different keypair/address from identical seed")
 			}
@@ -208,5 +210,48 @@ func TestHDPQCrossLanguageVectors(t *testing.T) {
 				t.Fatalf("slhdsa_pubkey = %x, want %s", kp.PublicKey, tc.SLHDSAPubKeyHex)
 			}
 		})
+	}
+}
+
+func TestMasterRetirement(t *testing.T) {
+	m, err := NewMaster(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := *m
+	m.Zeroize()
+	m.Zeroize()
+	p := Path{Network: address.Regtest, Algorithm: pqc.AlgMLDSA44}
+	for _, inactive := range []*Master{nil, {}, m, &alias} {
+		inactive.Zeroize()
+		if key, err := inactive.DeriveKeyPair(p); key != nil || !errors.Is(err, ErrInactiveMaster) {
+			t.Fatal("inactive master returned a key or wrong error")
+		}
+		if addr, key, err := inactive.DeriveP2PQHAddress(p); addr != "" || key != nil || !errors.Is(err, ErrInactiveMaster) {
+			t.Fatal("inactive master returned an address or wrong error")
+		}
+	}
+}
+
+func TestConcurrentRetirement(t *testing.T) {
+	m, err := NewMaster(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Path{Network: address.Regtest, Algorithm: pqc.AlgMLDSA44}
+	done := make(chan error, 1)
+	go func() {
+		kp, err := m.DeriveKeyPair(p)
+		if kp != nil {
+			clear(kp.PrivateKey)
+		}
+		done <- err
+	}()
+	m.Zeroize()
+	if err := <-done; err != nil && !errors.Is(err, ErrInactiveMaster) {
+		t.Fatal(err)
+	}
+	if kp, err := m.DeriveKeyPair(p); kp != nil || !errors.Is(err, ErrInactiveMaster) {
+		t.Fatal("retired master still active")
 	}
 }
