@@ -202,7 +202,24 @@ func TestReconcileCheckpoint(t *testing.T) {
 	}
 	check("reorg_review", true)
 	record(true)
+	// Both missing and substituted signatures are forbidden even without
+	// a previous confirmation. This unit check isolates the continuity rule.
 	prior := *o
+	unseen := *o
+	never := false
+	unseen.WasConfirmed = &never
+	history := Checkpoint{Observations: []Observation{unseen}}
+	changed := unseen
+	changed.SignedHex = ""
+	changed.TxID = ""
+	if continuous(&history, &Checkpoint{Observations: []Observation{changed}}) {
+		t.Fatal("forgot signed transaction")
+	}
+	changed = unseen
+	changed.SignedHex += "00"
+	if continuous(&history, &Checkpoint{Observations: []Observation{changed}}) {
+		t.Fatal("replaced signature")
+	}
 	o.TxID, o.SignedHex = "", ""
 	*o.WasConfirmed = false
 	record(false)

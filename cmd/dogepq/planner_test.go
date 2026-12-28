@@ -21,6 +21,7 @@ func TestPlanRecheck(t *testing.T) {
 		t.Fatal("missing plan ID")
 	}
 	checkpoint := `{"inventory":` + doc + `,"batch_size":1,"fee_koinu":1000000,"observations":[{"inputs":[{"txid":"` + strings.Repeat("12", 32) + `","vout":0,"available":true}],"in_mempool":false,"confirmations":0,"was_confirmed":false}]}`
+	testJournalCLIWrite(t, p.Digest, checkpoint)
 	out.Reset()
 	if err := reconcileRegtest([]string{"-expect", p.Digest}, strings.NewReader(checkpoint), &out); err != nil || !strings.Contains(out.String(), "untracked_review") || strings.Contains(out.String(), "PRIVATE_LABEL") || strings.Contains(out.String(), "unsigned_hex") {
 		t.Fatal("recovery preview", err)

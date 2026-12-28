@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,4 +160,62 @@ func TestJournalRaceAndModes(t *testing.T) {
 	if _, err := JournalRegtest(req, key); err == nil {
 		t.Fatal("unsafe directory")
 	}
+}
+
+func TestJournalPaths(t *testing.T) {
+	req, key, data := journalFixture(t)
+	defer clear(key)
+	fail := func(q JournalRequest) {
+		t.Helper()
+		if result, err := JournalRegtest(q, key); err == nil || result != nil {
+			t.Fatal("accepted unsafe journal operation")
+		}
+	}
+	dir := journalDir(t)
+	req.Restore = filepath.Join(dir, "missing")
+	fail(req)
+	req.Restore = ""
+	req.Append = bytes.NewReader(data)
+	first, err := JournalRegtest(req, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Head = first.Head
+	req.Append = nil
+	unsafe := journalDir(t)
+	if err := os.Chmod(unsafe, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(req.Directory, "copy"), dir + "/", filepath.Join(dir, ".pending-copy"), filepath.Join(unsafe, "copy")} {
+		req.Restore = path
+		fail(req)
+	}
+	req.Restore = ""
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(req.Directory, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, link + "/", link + "/."} {
+		q := req
+		q.Directory = path
+		fail(q)
+	}
+	record := filepath.Join(req.Directory, "000001.dpqj")
+	moved := filepath.Join(req.Directory, "000002.dpqj")
+	if err := os.Rename(record, moved); err != nil {
+		t.Fatal(err)
+	}
+	fail(req)
+	if err := os.Symlink("000002.dpqj", record); err != nil {
+		t.Fatal(err)
+	}
+	fail(req)
+	req.Directory = journalDir(t)
+	req.Head = "inspect"
+	for i := 1; i <= maxRecords+1; i++ {
+		if err := os.WriteFile(filepath.Join(req.Directory, fmt.Sprintf("%06d.dpqj", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail(req)
 }

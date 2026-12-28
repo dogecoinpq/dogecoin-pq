@@ -42,6 +42,9 @@ type JournalStatus struct {
 }
 
 func privateRoot(path string) (*os.Root, error) {
+	if path == "" || filepath.Clean(path) != path {
+		return nil, ErrJournal
+	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
 		return nil, ErrJournal
@@ -169,7 +172,7 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 		previous = &c
 	}
 	if req.Restore != "" {
-		if status.Count == 0 {
+		if status.Count == 0 || filepath.Clean(req.Restore) != req.Restore || strings.HasPrefix(filepath.Base(req.Restore), ".pending-") || strings.HasSuffix(req.Restore, ".dpqj") {
 			return nil, ErrJournal
 		}
 		dst, err := privateRoot(filepath.Dir(req.Restore))

@@ -19,7 +19,17 @@ func journalRegtest(args []string, src io.Reader, dst io.Writer) error {
 	fs.StringVar(&req.Head, "head", "", "previous journal digest")
 	fs.StringVar(&appendFile, "append", "", "checkpoint file")
 	fs.StringVar(&req.Restore, "restore", "", "new private checkpoint file")
+	for i := 0; i < len(args); i += 2 {
+		if i+1 == len(args) || len(args[i]) < 2 || args[i][0] != '-' || fs.Lookup(args[i][1:]) == nil || args[i+1] == "" {
+			return migration.ErrJournal
+		}
+	}
 	if fs.Parse(args) != nil || fs.NArg() != 0 || (appendFile != "" && req.Restore != "") {
+		return migration.ErrJournal
+	}
+	var flags int
+	fs.Visit(func(*flag.Flag) { flags++ })
+	if flags != len(args)/2 || len(args)%2 != 0 {
 		return migration.ErrJournal
 	}
 	key, err := io.ReadAll(io.LimitReader(src, 33))
