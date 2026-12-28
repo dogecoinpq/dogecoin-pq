@@ -191,6 +191,20 @@ static UniValue GetDualBalance(const JSONRPCRequest& request)
     return result;
 }
 
+static CScript CheckedRecipient(const std::string& hex, const std::string& pin)
+{
+    if (hex.size() != 136 || !IsHex(hex) || pin.size() != 64 || !IsHex(pin))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dual recipient encoding");
+    const Bytes bytes = ParseHex(hex);
+    const CScript dest(bytes.begin(), bytes.end());
+    if (!IsDual(dest) || hex != HexStr(dest) ||
+        std::all_of(dest.begin()+6, dest.begin()+38, [](unsigned char c){ return c == 0; }) ||
+        std::all_of(dest.begin()+46, dest.begin()+66, [](unsigned char c){ return c == 0; }) ||
+        CRYPTO_memcmp(RecipientID(dest).begin(), ParseHex(pin).data(), 32) != 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid recipient or mismatched ID");
+    return dest;
+}
+
 static UniValue SignDualPayment(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 7, "signdualpayment txid vout path script recipient_id input_koinu fee_koinu");
@@ -201,18 +215,12 @@ static UniValue SignDualPayment(const JSONRPCRequest& request)
     const std::string pin = request.params[4].get_str();
     int32_t vout;
     CAmount value, fee;
-    if (txid.size() != 64 || !IsHex(txid) || hex.size() != 136 || !IsHex(hex) || pin.size() != 64 || !IsHex(pin) ||
+    if (txid.size() != 64 || !IsHex(txid) ||
         !ParseInt32(request.params[1].getValStr(), &vout) || vout < 0 ||
         !ParseInt64(request.params[5].getValStr(), &value) || !MoneyRange(value) ||
         !ParseInt64(request.params[6].getValStr(), &fee) || fee <= 0 || fee >= value || fee > maxTxFee)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid payment parameters");
-    const Bytes bytes = ParseHex(hex);
-    const CScript dest(bytes.begin(), bytes.end());
-    if (!IsDual(dest) || hex != HexStr(dest) ||
-        std::all_of(dest.begin()+6, dest.begin()+38, [](unsigned char c){ return c == 0; }) ||
-        std::all_of(dest.begin()+46, dest.begin()+66, [](unsigned char c){ return c == 0; }) ||
-        CRYPTO_memcmp(RecipientID(dest).begin(), ParseHex(pin).data(), 32) != 0)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid recipient or mismatched ID");
+    const CScript dest = CheckedRecipient(hex, pin);
     LOCK2(cs_main, pwalletMain->cs_wallet);
     LOCK(cs_nWalletUnlockTime);
     RequireCustody();
@@ -220,9 +228,16 @@ static UniValue SignDualPayment(const JSONRPCRequest& request)
     return SignToScript(uint256S(txid), vout, *source, dest, value, fee);
 }
 
+} // namespace pqregtest
+
+#include "wallet/pqselection.h"
+
+namespace pqregtest {
+
 static void RegisterHDWallet(CRPCTable& table)
 {
     if (!HDEnabled()) return;
+    RegisterSelection(table);
     static const CRPCCommand commands[] = {
         {"regtest", "initdualhd", &InitDualHD, false, {}},
         {"regtest", "getdualrecipient", &GetDualRecipient, true, {"path"}},

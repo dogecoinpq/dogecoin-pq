@@ -192,14 +192,15 @@ public:
         return DualScript(ToByteVector(KeyHash(pub)), ToByteVector(ec.GetPubKey().GetID()));
     }
 
-    void Sign(CMutableTransaction& tx, const CTxOut& prev) const
+    void Sign(CMutableTransaction& tx, const CTxOut& prev, unsigned int index = 0) const
     {
+        WalletCheck(index < tx.vin.size() && tx.vin[index].scriptSig.empty() && Script() == prev.scriptPubKey);
         const CTransaction unsignedTx(tx);
         Bytes classical;
-        const uint256 hash = SignatureHash(prev.scriptPubKey, unsignedTx, 0, SIGHASH_ALL, prev.nValue, SIGVERSION_BASE);
+        const uint256 hash = SignatureHash(prev.scriptPubKey, unsignedTx, index, SIGHASH_ALL, prev.nValue, SIGVERSION_BASE);
         WalletCheck(ec.Sign(hash, classical) && ec.GetPubKey().Verify(hash, classical));
         classical.push_back(SIGHASH_ALL);
-        const uint256 digest = DualDigest(unsignedTx, prev, classical);
+        const uint256 digest = DualDigest(unsignedTx, prev, classical, index);
         unsigned char context[] = "dogecoin-pq:dual:regtest:v1";
         OSSL_PARAM params[] = {
             OSSL_PARAM_construct_octet_string("context-string", context, sizeof(context)-1),
@@ -211,7 +212,7 @@ public:
         WalletCheck(ctx && EVP_DigestSignInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pq.get(), params) == 1 &&
                     EVP_DigestSign(ctx.get(), sig.data(), &n, digest.begin(), 32) == 1 && n == sig.size() &&
                     Verify44(pub, sig, digest) == Verdict::Valid);
-        CScript& script = tx.vin[0].scriptSig;
+        CScript& script = tx.vin[index].scriptSig;
         script << classical << ToByteVector(ec.GetPubKey());
         for (const auto& data : {ToByteVector(sig), ToByteVector(pub)}) {
             for (size_t off = 0; off < data.size(); off += 520)
