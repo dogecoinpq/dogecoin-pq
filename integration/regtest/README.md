@@ -79,9 +79,10 @@ binary, alongside `DOGECOIND` and `DOGECOIND_PQ`. The optional
 `TestRestoredLegacyMigration` creates two disposable stock wallet directories,
 backs up and restores only the synthetic test wallet, and uses an upgraded
 wallet-disabled node for validation. It accepts no wallet path or private key.
-Before funding, the harness saves the two public scripts and retires the
-original dual signer. It restores the new account from an encrypted snapshot
-and a separate random key after funding, then spends to its change script.
+Before funding, the harness saves a P2PQH address and two dual scripts,
+packs both accounts into one encrypted v2 snapshot and retires both signers.
+After funding it restores both profiles with a separate random key, matches
+the address and scripts, then spends the dual output to its change script.
 The stock address check requires Core to accept a legacy Regtest address and
 reject the draft P2PQH forms. See [the migration checklist](../../docs/legacy-wallet-migration.md).
 

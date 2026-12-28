@@ -1,4 +1,4 @@
-// Package recovery implements a bounded, single-account research backup.
+// Package recovery implements bounded single- and multi-account research backups.
 // Keep the random recovery key separate from the encrypted snapshot. No
 // passwords, wallet files, undocumented paths or implicit network selection.
 package recovery
@@ -69,7 +69,12 @@ type Wallet struct {
 	master *hd.Master
 }
 
-func (w *Wallet) Plan() Plan { return w.plan }
+func (w *Wallet) Plan() Plan {
+	if w == nil {
+		return Plan{}
+	}
+	return w.plan
+}
 
 // Close retires all aliases of this wallet. Callers own and must clear any
 // previously returned private keys separately.
@@ -184,6 +189,20 @@ func Generate(plan Plan) (wallet *Wallet, snapshot, key []byte, err error) {
 // Restore authenticates the entire fixed-size snapshot before parsing it.
 // expected must come from the caller's network selection.
 func Restore(snapshot, key []byte, expected address.Network) (*Wallet, error) {
+	body, err := openSnapshot(snapshot, key)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(body)
+	plan, err := decodePlan(body, expected)
+	if err != nil {
+		return nil, err
+	}
+	return openWallet(plan, body[:32])
+}
+
+// The caller owns the returned plaintext and must clear it.
+func openSnapshot(snapshot, key []byte) ([]byte, error) {
 	aead, err := envelope(key)
 	if err != nil || len(snapshot) != len(header)+bodySize+aead.Overhead() || !bytes.HasPrefix(snapshot, []byte(header)) {
 		return nil, ErrBackup
@@ -192,16 +211,19 @@ func Restore(snapshot, key []byte, expected address.Network) (*Wallet, error) {
 	if err != nil {
 		return nil, ErrBackup
 	}
-	defer clear(body)
-	if networkByte(expected) == 0 || body[32] != networkByte(expected) {
-		return nil, ErrBackup
+	return body, nil
+}
+
+func decodePlan(body []byte, expected address.Network) (Plan, error) {
+	if len(body) != bodySize || networkByte(expected) == 0 || body[32] != networkByte(expected) {
+		return Plan{}, ErrBackup
 	}
 	plan := Plan{Network: expected, Profile: Profile(body[33]), Algorithm: pqc.AlgorithmID(body[34]), Account: binary.BigEndian.Uint32(body[35:])}
 	for i := range plan.Counts {
 		plan.Counts[i] = binary.BigEndian.Uint32(body[39+i*4:])
 	}
 	if plan.validate() != nil {
-		return nil, ErrBackup
+		return Plan{}, ErrBackup
 	}
-	return openWallet(plan, body[:32])
+	return plan, nil
 }

@@ -98,23 +98,106 @@ Zero-value and retired masters reject derivation. Copies share retirement.
 returned private bytes and recovery keys. Clearing Go buffers cannot
 guarantee erasure of compiler, library or operating system copies.
 
-## 4. Recovery boundaries and tests
+### 3.1 Multi-account snapshot v2
+
+Use `Generate` for each new account or retain the original v1 artifacts.
+Pass one `AccountSource` per account to `PackMulti(sources, expectedNetwork)`.
+Supply the exact plan and the first unissued index on each branch, including
+all reservations. Compare recovered public scripts with trusted records.
+The input plan alone cannot tell two independently seeded wallets with
+identical plans apart. Packing preserves all original seeds and replaces
+the set of v1 artifacts with one encrypted backup and a fresh separate
+32-byte key for recovery. Keep the old backups until restoration is verified.
+Anyone holding an old backup and its key can still sign.
+
+The five-byte header is ASCII `DPQB` followed by 02. Use the v1 AEAD
+construction with this header as associated data. The plaintext concatenates
+1 to 64 records in the supplied order. Each 63-byte record consists of
+the 51-byte v1 plaintext followed by three big-endian uint32 issuance
+cursors in receive, change, emergency order. Total size is 33 + 63 × N bytes.
+The length reveals the number of accounts. Each record retains its own
+4,096-slot limit. All records must match one explicitly selected network.
+Each (profile, algorithm, account) tuple must be unique. Multiple wallets
+with identical tuples require separate archives. No remapping is performed.
+
+`RestoreMulti` authenticates the entire backup and checks every record
+before returning any wallet. Select accounts with `Lookup` using the full
+tuple. `States` returns a copy. A cursor at the branch limit means exhausted.
+Cursors do not restrict historical signing or bound a rescan. Reconcile
+**all** reserved scripts against a trusted chain view before reuse.
+Close the set after use and clear any returned keys separately.
+
+To checkpoint reservations, pass the complete updated state list to
+`AdvanceMulti` in its original order. Plans stay fixed. Cursors can only
+increase or stay unchanged, up to each count. Store and verify the new
+snapshot and its fresh separate recovery key before handing out addresses.
+Serialize writers and maintain a trusted record of the latest backup.
+An older valid snapshot or a concurrent writer can otherwise restore stale
+cursors. This API does not persist files or prevent external rollback.
+
+The set covers the selected accounts and their issuance metadata. It does
+not contain an old Core wallet, transaction history, external signer keys,
+policy manifests, address book or labels. Keep separate backups for those.
+There is no change to v1 decoding, address derivation or transaction encoding.
+
+## 4. Separate public recovery manifest
+
+The lower-level `hd.Master` API supports a second workflow for callers that
+already hold a seed and require explicit descriptors. It uses a separate
+`dogecoin-pq/hd-backup-manifest/v1` JSON file. The compact snapshot in
+section 3 does not contain this file. Keep legacy backups, the new secret
+material and any required policy metadata independently recoverable.
+
+The manifest includes its version, network, discovery bounds, registered
+algorithm/account/branch triples and an ordered output list. Each discovery
+gap is in 1..10,000. A four-byte fingerprint is the prefix of SHA-256 over
+32 bytes of HKDF-Expand using the master PRK and ASCII info
+`dogecoin-pq:hd-fingerprint:v1`. It is a lookup hint. Verify recovered
+commitments against a trusted record before use. A manifest is unauthenticated
+and privacy-sensitive, even though its schema contains no private-key fields.
+Do not publish real descriptors, labels, paths or co-signer keys.
+
+- A `p2pqh` entry supplies a registered path, expected 36-byte script
+  and optional address. Recovery checks the network and the complete script.
+- A `policy_tree` entry supplies participants, ordered leaves, script bytes
+  and a 32-byte expected root. Preserve local paths and external public keys.
+  At most 64 participants and 64 leaves are accepted per tree. Leaf hashes
+  commit to the fixed domain, a zero separator, algorithm byte, and public
+  key and script each prefixed by its uint32 big-endian byte length.
+  The leaf domain is `dogecoin-pq:policy-leaf:v1`. Branches hash the domain
+  `dogecoin-pq:policy-branch:v1`, a zero separator and two sorted hashes.
+  Both operations use SHA-256. Odd nodes are promoted unchanged.
+  For the public SLH-DSA fixture in `vectors/hd_pq_v1.json` and script
+  `010203`, the two length fields are `00000020` and `00000003`. The leaf
+  digest is `0c8e4259512358c64704a608c3b8e255dc49db8b863baadbc35cacacdf0edbe1`. This checks serialization only.
+- This tree is a local recovery fixture. Its root does not represent a
+  DIP-PQ-0004 address. The verifier checks a selected signature and inclusion
+  proof only. It does not execute scripts, enforce timelocks or implement
+  threshold authorization. Retain every independent signer's own backup.
+- The decoder limits JSON input to 1 MiB. Recovery checks the supplied
+  expected output, without querying a node. Recovered private keys are
+  excluded from the result's JSON encoding and still require caller cleanup.
+
+## 5. Recovery boundaries and tests
 
 - The [public fixtures](../vectors/hd_pq_v1.json) contain a synthetic seed,
   public commitments and addresses. Never use that seed for funds. Go
   verifies derivation and signing. An independent Python check decodes the
-  Bech32m addresses and checks public-key commitments where keys are provided.
+  Bech32m addresses. The Linux job also recomputes the four published HD
+  paths with Python and OpenSSL 3.5+ and compares public commitments.
+  The Hybrid fixture uses the first valid counter, zero. This check covers
+  only the public corpus.
 - `go test -race ./pkg/hd ./pkg/recovery` covers retirement, wrong networks,
   tampering, all four algorithms across three networks and a fresh process
-  that restores a Hybrid account and signs an offline v3 input.
+  that restores a Hybrid account and signs an offline v3 input. A second
+  fresh process recovers six v2 records and signs a five-input v3 fixture
+  spanning all four local algorithms against the original public scripts.
 - The [Core harness](../integration/regtest/README.md) restores the separate
   v2 signing profile after funding and checks a confirmed spend. The old
   P2PKH wallet backup remains necessary for legacy change.
-- Arbitrary Merkle and multisigner policies are unsupported. A future backup
-  for those policies must preserve tree layout, leaf versions, scripts,
-  participant keys, derivation paths, timelocks and any external proofs. A
-  missing policy must stop recovery. An emergency key alone cannot reconstruct
-  those conditions.
-- Independent seed derivation in another language, hardware memory measurements,
+- The fixed snapshot excludes arbitrary policies. The separate manifest
+  test restores a three-leaf fixture and checks missing metadata, wrong
+  seeds, changed scripts and altered proofs. No hardware device was used.
+- Hardware memory measurements,
   encrypted historical wallet imports and signer display verification remain
   open. This is a research format without a production wallet interface.
