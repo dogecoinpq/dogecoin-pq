@@ -239,13 +239,47 @@ static UniValue WalletSlot(const JSONRPCRequest& request, bool create)
 static UniValue CreateDualKey(const JSONRPCRequest& request) { return WalletSlot(request, true); }
 static UniValue GetDualKeyScript(const JSONRPCRequest& request) { return WalletSlot(request, false); }
 
+// All signing paths must respect durable holds, even when the planner
+// is disabled after a restart. Guard access with the wallet lock.
+class InputDB : public CWalletDB
+{
+protected:
+    // CDB::Exists conflates a database error with a missing key.
+    template <typename K> bool Present(const K& key)
+    {
+        WalletCheck(pdb != nullptr);
+        CDataStream bytes(SER_DISK, CLIENT_VERSION);
+        bytes << key;
+        Dbt data(bytes.data(), bytes.size());
+        const int result = pdb->exists(activeTxn, &data, 0);
+        WalletCheck(result == 0 || result == DB_NOTFOUND);
+        return result == 0;
+    }
+    static std::pair<std::string, COutPoint> InputKey(const COutPoint& point)
+    {
+        return std::make_pair(std::string("pqinput1"), point);
+    }
+
+public:
+    InputDB() : CWalletDB(pwalletMain->strWalletFile) {}
+    bool Held(const COutPoint& point, uint256& owner)
+    {
+        AssertLockHeld(pwalletMain->cs_wallet);
+        if (!Present(InputKey(point))) return false;
+        WalletCheck(Read(InputKey(point), owner));
+        return true;
+    }
+};
+
 static UniValue SignToScript(const uint256& id, int32_t vout, const DualKey& source,
                              const CScript& destination, CAmount value, CAmount fee)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(pwalletMain->cs_wallet);
     CCoins coins;
-    if (!pcoinsTip->GetCoins(id, coins) || coins.IsCoinBase() || pwalletMain->IsLockedCoin(id, vout))
+    uint256 owner;
+    if (!pcoinsTip->GetCoins(id, coins) || coins.IsCoinBase() || pwalletMain->IsLockedCoin(id, vout) ||
+        InputDB().Held(COutPoint(id, vout), owner))
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected confirmed unlocked non-coinbase input");
     {
         LOCK(mempool.cs);

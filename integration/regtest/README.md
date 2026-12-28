@@ -235,25 +235,36 @@ one-in/one-out by default.
 * `discoverdualhd account` checks all 2,048 receive and 2,048 change paths
   for the selected account without a starting index or gap heuristic.
   Seen paths include spent, coinbase and pending outputs. Confirmed and
-  available totals cover only non-coinbase chain outputs. Locked and
-  mempool-spent outputs are excluded from selection. The earlier random
+  available totals cover only non-coinbase chain outputs. Locked, reserved
+  and mempool-spent outputs are excluded from selection. A reserved row
+  includes its local `reservation_id`. Keep this information private.
+  The earlier random
   slots remain available through their explicit RPCs.
 * `plandualpayment account recipients max_fee_koinu` takes one to eight
   distinct payees. Each object contains exactly `script`, `recipient_id`
   and integer `amount_koinu`. Check each ID with the recipient through an
   independent channel. The current account's scripts are excluded.
-  Review input paths, unsigned bytes, ordered amounts, final change,
+  Review input paths, unsigned bytes, ordered amounts, change position,
   maximum bytes, fee and best block. This preview signs and reserves nothing.
 * `signdualplan account recipients max_fee_koinu plan_id` repeats discovery
   and selection and requires the reviewed ID. The ID binds the tip,
   account, fee rate, cap, change position, unsigned transaction, previous
-  outputs and input paths. Re-review after any mismatch. A successful call
-  returns signed bytes for separate inspection and explicit broadcast.
-  It does not reserve inputs or prevent competing spends.
+  outputs, input paths and the last signed plan in this wallet. Rebuild
+  old previews after upgrading to plan format v2 or signing another plan.
+  A successful call returns signed bytes for inspection and separate
+  broadcast. It reserves every input even for exact payments.
+* `releasedualinputs plan_id true` explicitly abandons a local reservation.
+  Only use it after accounting for all copies of the signed transaction.
+  **Release cannot invalidate a signature.** The original transaction
+  can still be broadcast and conflict with a replacement. All inputs must
+  remain confirmed and unspent with no pending spend. Release affects the
+  entire plan and never frees its change path.
 
-The wallet prefers the smallest sufficient single output, then tries a
-largest-first prefix with deterministic outpoint tie-breaking. It stops
-at eight inputs. This heuristic can miss other feasible subsets. Fees
+The wallet ranks candidates by actual fee, input count, then change amount.
+It considers every single coin and both fee breakpoints for pairs. For
+three to eight inputs it searches subsets of the 16 largest coins, pruning
+by a fee lower bound. Outpoints break equal-value ordering ties. This can
+miss a better combination outside the bounded search. Fees
 use the highest wallet minimum, configured payment rate, relay floor
 and current mempool minimum, in koinu per 1,000 bytes. This is a local
 policy estimate without a confirmation-time prediction. The conservative
@@ -264,11 +275,28 @@ threshold after its marginal fee, the remainder becomes part of the
 displayed fee, subject to the explicit cap and wallet policy.
 
 Change uses the first internal index absent from active history, mempool
-and local change reservations. A successful signature synchronously records
-the change reservation before returning. Back up after signing to retain
-these reservations. A restored older copy may lack unbroadcast reservations.
-Keep the change branch private to automatic selection. Manually issued but
+and local reservations. A wallet-keyed HMAC of the account, change index
+and unsigned payment places change among the ordered recipients. Check
+`change_vout` (zero-based output position) separately from `change_index`
+(HD path). Repeated previews agree. Amounts and payment patterns can still
+identify change. Keep branch 1 private to the planner. Manually issued but
 unused scripts cannot be inferred from chain history.
+
+Signing commits input holds, the plan record and any change reservation
+in one synchronous wallet transaction before returning bytes. The older
+single-input signer respects these holds but does not create its own.
+Both balance RPCs exclude held coins from available funds. Holds survive
+restart and remain on file after confirmation so a reorg cannot silently
+free the inputs. Records can grow over time. Back up after signing or
+releasing. A stale backup, another wallet copy or an older binary may lack
+these protections. They are local wallet policy, never consensus locks.
+
+Discovery caches one account's public scripts and matching confirmed
+transactions in memory. It drops disconnected blocks by hash and reads
+only the new suffix. `blocks_read` counts fresh block reads. Restart or
+account replacement needs a cold scan. Wallet unlock checks, UTXO state,
+local holds, coin locks and mempool state are refreshed on every call.
+The cache retains public ownership metadata in memory across wallet lock.
 
 The history scan requires readable blocks and an unlocked wallet. Limits
 are height 4,096, 4,096 mempool transactions, 64 MiB combined serialized
