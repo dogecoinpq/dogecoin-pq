@@ -25,7 +25,10 @@ type walletCLI string
 func buildWalletCLI(t *testing.T) walletCLI {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "dogepq")
-	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/dogepq")
+	// The container may mount a checkout owned by the runner. The
+	// temporary test binary needs no VCS metadata or Git configuration.
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, "../../cmd/dogepq")
+	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("build dogepq: %v", err)
 	}
@@ -42,6 +45,9 @@ func (cli walletCLI) call(t *testing.T, input []byte, dst any, args ...string) {
 	var out, diag bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	err := cmd.Run()
+	if bytes.Contains(out.Bytes(), []byte("PRIVATE_LABEL")) || bytes.Contains(diag.Bytes(), []byte("PRIVATE_LABEL")) {
+		t.Fatal("private label in CLI output")
+	}
 	if dst == nil {
 		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || out.Len() != 0 || !bytes.HasPrefix(diag.Bytes(), []byte("error: ")) {
 			t.Fatalf("%s did not reject input cleanly", args[0])
@@ -96,13 +102,18 @@ func (cli walletCLI) checkpoint(t *testing.T, key, raw []byte, plan, dir, anchor
 	if _, err := os.Lstat(restore); !os.IsNotExist(err) {
 		t.Fatal("unexpected export on failed restore")
 	}
+	cli.call(t, key, nil, append(args, strings.Repeat("0", 64))...)
 	var reopened migration.JournalStatus
 	cli.call(t, key, &reopened, read...)
 	cli.call(t, key, nil, read...) // Never overwrite the recovered checkpoint.
+	if info, err := os.Lstat(restore); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatal("unsafe private checkpoint export")
+	}
 	restored, err := os.ReadFile(restore)
 	if err != nil || !bytes.Equal(restored, raw) {
 		t.Fatal("restored journal differs")
 	}
+	cli.call(t, restored, nil, "reconcile-regtest", "-expect", strings.Repeat("0", 64))
 	var report migration.Report
 	cli.call(t, restored, &report, "reconcile-regtest", "-expect", plan)
 	a, ea := hex.DecodeString(saved.Head)

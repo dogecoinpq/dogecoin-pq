@@ -223,6 +223,7 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	}
 	// Re-read Core immediately before signing. A stale plan must not
 	// produce bytes for the wallet, even if the input is otherwise valid.
+	rows = nil
 	wallet.must(t, "listunspent", &rows, 1, 9999999, []string{source})
 	fresh, err := json.Marshal(map[string]any{"chain": "regtest", "unspent": rows, "targets": inv.Targets})
 	if err != nil {
