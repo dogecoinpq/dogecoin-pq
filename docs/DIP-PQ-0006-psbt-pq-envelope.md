@@ -131,8 +131,11 @@ EnvelopeID = SHA256(
 
 The two display flags describe the requested native signing mode, including
 before signing. Prevout coverage includes outpoints, amounts and scripts.
-SINGLE selects the output at the input index. ANYONECANPAY covers only
-the current input's prevout. Both flags are false for legacy rows.
+SINGLE selects the output at the input index. ANYONECANPAY omits the
+aggregate input hashes. The digest still includes the current input index,
+outpoint, amount and algorithm. It does not include the prevout script in
+these modes. Verify that script independently. Both flags are false for
+legacy rows.
 
 | Mode | CommitsAllPrevouts | CommitsAllOutputs |
 |---|---|---|

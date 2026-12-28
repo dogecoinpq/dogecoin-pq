@@ -960,6 +960,17 @@ func TestSigningScopeDisplay(t *testing.T) {
 			}
 		}
 	}
+	// Inspection must also reject invalid modes on mutable in-memory records.
+	short := base.Clone()
+	short.tx.Outputs = short.tx.Outputs[:1]
+	short.Outputs = short.Outputs[:1]
+	short.Inputs[1].Prevout.ScriptPubKey = spk
+	for _, mode := range []txv3.SigHashType{txv3.SigHashSingle, txv3.SigHashSingleAnyoneCanPay} {
+		short.Inputs[1].SigHashType = mode
+		if _, err := short.Inspect(); !errors.Is(err, txv3.ErrMissingSingleOutput) {
+			t.Fatal("missing SINGLE output")
+		}
+	}
 	base.Inputs[0].SigHashType = 0
 	if _, err := base.Inspect(); !errors.Is(err, txv3.ErrInvalidSigHashType) {
 		t.Fatal("invalid display mode")

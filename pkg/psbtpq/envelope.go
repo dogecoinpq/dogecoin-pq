@@ -622,6 +622,9 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 			if !in.SigHashType.Valid() {
 				return nil, txv3.ErrInvalidSigHashType
 			}
+			if in.SigHashType&0x1f == txv3.SigHashSingle && i >= len(e.tx.Outputs) {
+				return nil, txv3.ErrMissingSingleOutput
+			}
 			row.CommitsAllPrevouts = in.SigHashType == txv3.SigHashAll || in.SigHashType == txv3.SigHashSingle
 			row.CommitsAllOutputs = in.SigHashType == txv3.SigHashAll || in.SigHashType == txv3.SigHashAllAnyoneCanPay
 			if !row.CommitsAllPrevouts || !row.CommitsAllOutputs {
