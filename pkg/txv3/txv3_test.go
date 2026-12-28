@@ -168,6 +168,9 @@ func TestAntiBloatAndConsensusRejectionCases(t *testing.T) {
 		t.Fatalf("non-empty scriptSig err = %v, want ErrNonEmptyScriptSig", err)
 	}
 
+	if _, err := nonEmptySig.SerializeFull(); !errors.Is(err, ErrNonEmptyScriptSig) {
+		t.Fatalf("unexpected encoder result: %v", err)
+	}
 	// 6. Non-minimal CompactSize (0xfd 0x01 0x00 for input count 1) must fail
 	nonMin := make([]byte, 0, len(full)+2)
 	nonMin = append(nonMin, full[:6]...)
@@ -187,7 +190,7 @@ func TestAntiBloatAndConsensusRejectionCases(t *testing.T) {
 		Outputs: []TxOut{{ValueKoinu: 500, ScriptPubKey: spk}},
 	}
 	twoPrevouts := []TxOut{{ValueKoinu: 1000, ScriptPubKey: spk}, {ValueKoinu: 1000, ScriptPubKey: spk}}
-	if _, err := PQSigHash(txTwoInOneOut, twoPrevouts, nil, 1, SigHashSingle, pqc.AlgMLDSA44); !errors.Is(err, ErrMissingSingleOutput) {
+	if _, err := PQSigHash(txTwoInOneOut, twoPrevouts, 1, SigHashSingle, pqc.AlgMLDSA44); !errors.Is(err, ErrMissingSingleOutput) {
 		t.Fatalf("missing SINGLE output err = %v, want ErrMissingSingleOutput", err)
 	}
 }
@@ -251,6 +254,16 @@ func TestBlockV3CoinbaseWitnessCommitmentAndBudgets(t *testing.T) {
 		t.Fatalf("coinbase nonce round-trip mismatch: %+v", cbDec.Witnesses[0])
 	}
 
+	emptyCB := *coinbase
+	emptyCB.Witnesses = []PQWitnessEntry{{Type: WitnessEmpty}}
+	if _, err := emptyCB.SerializeFull(); !errors.Is(err, ErrCoinbaseNonceMisuse) {
+		t.Fatalf("missing nonce on encode: %v", err)
+	}
+	emptyRaw := append(bytes.Clone(cbRaw[:len(cbRaw)-37]), WitnessEmpty)
+	emptyRaw = append(emptyRaw, cbRaw[len(cbRaw)-4:]...)
+	if _, err := DeserializeFull(emptyRaw); !errors.Is(err, ErrCoinbaseNonceMisuse) {
+		t.Fatalf("missing nonce on decode: %v", err)
+	}
 	// Tampered nonce in coinbase must fail commitment check
 	badCB := *coinbase
 	badCB.Witnesses = []PQWitnessEntry{{Type: WitnessCoinbaseNonce, Nonce: [32]byte{0x99}}}
@@ -350,7 +363,7 @@ func TestTxV3CrossLanguageVectors(t *testing.T) {
 	}
 	for _, tc := range vf.SigHashCases {
 		t.Run(tc.Name, func(t *testing.T) {
-			got, err := PQSigHash(tx, prevouts, pre, tc.InputIndex, SigHashType(tc.SigHashType), pqc.AlgorithmID(tc.AlgID))
+			got, err := pqSigHashWithPre(tx, prevouts, pre, tc.InputIndex, SigHashType(tc.SigHashType), pqc.AlgorithmID(tc.AlgID))
 			if err != nil {
 				t.Fatalf("PQSigHash: %v", err)
 			}
@@ -427,42 +440,30 @@ func TestMultiInputCacheReuseAndParity(t *testing.T) {
 		}
 	}
 
-	// Path A: single-pass SigHashCache across all 3 inputs
+	// Compare the public single-input path against one set of internal aggregates.
 	txCached := buildBaseTx()
-	cache, err := NewSigHashCache(txCached, prevouts)
+	pre, err := PrecomputeHashes(txCached, prevouts)
 	if err != nil {
-		t.Fatalf("NewSigHashCache: %v", err)
+		t.Fatal(err)
 	}
-	if cache.precomputeCalls != 1 {
-		t.Fatalf("precomputeCalls = %d, want 1", cache.precomputeCalls)
-	}
-
 	// Parity check: cached SigHash MUST equal uncached PQSigHash for every input/mode
 	modes := []SigHashType{SigHashAll, SigHashSingle, SigHashAllAnyoneCanPay}
 	algs := []pqc.AlgorithmID{kp0.Algorithm, kp1.Algorithm, kp2.Algorithm}
 	kps := []*pqc.KeyPair{kp0, kp1, kp2}
 	for i := 0; i < 3; i++ {
-		cachedDigest, err := cache.SigHash(i, modes[i], algs[i])
+		cachedDigest, err := pqSigHashWithPre(txCached, prevouts, pre, i, modes[i], algs[i])
 		if err != nil {
-			t.Fatalf("cache.SigHash(%d): %v", i, err)
+			t.Fatalf("pqSigHashWithPre(%d): %v", i, err)
 		}
-		uncachedDigest, err := PQSigHash(txCached, prevouts, nil, i, modes[i], algs[i])
+		uncachedDigest, err := PQSigHash(txCached, prevouts, i, modes[i], algs[i])
 		if err != nil {
 			t.Fatalf("uncached PQSigHash(%d): %v", i, err)
 		}
 		if cachedDigest != uncachedDigest {
 			t.Fatalf("input %d sighash parity mismatch: %x != %x", i, cachedDigest, uncachedDigest)
 		}
-		if err := cache.SignP2PQHInput(i, address.Regtest, modes[i], kps[i]); err != nil {
-			t.Fatalf("cache.SignP2PQHInput(%d): %v", i, err)
-		}
-	}
-	if cache.precomputeCalls != 1 {
-		t.Fatalf("precomputeCalls after signing 3 inputs = %d, want 1", cache.precomputeCalls)
-	}
-	for i := 0; i < 3; i++ {
-		if err := cache.VerifyP2PQHInput(i, address.Regtest); err != nil {
-			t.Fatalf("cache.VerifyP2PQHInput(%d): %v", i, err)
+		if err := SignP2PQHInput(txCached, prevouts, i, address.Regtest, modes[i], kps[i]); err != nil {
+			t.Fatalf("SignP2PQHInput(%d): %v", i, err)
 		}
 	}
 	if err := VerifyAllP2PQHInputs(txCached, prevouts, address.Regtest); err != nil {
@@ -488,7 +489,18 @@ func TestMultiInputCacheReuseAndParity(t *testing.T) {
 		t.Fatalf("txBatch.SerializeFull: %v", err)
 	}
 	if !bytes.Equal(fullCached, fullBatch) {
-		t.Fatal("cached sequential signing and batch SignP2PQHInputs diverged")
+		t.Fatal("sequential signing and batch SignP2PQHInputs diverged")
+	}
+	txBatch.Outputs[0].ValueKoinu++
+	if err := VerifyAllP2PQHInputs(txBatch, prevouts, address.Regtest); !errors.Is(err, ErrSignatureVerifyFail) {
+		t.Fatalf("expected fresh output commitments: %v", err)
+	}
+	txBatch.Outputs[0].ValueKoinu--
+	prevouts[0].ScriptPubKey = bytes.Clone(spk0)
+	prevouts[0].ScriptPubKey[3] = 0xff
+	txBatch.Witnesses[0] = PQWitnessEntry{}
+	if err := VerifyAllP2PQHInputs(txBatch, prevouts, address.Regtest); !errors.Is(err, ErrInvalidScriptPubKey) {
+		t.Fatalf("unknown native algorithm treated as legacy: %v", err)
 	}
 }
 

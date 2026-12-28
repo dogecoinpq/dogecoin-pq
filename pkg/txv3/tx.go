@@ -187,6 +187,9 @@ func (tx *Tx) SerializeFull() ([]byte, error) {
 		buf.Write(out.ScriptPubKey)
 	}
 	for i, w := range tx.Witnesses {
+		if w.Type == WitnessP2PQH && len(tx.Inputs[i].ScriptSig) != 0 {
+			return nil, ErrNonEmptyScriptSig
+		}
 		if err := encodeWitnessEntry(&buf, w, tx.IsCoinbase() && i == 0); err != nil {
 			return nil, err
 		}
@@ -382,6 +385,19 @@ func (tx *Tx) validateStructure(checkWitness bool) error {
 	if len(tx.Inputs) == 0 || len(tx.Outputs) == 0 {
 		return ErrEmptyTx
 	}
+	if len(tx.Inputs) > maxDecodedItems || len(tx.Outputs) > maxDecodedItems {
+		return ErrLimitsExceeded
+	}
+	for _, in := range tx.Inputs {
+		if len(in.ScriptSig) > maxDecodedScriptLen {
+			return ErrLimitsExceeded
+		}
+	}
+	for _, out := range tx.Outputs {
+		if len(out.ScriptPubKey) > maxDecodedScriptLen {
+			return ErrLimitsExceeded
+		}
+	}
 	if checkWitness && len(tx.Witnesses) != len(tx.Inputs) {
 		return fmt.Errorf("%w: got %d witnesses for %d inputs", ErrWitnessCountMismatch, len(tx.Witnesses), len(tx.Inputs))
 	}
@@ -391,6 +407,9 @@ func (tx *Tx) validateStructure(checkWitness bool) error {
 func encodeWitnessEntry(buf *bytes.Buffer, w PQWitnessEntry, allowCoinbaseNonce bool) error {
 	switch w.Type {
 	case WitnessEmpty:
+		if allowCoinbaseNonce {
+			return ErrCoinbaseNonceMisuse
+		}
 		buf.WriteByte(WitnessEmpty)
 		return nil
 	case WitnessCoinbaseNonce:
@@ -437,6 +456,9 @@ func decodeWitnessEntry(r *bytes.Reader, allowCoinbaseNonce bool) (PQWitnessEntr
 	}
 	switch t {
 	case WitnessEmpty:
+		if allowCoinbaseNonce {
+			return PQWitnessEntry{}, ErrCoinbaseNonceMisuse
+		}
 		return PQWitnessEntry{Type: WitnessEmpty}, nil
 	case WitnessCoinbaseNonce:
 		if !allowCoinbaseNonce {
@@ -473,7 +495,7 @@ func decodeWitnessEntry(r *bytes.Reader, allowCoinbaseNonce bool) (PQWitnessEntr
 		if err != nil {
 			return PQWitnessEntry{}, err
 		}
-		if int(pkLen) != spec.PubKeyBytes {
+		if pkLen != uint64(spec.PubKeyBytes) {
 			return PQWitnessEntry{}, fmt.Errorf("%w: pubkey len %d, want %d", ErrInvalidWitnessEntry, pkLen, spec.PubKeyBytes)
 		}
 		pk := make([]byte, pkLen)
@@ -484,7 +506,7 @@ func decodeWitnessEntry(r *bytes.Reader, allowCoinbaseNonce bool) (PQWitnessEntr
 		if err != nil {
 			return PQWitnessEntry{}, err
 		}
-		if int(sigLen) != spec.SigBytes {
+		if sigLen != uint64(spec.SigBytes) {
 			return PQWitnessEntry{}, fmt.Errorf("%w: sig len %d, want %d", ErrInvalidWitnessEntry, sigLen, spec.SigBytes)
 		}
 		sig := make([]byte, sigLen)
