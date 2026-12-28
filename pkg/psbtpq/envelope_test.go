@@ -905,3 +905,127 @@ func TestDIP0005OriginMappingAndRecoveryInterop(t *testing.T) {
 		t.Fatalf("VerifyAllP2PQHInputs: %v", err)
 	}
 }
+
+func TestSigHashScopeDisplayAllFourModes(t *testing.T) {
+	keys := make([]*pqc.KeyPair, 4)
+	prevouts := make([]txv3.TxOut, 4)
+	inputs := make([]txv3.TxIn, 4)
+	outputs := make([]txv3.TxOut, 4)
+	for i := range keys {
+		kp, err := pqc.GenerateKey(pqc.AlgMLDSA44)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { clear(kp.PrivateKey) })
+		keys[i] = kp
+		spk := mustP2PQHScript(t, kp)
+		prevouts[i] = txv3.TxOut{ValueKoinu: 10_000_000_000, ScriptPubKey: spk}
+		inputs[i] = txv3.TxIn{PrevTxID: [32]byte{byte(i + 1)}, PrevVout: uint32(i), Sequence: 0xffffffff}
+		outputs[i] = txv3.TxOut{ValueKoinu: 4_500_000_000, ScriptPubKey: spk}
+	}
+
+	// 1. Single-mode envelopes for each of the 4 allowed DIP-PQ-0003 sighash modes.
+	cases := []struct {
+		name           string
+		mode           txv3.SigHashType
+		wantAllIn      bool
+		wantAllOut     bool
+		wantRestricted bool
+		wantFeeBound   bool
+	}{
+		{"sighash_all", txv3.SigHashAll, true, true, false, true},
+		{"sighash_single", txv3.SigHashSingle, true, false, true, false},
+		{"sighash_all_acp", txv3.SigHashAllAnyoneCanPay, false, true, true, false},
+		{"sighash_single_acp", txv3.SigHashSingleAnyoneCanPay, false, false, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &txv3.Tx{
+				Version: txv3.Version3,
+				Inputs:  inputs[:1],
+				Outputs: outputs[:2],
+			}
+			env, err := New(address.Regtest, tx, prevouts[:1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.SetInputSigHash(0, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			sum, err := env.Inspect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := sum.Inputs[0]
+			if in.CommitsAllInputs != tc.wantAllIn ||
+				in.CommitsAllOutputs != tc.wantAllOut ||
+				in.RestrictedSigHashScope != tc.wantRestricted ||
+				sum.HasRestrictedSigHash != tc.wantRestricted ||
+				sum.EnvelopeFeeBoundByAllP2PQH != tc.wantFeeBound ||
+				in.SigHashScopeLabel == "" {
+				t.Fatalf("mode 0x%02x display mismatch: summary=%+v input=%+v", byte(tc.mode), sum, in)
+			}
+			if err := env.SignInput(0, keys[0]); err != nil {
+				t.Fatalf("SignInput(0x%02x): %v", byte(tc.mode), err)
+			}
+			finalTx, err := env.Finalize()
+			if err != nil {
+				t.Fatalf("Finalize(0x%02x): %v", byte(tc.mode), err)
+			}
+			if err := txv3.VerifyAllP2PQHInputs(finalTx, prevouts[:1], address.Regtest); err != nil {
+				t.Fatalf("VerifyAllP2PQHInputs(0x%02x): %v", byte(tc.mode), err)
+			}
+		})
+	}
+
+	// 2. Mixed 4-input envelope combining all 4 modes at once:
+	//    HasRestrictedSigHash MUST be true and EnvelopeFeeBoundByAllP2PQH MUST be false.
+	mixedTx := &txv3.Tx{Version: txv3.Version3, Inputs: inputs, Outputs: outputs}
+	mixedEnv, err := New(address.Regtest, mixedTx, prevouts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes := []txv3.SigHashType{
+		txv3.SigHashAll,
+		txv3.SigHashSingle,
+		txv3.SigHashAllAnyoneCanPay,
+		txv3.SigHashSingleAnyoneCanPay,
+	}
+	for i, mode := range modes {
+		if err := mixedEnv.SetInputSigHash(i, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mixedSum, err := mixedEnv.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mixedSum.HasRestrictedSigHash || mixedSum.EnvelopeFeeBoundByAllP2PQH {
+		t.Fatalf("mixed 4-mode envelope must flag restricted sighash: %+v", mixedSum)
+	}
+	if mixedSum.Inputs[0].RestrictedSigHashScope ||
+		!mixedSum.Inputs[1].RestrictedSigHashScope ||
+		!mixedSum.Inputs[2].RestrictedSigHashScope ||
+		!mixedSum.Inputs[3].RestrictedSigHashScope {
+		t.Fatalf("unexpected per-input restricted flags: %+v", mixedSum.Inputs)
+	}
+	n, err := mixedEnv.SignMatching(keys...)
+	if err != nil || n != 4 {
+		t.Fatalf("SignMatching(4 modes): n=%d err=%v", n, err)
+	}
+	wire, err := mixedEnv.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := UnmarshalBinary(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalMixed, err := dec.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txv3.VerifyAllP2PQHInputs(finalMixed, prevouts, address.Regtest); err != nil {
+		t.Fatal(err)
+	}
+}

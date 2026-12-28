@@ -247,17 +247,21 @@ type Envelope struct {
 
 // InputSummary describes one input for hardware display inspection.
 type InputSummary struct {
-	Index           int
-	PrevTxID        [32]byte
-	PrevVout        uint32
-	ValueKoinu      uint64
-	IsP2PQH         bool
-	Algorithm       pqc.AlgorithmID
-	Address         string
-	SigHashType     txv3.SigHashType
-	HasOrigin       bool
-	Signed          bool
-	IsLegacyOrOther bool
+	Index                  int
+	PrevTxID               [32]byte
+	PrevVout               uint32
+	ValueKoinu             uint64
+	IsP2PQH                bool
+	Algorithm              pqc.AlgorithmID
+	Address                string
+	SigHashType            txv3.SigHashType
+	CommitsAllInputs       bool
+	CommitsAllOutputs      bool
+	RestrictedSigHashScope bool   // True for 0x03, 0x81, 0x83 where final tx fee is NOT fully bound
+	SigHashScopeLabel      string // Human-readable signing scope / warning for hardware displays
+	HasOrigin              bool
+	Signed                 bool
+	IsLegacyOrOther        bool
 }
 
 // OutputSummary describes one output for hardware display inspection.
@@ -283,6 +287,13 @@ type OutputSummary struct {
 // Scope invariant: AllP2PQHInputsSigned covers native P2PQH inputs only. When
 // LegacyInputCount > 0, LegacyVerificationOutstanding is true because legacy
 // Script validation is not performed by this package or pkg/txv3.
+//
+// Fee-binding invariant: FeeKoinu reflects the supplied envelope only; Inspect
+// cannot prove on-chain prevout authenticity. Furthermore, when any P2PQH input
+// uses SIGHASH_SINGLE (0x03), SIGHASH_ALL|ANYONECANPAY (0x81), or
+// SIGHASH_SINGLE|ANYONECANPAY (0x83), HasRestrictedSigHash is true and
+// EnvelopeFeeBoundByAllP2PQH is false because those signatures omit aggregate
+// input commitments and/or non-matching outputs.
 type Summary struct {
 	EnvelopeID                    [32]byte
 	Network                       address.Network
@@ -298,6 +309,8 @@ type Summary struct {
 	UnsignedCount                 int
 	AllP2PQHInputsSigned          bool
 	LegacyVerificationOutstanding bool
+	HasRestrictedSigHash          bool
+	EnvelopeFeeBoundByAllP2PQH    bool
 	EstimatedWireBytes            int
 	EstimatedVBytes               int
 	Inputs                        []InputSummary
@@ -616,6 +629,10 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 		if isP2PQH {
 			s.P2PQHInputCount++
 			row.Algorithm = alg
+			row.CommitsAllInputs, row.CommitsAllOutputs, row.RestrictedSigHashScope, row.SigHashScopeLabel = describeSigHashScope(in.SigHashType)
+			if row.RestrictedSigHashScope {
+				s.HasRestrictedSigHash = true
+			}
 			addr, err := address.EncodeP2PQHHash(e.Network, alg, pkHash)
 			if err != nil {
 				return nil, err
@@ -635,6 +652,7 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 				compactSizeLen(uint64(spec.SigBytes)) + spec.SigBytes
 		} else {
 			s.LegacyInputCount++
+			row.SigHashScopeLabel = "LEGACY_OR_OTHER (not covered by PQSigHash)"
 			estWitnessBytes += 1 // WitnessEmpty
 		}
 		s.Inputs[i] = row
@@ -696,6 +714,7 @@ func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summar
 	s.FeeKoinu = s.TotalInputKoinu - s.TotalOutputKoinu
 	s.AllP2PQHInputsSigned = s.UnsignedCount == 0
 	s.LegacyVerificationOutstanding = s.LegacyInputCount > 0
+	s.EnvelopeFeeBoundByAllP2PQH = s.P2PQHInputCount > 0 && !s.HasRestrictedSigHash && !s.LegacyVerificationOutstanding
 	baseBytes := len(stripped)
 	s.EstimatedWireBytes = baseBytes + estWitnessBytes
 	weight := 4*baseBytes + estWitnessBytes
@@ -1428,6 +1447,21 @@ func deserializeStrippedTxV3(raw []byte) (*txv3.Tx, error) {
 		Outputs:  outputs,
 		LockTime: lockTime,
 	}, nil
+}
+
+func describeSigHashScope(mode txv3.SigHashType) (allInputs, allOutputs, restricted bool, label string) {
+	switch mode {
+	case txv3.SigHashAll:
+		return true, true, false, "SIGHASH_ALL (commits all supplied inputs and outputs)"
+	case txv3.SigHashSingle:
+		return true, false, true, "SIGHASH_SINGLE (restricted: commits matching output only; other outputs and final fee are NOT bound)"
+	case txv3.SigHashAllAnyoneCanPay:
+		return false, true, true, "SIGHASH_ALL|ANYONECANPAY (restricted: omits aggregate input commitments; other inputs and final fee are NOT bound)"
+	case txv3.SigHashSingleAnyoneCanPay:
+		return false, false, true, "SIGHASH_SINGLE|ANYONECANPAY (restricted: commits own input and matching output only; other inputs, outputs, and final fee are NOT bound)"
+	default:
+		return false, false, true, "UNKNOWN_SIGHASH"
+	}
 }
 
 func encodeNetwork(net address.Network) (byte, error) {
