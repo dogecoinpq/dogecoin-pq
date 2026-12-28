@@ -105,7 +105,7 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 type options struct {
 	pq, dual, listen, standard bool
 	wallet                     bool
-	nativePreview              bool
+	nativePreview, custody     bool
 	restore                    *node
 	savedBackup                bool // reuse the pre-signing snapshot without taking another backup
 	historical                 bool
@@ -187,6 +187,9 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	}
 	if opts.standard {
 		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")
+	}
+	if opts.custody {
+		cmd.Args = append(cmd.Args, "-pqwalletcustody=1")
 	}
 	if opts.nativePreview {
 		cmd.Args = append(cmd.Args, "-pqwalletpreview=1")

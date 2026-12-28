@@ -3,6 +3,7 @@
 #define DOGECOIN_PQ_WALLET_H
 
 #include "pqdual.h"
+#include "wallet/pqcustody.h"
 
 namespace pqregtest {
 
@@ -92,6 +93,7 @@ static UniValue PreviewDualMigration(const JSONRPCRequest& request)
 
 static void RegisterWalletPreview(CRPCTable& table)
 {
+    RegisterCustody(table);
     if (!WalletPreviewEnabled()) return;
     static const CRPCCommand preview = {"regtest", "previewdualmigration", &PreviewDualMigration, true,
         {"txid", "vout", "dual_script", "change_address", "keep_koinu", "fee_koinu"}};
