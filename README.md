@@ -93,6 +93,7 @@ go run ./cmd/dogepq migrate-commit \
 Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte compatibility against:
 - [Hybrid verification vector](vectors/hybrid_v1.json) — Public synthetic regtest example for local 0x11, including the ECDSA digest.
 - [`vectors/p2pqh_v1.json`](vectors/p2pqh_v1.json) — Positive & negative Bech32m `P2PQH` vectors across `dq`/`tdq`/`rdq` and `0x01`/`0x02`/`0x03`/`0x11`.
+- [`vectors/hd_pq_v1.json`](vectors/hd_pq_v1.json) — Synthetic recovery paths, public commitments and addresses for independent checks.
 - [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
 
 ## Contributing

@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	MasterSalt   = "dogecoin-pq:hd-master:v1"
-	DeriveDomain = "dogecoin-pq:hd-derive:v1"
+	FingerprintDomain = "dogecoin-pq:hd-fingerprint:v1"
+	MasterSalt        = "dogecoin-pq:hd-master:v1"
+	DeriveDomain      = "dogecoin-pq:hd-derive:v1"
 
 	MinSeedBytes = 32  // 256-bit minimum entropy (128-bit post-quantum Grover margin)
 	MaxSeedBytes = 128 // Accommodates 64-byte BIP-39 seeds while bounding input size
@@ -36,10 +37,12 @@ const (
 )
 
 var (
-	ErrInactiveMaster    = errors.New("hd: uninitialized or retired master")
-	ErrInvalidSeedLength = errors.New("hd: master seed must be between 32 and 128 bytes")
-	ErrInvalidPath       = errors.New("hd: invalid derivation path")
-	ErrScalarDerivation  = errors.New("hd: failed to derive valid secp256k1 scalar")
+	ErrInactiveMaster      = errors.New("hd: inactive master")
+	ErrMasterUninitialized = fmt.Errorf("%w: uninitialized", ErrInactiveMaster)
+	ErrMasterRetired       = fmt.Errorf("%w: retired", ErrInactiveMaster)
+	ErrInvalidSeedLength   = errors.New("hd: master seed must be between 32 and 128 bytes")
+	ErrInvalidPath         = errors.New("hd: invalid derivation path")
+	ErrScalarDerivation    = errors.New("hd: failed to derive valid secp256k1 scalar")
 )
 
 // Path identifies a deterministic hardened key slot under DIP-PQ-0005.
@@ -91,6 +94,44 @@ func NewMaster(seed []byte) (*Master, error) {
 	return m, nil
 }
 
+// acquire keeps the master active until the caller releases the read lock.
+func (m *Master) acquire() error {
+	if m == nil || m.masterState == nil {
+		return ErrMasterUninitialized
+	}
+	m.mu.RLock()
+	if !m.active {
+		m.mu.RUnlock()
+		return ErrMasterRetired
+	}
+	return nil
+}
+
+func (m *Master) IsActive() bool {
+	if m.acquire() != nil {
+		return false
+	}
+	m.mu.RUnlock()
+	return true
+}
+
+// Fingerprint is a short lookup hint. Always verify the expected output.
+func (m *Master) Fingerprint() ([4]byte, error) {
+	var fp [4]byte
+	if err := m.acquire(); err != nil {
+		return fp, err
+	}
+	defer m.mu.RUnlock()
+	var expanded [32]byte
+	defer clear(expanded[:])
+	if err := hkdfExpandSHA256(m.prk[:], []byte(FingerprintDomain), expanded[:]); err != nil {
+		return fp, err
+	}
+	sum := sha256.Sum256(expanded[:])
+	copy(fp[:], sum[:4])
+	return fp, nil
+}
+
 // Zeroize overwrites the master PRK in memory.
 func (m *Master) Zeroize() {
 	if m == nil || m.masterState == nil {
@@ -112,14 +153,10 @@ func Zeroize(b []byte) {
 // DeriveKeyPair deterministically derives a pkg/pqc KeyPair for path with zero
 // external randomness, enabling exact backup-and-restore across devices.
 func (m *Master) DeriveKeyPair(path Path) (*pqc.KeyPair, error) {
-	if m == nil || m.masterState == nil {
-		return nil, ErrInactiveMaster
+	if err := m.acquire(); err != nil {
+		return nil, err
 	}
-	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if !m.active {
-		return nil, ErrInactiveMaster
-	}
 	if err := path.Validate(); err != nil {
 		return nil, err
 	}

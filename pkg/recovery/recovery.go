@@ -69,7 +69,12 @@ type Wallet struct {
 	master *hd.Master
 }
 
-func (w *Wallet) Plan() Plan { return w.plan }
+func (w *Wallet) Plan() Plan {
+	if w == nil {
+		return Plan{}
+	}
+	return w.plan
+}
 
 // Close retires all aliases of this wallet. Callers own and must clear any
 // previously returned private keys separately.
