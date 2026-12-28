@@ -54,6 +54,7 @@ Signature adapters use [CIRCL](https://github.com/cloudflare/circl) and [Decred 
 - **`pkg/checksigpq`** — Offline signature and selected input-template verifier for pinned upstream `dogecoin/dips#12` fixtures (strictly isolated from local `pkg/pqc` algorithm IDs).
 - **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` / `tdq1...` / `rdq1...`).
 - **`pkg/migration`** — Two-phase **Commit-Reveal** proof generator/verifier with strict Dogecoin Base58Check + network-match validation and constant-time digest checks.
+- **`pkg/hd` and `pkg/recovery`** — [Experimental derivation and encrypted account recovery](docs/DIP-PQ-0005-wallet-derivation-and-recovery.md) for synthetic funds.
 - **`pkg/bench`** — Live keygen/sign/verify benchmark comparing legacy `1 MB` vs. `DIP-PQ-0003` `8 MB` PQ-weight blocks.
 - **`vectors/`** — Deterministic, language-neutral JSON test vectors (`p2pqh_v1.json`, `migration_v1.json`) for C++ (`Dogecoin Core` / `libdogecoin`), Rust, TypeScript, and Python implementers.
 - **`cmd/dogepq`** — Runnable CLI (`keygen`, `decode-addr`, `migrate-commit`, `migrate-verify`, `verify-draft`, `bench`).

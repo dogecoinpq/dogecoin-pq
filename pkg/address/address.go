@@ -4,6 +4,7 @@ package address
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strings"
@@ -126,14 +127,18 @@ func DecodeP2PQH(addr string) (*Decoded, error) {
 
 // MatchesPublicKey checks whether pubKey hashes to the given P2PQH address.
 func (d *Decoded) MatchesPublicKey(pubKey []byte) bool {
-	if d == nil {
+	if d == nil || d.Version != Version0 {
+		return false
+	}
+	spec, err := pqc.SpecOf(d.Algorithm)
+	if err != nil || len(pubKey) != spec.PubKeyBytes {
 		return false
 	}
 	digest, err := PubKeyHash(d.Algorithm, pubKey)
 	if err != nil {
 		return false
 	}
-	return digest == d.PubKeyHash
+	return subtle.ConstantTimeCompare(digest[:], d.PubKeyHash[:]) == 1
 }
 
 // --- BIP-350 Bech32m implementation (self-contained, zero external dependencies) ---

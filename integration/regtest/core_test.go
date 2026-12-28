@@ -292,6 +292,23 @@ func checkWire(t *testing.T, n *node) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer clear(kp.PrivateKey)
+	var result struct{ IsValid bool }
+	n.must(t, "validateaddress", &result, blockRewardDestination)
+	if !result.IsValid {
+		t.Fatal("stock Regtest address not recognized")
+	}
+	for _, net := range []address.Network{address.Mainnet, address.Testnet, address.Regtest} {
+		addr, err := address.EncodeP2PQH(net, kp.Algorithm, kp.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.must(t, "validateaddress", &result, addr)
+		if result.IsValid {
+			t.Fatal("stock wallet unexpectedly accepts a draft address")
+		}
+	}
+	t.Log("stock Core accepts legacy Regtest P2PKH and rejects dq, tdq and rdq P2PQH")
 	h, err := address.PubKeyHash(kp.Algorithm, kp.PublicKey)
 	if err != nil {
 		t.Fatal(err)

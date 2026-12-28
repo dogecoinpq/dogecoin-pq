@@ -125,8 +125,8 @@ func TestRestoredLegacyMigration(t *testing.T) {
 	transfer(t, wallet, up, history)
 	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
 
-	f := newDual(t)
-	unsigned := migrationTemplate(wireID(t, funding), f.program, changeScript)
+	program, restore := prepareDual(t)
+	unsigned := migrationTemplate(wireID(t, funding), program, changeScript)
 	signed := signLegacy(t, wallet, unsigned)
 	var id string
 	wallet.must(t, "sendrawtransaction", &id, signed)
@@ -134,7 +134,7 @@ func TestRestoredLegacyMigration(t *testing.T) {
 	transfer(t, wallet, up, mined)
 	for _, n := range []*node{wallet, up} {
 		checkCoin(t, n, funding, 0, nil, 0)
-		checkCoin(t, n, id, 0, f.program, migrated/testCoin)
+		checkCoin(t, n, id, 0, program, migrated/testCoin)
 		checkCoin(t, n, id, 1, changeScript, 10)
 	}
 	up.must(t, "invalidateblock", nil, mined[0])
@@ -147,8 +147,8 @@ func TestRestoredLegacyMigration(t *testing.T) {
 
 	// Spend each side independently. Rotate the dual destination and return
 	// legacy change to a new address in the restored wallet.
+	f := restore()
 	f.outpoint = wireID(t, id)
-	f.destination = newDual(t).program
 	f.outputValue = migrated - testCoin
 	var dualID, legacyID, next, raw string
 	wallet.must(t, "getnewaddress", &next)
