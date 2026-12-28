@@ -1,4 +1,4 @@
-// Package regtest exercises an unmodified Core daemon in an isolated data directory.
+// Package regtest exercises isolated Core daemons with independent data directories.
 package regtest
 
 import (
@@ -87,8 +87,13 @@ func startCore(t *testing.T) *node {
 	if bin == "" {
 		t.Skip("set DOGECOIND to the path of an unmodified Dogecoin Core 1.14.9 daemon")
 	}
+	return launchCore(t, bin, false)
+}
+
+func launchCore(t *testing.T, bin string, enablePQ bool) *node {
+	t.Helper()
 	if !filepath.IsAbs(bin) {
-		t.Fatal("DOGECOIND must be an absolute executable path")
+		t.Fatal("Core daemon must be an absolute executable path")
 	}
 	dir := t.TempDir()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -117,6 +122,9 @@ func startCore(t *testing.T) *node {
 		"-listen=0", "-connect=0", "-dnsseed=0", "-discover=0", "-upnp=0",
 		"-rpcbind=127.0.0.1", fmt.Sprintf("-rpcport=%d", port),
 	)
+	if enablePQ {
+		cmd.Args = append(cmd.Args, "-pqregtest=1")
+	}
 	cmd.Env = []string{"HOME=" + dir, "LANG=C"}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

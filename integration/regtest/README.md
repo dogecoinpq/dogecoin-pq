@@ -23,3 +23,38 @@ The audit client keeps its three read-only methods.
 
 The decoder test never broadcasts a transaction. It does not demonstrate mempool
 admission, relay, upgraded consensus validation, or a soft-fork activation path.
+
+## C++ signature experiment
+
+On Linux x86_64 with Go 1.25+, OpenSSL 3.5+, and the Core build dependencies
+listed in the `core-pq-interop` job, run the following from the repository root.
+
+```sh
+bash integration/regtest/core/run-linux.sh
+```
+
+The script checks SHA-256 for the official Core 1.14.9 source and Linux release,
+builds a wallet-disabled daemon under a new temporary directory, and prints that
+directory for inspection. No global installation is needed. The build directory
+remains after the run. To use existing builds, set `DOGECOIND` (stock) and
+`DOGECOIND_PQ` (patched) to absolute paths and run the Go test above.
+
+The overlay adds two RPCs only when the selected chain is Regtest and
+`-pqregtest=1` is set. Use disposable nodes only. The experiment does not
+protect funds and must never receive real coins.
+
+- `generatepqfixture` mines a height-one coinbase containing a local P2PQH
+  public commitment. The ordinary block is transferred to a stock node.
+- `checkpqinput` reads a confirmed UTXO at the reported chain tip. C++ computes
+  the local DIP-PQ-0003 commitment, transaction ID and SIGHASH_ALL digest.
+  OpenSSL verifies the CIRCL signature under the Regtest context. The only
+  profile is one input, one output, ML-DSA-44 (local ID 0x01). Signature validity
+  and next-block coinbase maturity are reported independently. The RPC never
+  submits a spend. It ignores mempool conflicts and does not check finality.
+
+The test transfers blocks by RPC in both directions, including AuxPoW at height
+20. It checks maturity at heights 59 and 60, disconnects the funding block,
+then reconsiders it. Negative cases cover wire framing, key commitment, signature
+and network context. Both ordinary decoders still reject the extended bytes.
+A shared funding block and matching digest do not establish P2P relay, validity
+of a PQ spend under stock rules, or any consensus activation mechanism.
