@@ -2,10 +2,13 @@ package pqc
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 func TestRoundTripAllAlgorithms(t *testing.T) {
@@ -150,5 +153,50 @@ func TestParseAlgorithm(t *testing.T) {
 	}
 	if _, err := ParseAlgorithm("ecdsa"); err == nil {
 		t.Fatal("expected error for unsupported algorithm")
+	}
+}
+
+func TestHybridECDSADigestFramingVector(t *testing.T) {
+	ctx := []byte("dogecoin-pq:tx:v3:mainnet")
+	msg := []byte("hybrid framing deterministic vector")
+	// Independent SHA256("dogecoin-pq:hybrid-ecdsa:v1" || 0x00 || len(ctx) || ctx || msg)
+	const wantDigestHex = "fd99bc0a8af2dd2f9cf419a63d7637354dceb782e118be6908982ad18abba1b8"
+
+	gotDigest := hybridECDSADigest(ctx, msg)
+	if hex.EncodeToString(gotDigest[:]) != wantDigestHex {
+		t.Fatalf("hybridECDSADigest = %x, want %s", gotDigest, wantDigestHex)
+	}
+
+	// Deterministic hybrid keypair (secp256k1 scalar=1, ML-DSA-44 zero seed)
+	var ecPriv [32]byte
+	ecPriv[31] = 1
+	ecSK := secp256k1.PrivKeyFromBytes(ecPriv[:])
+	pqPK, pqSK := mldsa44.NewKeyFromSeed(&[mldsa44.SeedSize]byte{})
+	pqPub, err := pqPK.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary pk: %v", err)
+	}
+	pqPriv, err := pqSK.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary sk: %v", err)
+	}
+	pub := append(ecSK.PubKey().SerializeCompressed(), pqPub...)
+	priv := append(ecPriv[:], pqPriv...)
+
+	sig, err := Sign(AlgHybridSecp256k1MLDSA44, priv, msg, ctx)
+	if err != nil {
+		t.Fatalf("Sign hybrid deterministic: %v", err)
+	}
+	// Independently verify the compact 64B ECDSA half directly against wantDigestHex
+	var r, s secp256k1.ModNScalar
+	if r.SetByteSlice(sig[:32]) || s.SetByteSlice(sig[32:64]) || s.IsOverHalfOrder() {
+		t.Fatal("invalid or high-S compact ECDSA half")
+	}
+	wantDigest, _ := hex.DecodeString(wantDigestHex)
+	if !ecdsa.NewSignature(&r, &s).Verify(wantDigest, ecSK.PubKey()) {
+		t.Fatal("compact ECDSA half failed independent verification against DIP-PQ-0001 §6 digest")
+	}
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, pub, msg, sig, ctx); err != nil || !ok {
+		t.Fatalf("Verify hybrid deterministic = (%v, %v), want (true, nil)", ok, err)
 	}
 }

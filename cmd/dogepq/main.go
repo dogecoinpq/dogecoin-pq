@@ -6,8 +6,10 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
@@ -117,31 +119,42 @@ func cmdMigrateCommit(args []string) {
 	legacy := fs.String("legacy", "", "Legacy Dogecoin Base58Check address (D...)")
 	dest := fs.String("dest", "", "Destination P2PQH address (dq1...)")
 	txid := fs.String("txid", "", "Legacy UTXO txid (64 hex chars)")
-	vout := fs.Uint("vout", 0, "Legacy UTXO vout index")
+	vout := fs.Uint64("vout", 0, "Legacy UTXO vout index (0..4294967295)")
 	_ = fs.Parse(args)
 
 	if *legacy == "" || *dest == "" || *txid == "" {
 		fs.Usage()
 		os.Exit(2)
 	}
+	vout32, err := parseVoutUint32(*vout)
+	must(err)
 	salt, err := migration.NewSalt()
 	must(err)
 	intent := migration.Intent{
 		LegacyAddress: *legacy,
 		DestPQAddress: *dest,
-		UTXO:          migration.UTXORef{TxID: *txid, Vout: uint32(*vout)},
+		UTXO:          migration.UTXORef{TxID: *txid, Vout: vout32},
 		SaltHex:       hex.EncodeToString(salt),
 	}
 	commit, err := migration.BuildCommitment(intent)
 	must(err)
 
 	writeJSON(map[string]any{
-		"phase":              "1_commit_before_revealing_legacy_pubkey",
-		"min_confirmations":  migration.MinCommitConfirmations,
-		"commit_hash_hex":    commit.HashHex,
-		"op_return_hex":      commit.OpReturnHex,
-		"keep_secret_intent": intent,
+		"phase":               "1_commit_before_revealing_legacy_pubkey",
+		"offline_only":        true,
+		"chain_state_checked": false,
+		"min_confirmations":   migration.MinCommitConfirmations,
+		"commit_hash_hex":     commit.HashHex,
+		"op_return_hex":       commit.OpReturnHex,
+		"keep_secret_intent":  intent,
 	})
+}
+
+func parseVoutUint32(v uint64) (uint32, error) {
+	if v > math.MaxUint32 {
+		return 0, fmt.Errorf("vout %d exceeds uint32 maximum (%d)", v, uint64(math.MaxUint32))
+	}
+	return uint32(v), nil
 }
 
 func cmdMigrateVerify(args []string) {
@@ -153,18 +166,35 @@ func cmdMigrateVerify(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-	raw, err := os.ReadFile(*proofFile)
+	out, err := runMigrateVerify(*commitHash, *proofFile)
 	must(err)
+	writeJSON(out)
+}
+
+func runMigrateVerify(commitHash, proofFile string) (map[string]any, error) {
+	raw, err := os.ReadFile(proofFile)
+	if err != nil {
+		return nil, err
+	}
 	var proof migration.RevealProof
-	must(json.Unmarshal(raw, &proof))
-	must(migration.VerifyReveal(*commitHash, &proof))
-	writeJSON(map[string]any{
-		"status":        "valid",
-		"legacy_addr":   proof.Intent.LegacyAddress,
-		"dest_pq_addr":  proof.Intent.DestPQAddress,
-		"commit_height": proof.CommitHeight,
-		"reveal_height": proof.RevealHeight,
-	})
+	if err := json.Unmarshal(raw, &proof); err != nil {
+		return nil, err
+	}
+	if err := migration.VerifyReveal(commitHash, &proof); err != nil {
+		return nil, err
+	}
+	if proof.Intent.LegacyAddress == "" {
+		return nil, errors.New("empty legacy address")
+	}
+	return map[string]any{
+		"offline_proof_valid":  true,
+		"chain_state_checked":  false,
+		"legacy_spend_checked": false,
+		"legacy_addr":          proof.Intent.LegacyAddress,
+		"dest_pq_addr":         proof.Intent.DestPQAddress,
+		"commit_height":        proof.CommitHeight,
+		"reveal_height":        proof.RevealHeight,
+	}, nil
 }
 
 func cmdBench(args []string) {

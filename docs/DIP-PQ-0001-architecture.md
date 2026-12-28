@@ -59,7 +59,7 @@ Before choosing an L1 architecture, we evaluate the four main approaches discuss
 
 ### Pillar 1: Cryptographic Agility with Hybrid Transition Default
 Never bet Dogecoin's entire monetary base on a single unproven hardness assumption:
-- **`0x11` — `Hybrid secp256k1 + ML-DSA-44` (Recommended Transition Default)**: Combines classical compressed `secp256k1` ECDSA (`33 B` pubkey, `64 B` compact low-S `R||S` signature over `SHA256(ctx || 0x00 || msg)`) with `ML-DSA-44` (`1,312 B` pubkey, `2,420 B` signature). **Both** verifications MUST pass. Even if a novel cryptanalytic attack weakens lattices tomorrow, security never drops below legacy Dogecoin ECDSA.
+- **`0x11` — `Hybrid secp256k1 + ML-DSA-44` (Candidate Transition Profile)**: Combines classical compressed `secp256k1` ECDSA (`33 B` pubkey, `64 B` compact RFC 6979 low-S `R||S` signature over the §6 domain-separated digest `SHA256("dogecoin-pq:hybrid-ecdsa:v1" || 0x00 || len(ctx)(1B) || ctx || msg)`) with `ML-DSA-44` (`1,312 B` pubkey, `2,420 B` signature). **Both** verifications MUST pass. Even if a novel cryptanalytic attack weakens lattices tomorrow, security never drops below legacy Dogecoin ECDSA. (Requires independent recovery, hardware-signer, and fee testing before any wallet-default recommendation.)
 - **`0x01` — `ML-DSA-44` (FIPS 204)**: Fast pure-PQ workhorse for everyday micro-payments (`~0.11 ms` verify).
 - **`0x02` — `ML-DSA-65` (FIPS 204)**: NIST Category 3 margin for exchanges and institutional treasuries.
 - **`0x03` — `SLH-DSA-SHA2-128s` (FIPS 205)**: Ultra-conservative stateless hash-based vault profile (zero lattice assumption; relies exclusively on SHA-256).

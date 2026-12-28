@@ -25,17 +25,17 @@ Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's ellipti
 
 Because Dogecoin Core (`1.14.x`) currently has **no SegWit, no Taproot, a `520`-byte script push limit (`MAX_SCRIPT_ELEMENT_SIZE`), and a `1 MB` legacy block size limit**, Dogecoin cannot blindly copy Bitcoin's SegWit soft-fork path — nor should it remain on non-consensus `OP_RETURN`-only experiments.
 
-## Optimal Architecture for Dogecoin (4 Pillars)
+## Candidate Research Architecture (4 Pillars)
 
-1. **Cryptographic Agility with Hybrid Transition Default**:
-   - `0x11` **`Hybrid secp256k1 + ML-DSA-44`** *(Recommended Default)* — classical compressed ECDSA (RFC 6979 low-S) **AND** NIST FIPS 204 `ML-DSA-44`; never weaker than legacy ECDSA while quantum-resistant today.
+1. **Cryptographic Agility with Hybrid Transition Profile**:
+   - `0x11` **`Hybrid secp256k1 + ML-DSA-44`** *(Candidate Transition Profile)* — classical compressed ECDSA (RFC 6979 low-S) **AND** NIST FIPS 204 `ML-DSA-44`; requires both checks to pass so security never falls below legacy ECDSA while adding quantum resistance.
    - `0x01` `ML-DSA-44` (FIPS 204), `0x02` `ML-DSA-65` (FIPS 204), `0x03` `SLH-DSA-SHA2-128s` (FIPS 205 hash-only vault), `0x04` reserved for `FN-DSA-512` (FIPS 206).
 2. **Zero-Exposure Outputs (`P2PQH` + Reserved `P2PQMR`)**:
-   - 256-bit SHA-256 Bech32m `P2PQH` (`dq1...` / `tdq1...` / `rdq1...`) providing 128-bit Grover-resistant security and zero raw pubkeys on-chain before spend (absorbing Bitcoin BIP-360's zero key-path principle).
-3. **Structured Anti-Bloat Tx v3 PQ Witness + `OP_CHECKPQSIG`**:
-   - Segregated, **strictly typed** PQ authentication entries eliminate `txid` malleability and prevent arbitrary inscription/spam data from abusing witness weight discounts, while keeping **~30+ TPS** at `<250 ms` block verification CPU.
-4. **Anti-Mempool-Hijack Commit-Reveal Migration (`DIP-PQ-0002`)**:
-   - Two-phase `DPQ1` blind `OP_RETURN` commitment + `>= 6` confirmations stops quantum mempool front-running during Dogecoin's ~60s block interval.
+   - 256-bit SHA-256 Bech32m `P2PQH` (`dq1...` / `tdq1...` / `rdq1...`) providing 128-bit Grover-resistant commitments with zero raw pubkeys on-chain before spend (absorbing Bitcoin BIP-360's zero key-path principle).
+3. **Structured Anti-Bloat Tx v3 PQ Witness Experiment (`DIP-PQ-0003`)**:
+   - Segregated, **strictly typed** PQ authentication entries eliminate `txid` malleability and forbid arbitrary unexecuted bytes in witness slots. Modeled 8 MB PQ-weight capacity (~30+ TPS, ~250 ms single-core signature verify) is a **payload/CPU estimate only** — not a full-node relay, disk, or IBD benchmark (a weight discount does not reduce wire bytes).
+4. **Offline Commit-Reveal Migration Prototype (`DIP-PQ-0002`)**:
+   - Two-phase `DPQ1` commitment + reveal proof format designed to study anti-front-running migration during Dogecoin's ~60s block interval. **Current Go code is an offline proof verifier only**: it checks caller-supplied heights, commitment hashes, and destination PQC signatures, and does **not** inspect chain state, verify legacy spends, or enforce consensus rules.
 
 ### Technical Specifications (DIPs)
 - [`docs/DIP-PQ-0001-architecture.md`](docs/DIP-PQ-0001-architecture.md) — Threat model, 2025–2026 community comparison, 4-pillar optimal architecture & Hybrid `0x11` binary encoding.

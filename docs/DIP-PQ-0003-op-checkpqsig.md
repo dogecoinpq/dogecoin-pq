@@ -1,9 +1,10 @@
 # DIP-PQ-0003: Native `OP_CHECKPQSIG`, Structured PQ Witness & Transaction v3 for Dogecoin Core
 
-- **Status**: Draft / Specification for Dogecoin Core Regtest Prototype
+- **Status**: Draft / Scoped Capacity & Witness Prototype Spec (Regtest Comparison Track)
 - **Tracks**: GitHub Issue #4
 - **Depends On**: [DIP-PQ-0001](DIP-PQ-0001-architecture.md), [DIP-PQ-0002](DIP-PQ-0002-commit-reveal-migration.md)
-- **Target**: Dogecoin Core C++ (`regtest` → `testnet` → coordinated L1 activation)
+- **Target**: Dogecoin Core C++ (`regtest` prototype — no mainnet activation parameters assumed)
+- **Prototype Scope**: Covers `nVersion = 3` serialization, native `P2PQH` (`entry_type = 0x01`), coinbase witness nonce (`entry_type = 0xFE`), linear `PQSigHash`, and DoS weight/SigOps accounting. Scriptable opcodes (`OP_CHECKPQSIG` / `OP_CHECKSIGPQVERIFY`), `P2PQMR` Merkle trees, and on-chain legacy Commit-Reveal migration witness layouts are explicitly **reserved** for separate specifications.
 
 ---
 
@@ -52,8 +53,13 @@ PQWitnessEntry:
   entry_type: uint8
     - 0x00: Empty (REQUIRED for legacy P2PKH/P2SH/P2PK inputs; 0 trailing bytes)
     - 0x01: P2PQH Single/Hybrid Authentication
-    - 0x02: Commit-Reveal Phase-2 Legacy Migration (DIP-PQ-0002)
-    - 0x03..0xFF: Reserved (consensus-invalid until activated)
+    - 0xFE: Coinbase Witness Nonce (REQUIRED on coinbase input 0 when block has v3 txs; invalid on all non-coinbase inputs)
+    - 0x02..0xFD, 0xFF: Reserved (consensus-invalid until specified and activated; e.g. future legacy migration or P2PQMR layouts)
+```
+
+For `entry_type == 0xFE` (Coinbase Witness Nonce, coinbase input `0` only):
+```text
+  witness_nonce: [32]byte           // Exact 32 bytes; 0 trailing bytes permitted
 ```
 
 For `entry_type == 0x01` (`P2PQH` spend):
@@ -67,7 +73,8 @@ For `entry_type == 0x01` (`P2PQH` spend):
 ```
 
 **Anti-Bloat Consensus Rules:**
-- Any trailing bytes after `sig` make the transaction **consensus-invalid**.
+- Any trailing bytes after `sig` (for `0x01`) or after `witness_nonce` (for `0xFE`) make the transaction **consensus-invalid**.
+- Any reserved `entry_type` (`0x02..0xFD`, `0xFF`) is **consensus-invalid** until a dedicated DIP defines its exact wire layout and activation rules.
 - Any mismatch between `pubkey_len` / `sig_len` and the frozen `Spec(alg_id)` table makes the transaction **consensus-invalid**.
 - Legacy `scriptSig` for a `P2PQH` input MUST be empty (`0x00`).
 - Result: **zero arbitrary bytes can ever be smuggled into the discounted PQ witness region**.
