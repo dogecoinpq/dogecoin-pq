@@ -5,6 +5,13 @@
 
 ---
 
+> **Implementation boundary.** DPQ1 records an offline migration intent. The Go
+> verifier takes heights and a commitment from its caller. It checks the height
+> difference, intent and destination signature. It does not read the chain,
+> prove ownership of a legacy input, enforce transaction outputs, or change
+> Dogecoin consensus. The following chain rules are hypothetical. See the
+> [upstream comparison](upstream-interop.md) before evaluating migration.
+
 ## 1. The Mempool Front-Running Problem
 
 Suppose a user holds DOGE in a **never-spent** `P2PKH` address `D...`. Its `secp256k1` public key is hidden behind `HASH160(pubkey)`, so it is safe from offline Shor attacks while dormant.
@@ -31,9 +38,13 @@ commit_hash = SHA256(
 )
 ```
 
-The user publishes the 36-byte `OP_RETURN` payload `"DPQ1" || commit_hash` from **any** fee-paying UTXO (not necessarily the protected UTXO itself). At this point:
+Both string lengths are unsigned 32-bit little-endian byte counts. The address
+strings are used verbatim. The txid is decoded from hex in display order with
+no reversal. The signed commit height uses eight little-endian bytes.
+
+The user publishes the 36-byte `OP_RETURN` payload `"DPQ1" || commit_hash` using an independent fee input that does not reveal the protected public key. In this model:
 - The legacy `secp256k1` public key is **still completely hidden**;
-- Even a quantum adversary cannot link the commitment to the target UTXO or forge a competing commitment for an address whose preimage they don't know.
+- The payload records a commitment. Publishing it does not authenticate the legacy owner or reserve the UTXO.
 
 ### Phase 2: Mature Reveal & PQ-Bound Spend (After `>= 6` Confirmations)
 Once the Phase 1 commitment is confirmed at `commit_height` and chain tip reaches `commit_height + 6`:
@@ -42,7 +53,9 @@ Once the Phase 1 commitment is confirmed at `commit_height` and chain tip reache
    - Destination PQC signature over `commit_hash || commit_height` using context `"dogecoin-pq:migrate-reveal:v1"`;
    - Legacy `secp256k1` proof spending the UTXO exclusively to `dest_pq_addr`.
 2. Consensus / protocol verifiers reject any spend of that UTXO that lacks a **prior mature commitment** (`>= 6` blocks old).
-3. Even if a quantum attacker derives the `secp256k1` private key from the Phase 2 mempool reveal in 1 millisecond, **they cannot steal the UTXO** because they do not possess a `>= 6`-block-old commitment pointing to their own address!
+3. The intended protection depends on an agreed chain rule for claim eligibility,
+   authorization, conflicting commitments, fee bounds and reorganizations. These
+   conditions remain open. A six-block height difference alone proves none of them.
 
 ## 3. Reference Code
 
