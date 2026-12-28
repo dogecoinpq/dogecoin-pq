@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -43,8 +45,17 @@ type RPCClient struct {
 // NewRPCClient constructs a read-only RPC client that refuses HTTP redirects
 // (preventing Basic Auth credential leakage).
 func NewRPCClient(endpoint, user, pass string, timeout time.Duration) (*RPCClient, error) {
-	if strings.TrimSpace(endpoint) == "" {
-		return nil, fmt.Errorf("%w: empty RPC endpoint", ErrInvalidInput)
+	// Limit authentication to literal loopback addresses. Neither DNS, URL
+	// credentials, arbitrary paths nor query parameters are needed by Core.
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+		u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("%w: expected a loopback Core RPC URL", ErrInvalidInput)
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !ip.IsLoopback() || ip.Zone() != "" {
+		return nil, fmt.Errorf("%w: use a numeric loopback RPC address", ErrInvalidInput)
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -54,7 +65,8 @@ func NewRPCClient(endpoint, user, pass string, timeout time.Duration) (*RPCClien
 		user:     user,
 		pass:     pass,
 		http: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: &http.Transport{Proxy: nil},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return errors.New("audit: HTTP redirects are disabled for RPC client")
 			},
@@ -72,8 +84,7 @@ type rpcRequest struct {
 type rpcResponse struct {
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code int `json:"code"`
 	} `json:"error"`
 }
 
@@ -105,7 +116,10 @@ func (c *RPCClient) Call(ctx context.Context, method string, params []any, dst a
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: request failed", ErrRPCFailure)
 	}
 	defer resp.Body.Close()
 
@@ -124,16 +138,16 @@ func (c *RPCClient) Call(ctx context.Context, method string, params []any, dst a
 	dec.UseNumber()
 	var rpcResp rpcResponse
 	if err := dec.Decode(&rpcResp); err != nil {
-		return fmt.Errorf("%w: decode response: %v", ErrRPCFailure, err)
+		return fmt.Errorf("%w: invalid response", ErrRPCFailure)
 	}
 	if rpcResp.Error != nil {
-		return fmt.Errorf("%w (%d): %s", ErrRPCFailure, rpcResp.Error.Code, rpcResp.Error.Message)
+		return fmt.Errorf("%w (%d)", ErrRPCFailure, rpcResp.Error.Code)
 	}
 	if dst != nil {
 		rdec := json.NewDecoder(bytes.NewReader(rpcResp.Result))
 		rdec.UseNumber()
 		if err := rdec.Decode(dst); err != nil {
-			return fmt.Errorf("%w: decode result: %v", ErrRPCFailure, err)
+			return fmt.Errorf("%w: invalid result", ErrRPCFailure)
 		}
 	}
 	return nil
@@ -161,22 +175,25 @@ type rpcBlockVerbose2 struct {
 }
 
 // ScanBlockRange queries a read-only Dogecoin Core RPC node across [startHeight..endHeight]
-// (if endHeight < 0, it scans up to the node's current getblockcount tip) and returns an
+// (if endHeight == -1, it scans up to the node's current getblockcount tip) and returns an
 // aggregate exposure Report.
 func ScanBlockRange(ctx context.Context, client *RPCClient, network string, startHeight, endHeight int64) (*Report, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: nil RPC client", ErrInvalidInput)
 	}
+	if endHeight < -1 || endHeight > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: invalid end height", ErrInvalidInput)
+	}
 	if startHeight < 0 {
 		return nil, fmt.Errorf("%w: start height must be >= 0", ErrInvalidInput)
-	}
-	if endHeight < -1 {
-		return nil, fmt.Errorf("%w: end height must be -1 (tip) or >= 0", ErrInvalidInput)
 	}
 	if endHeight == -1 {
 		var tip int64
 		if err := client.Call(ctx, "getblockcount", nil, &tip); err != nil {
 			return nil, err
+		}
+		if tip < 0 || tip > math.MaxInt32 {
+			return nil, fmt.Errorf("%w: invalid tip", ErrRPCFailure)
 		}
 		endHeight = tip
 	}
@@ -195,8 +212,12 @@ func ScanBlockRange(ctx context.Context, client *RPCClient, network string, star
 		if err := client.Call(ctx, "getblock", []any{hash, 2}, &rb); err != nil {
 			return nil, err
 		}
-		if rb.Height != h {
-			return nil, fmt.Errorf("%w: requested height %d but RPC returned block height %d", ErrRPCFailure, h, rb.Height)
+		if rb.Height != h || len(rb.Tx) == 0 {
+			return nil, fmt.Errorf("%w: invalid block at height %d", ErrRPCFailure, h)
+		}
+		// Core never adds the genesis coinbase to its spendable UTXO set.
+		if h == 0 {
+			rb.Tx = nil
 		}
 		blk := Block{
 			Height:       rb.Height,
@@ -226,7 +247,7 @@ func ScanBlockRange(ctx context.Context, client *RPCClient, network string, star
 			for _, vout := range rtx.Vout {
 				koinu, err := parseDOGEAmountToKoinu(vout.Value.String())
 				if err != nil {
-					return nil, fmt.Errorf("%w: tx %s value %q: %v", ErrInvalidInput, rtx.TxID, vout.Value.String(), err)
+					return nil, fmt.Errorf("%w: invalid output amount at height %d", ErrInvalidInput, h)
 				}
 				tx.Outputs = append(tx.Outputs, TxOutput{
 					ValueKoinu:      koinu,

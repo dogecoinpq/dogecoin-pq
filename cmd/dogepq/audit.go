@@ -19,17 +19,28 @@ const maxAuditSnapshotBytes = 64 * 1024 * 1024 // 64 MiB safety cap
 
 func cmdAuditExposure(args []string) {
 	if err := runAuditExposure(args, os.Stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func runAuditExposure(args []string, out io.Writer) error {
+	return auditExposure(args, out, os.Stderr)
+}
+
+func auditExposure(args []string, out, diag io.Writer) error {
 	fs := flag.NewFlagSet("audit-exposure", flag.ContinueOnError)
+	fs.SetOutput(diag)
+	fs.Usage = func() {
+		fmt.Fprintln(diag, "Usage: dogepq audit-exposure (-snapshot FILE | -rpc-url URL)")
+		fmt.Fprintln(diag, "For loopback RPC, set DOGECOIN_RPC_USER and DOGECOIN_RPC_PASS in the environment only.")
+		fs.PrintDefaults()
+	}
 	snapshotPath := fs.String("snapshot", "", "Path to offline public UTXO/block JSON snapshot (read-only)")
 	rpcURL := fs.String("rpc-url", "", "Local Dogecoin Core read-only JSON-RPC URL (e.g. http://127.0.0.1:22555)")
-	rpcUser := fs.String("rpc-user", os.Getenv("DOGECOIN_RPC_USER"), "RPC username (defaults to $DOGECOIN_RPC_USER)")
-	rpcPass := fs.String("rpc-pass", os.Getenv("DOGECOIN_RPC_PASS"), "RPC password (defaults to $DOGECOIN_RPC_PASS)")
 	network := fs.String("net", "mainnet", "Network label for report metadata (mainnet, testnet, regtest)")
 	startHeight := fs.Int64("start-height", 0, "RPC scan start block height (>= 0)")
 	endHeight := fs.Int64("end-height", -1, "RPC scan end block height (-1 = current tip)")
@@ -39,6 +50,14 @@ func runAuditExposure(args []string, out io.Writer) error {
 		return err
 	}
 
+	if fs.NArg() != 0 {
+		return errors.New("unexpected positional argument")
+	}
+	switch *network {
+	case "mainnet", "testnet", "regtest":
+	default:
+		return errors.New("invalid network label")
+	}
 	hasSnapshot := strings.TrimSpace(*snapshotPath) != ""
 	hasRPC := strings.TrimSpace(*rpcURL) != ""
 	if hasSnapshot == hasRPC {
@@ -52,8 +71,8 @@ func runAuditExposure(args []string, out io.Writer) error {
 	if hasSnapshot {
 		report, err = runAuditFromSnapshot(*snapshotPath, *network)
 	} else {
-		if *timeoutSec <= 0 {
-			return errors.New("-timeout must be positive")
+		if *timeoutSec <= 0 || *timeoutSec > 86400 {
+			return errors.New("-timeout must be 1..86400 seconds")
 		}
 		if *startHeight < 0 {
 			return errors.New("-start-height must be >= 0")
@@ -61,7 +80,8 @@ func runAuditExposure(args []string, out io.Writer) error {
 		if *endHeight < -1 {
 			return errors.New("-end-height must be -1 (tip) or >= 0")
 		}
-		client, cerr := audit.NewRPCClient(*rpcURL, *rpcUser, *rpcPass, time.Duration(*timeoutSec)*time.Second)
+		// Never register authentication values as flag defaults or accept them in argv.
+		client, cerr := audit.NewRPCClient(*rpcURL, os.Getenv("DOGECOIN_RPC_USER"), os.Getenv("DOGECOIN_RPC_PASS"), time.Duration(*timeoutSec)*time.Second)
 		if cerr != nil {
 			return cerr
 		}
@@ -104,10 +124,15 @@ func runAuditFromSnapshot(path, network string) (*audit.Report, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("parse snapshot JSON: %w", err)
+		return nil, errors.New("invalid snapshot JSON or unknown field")
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New("parse snapshot JSON: unexpected trailing data")
+	}
+	switch snap.Network {
+	case "", "mainnet", "testnet", "regtest":
+	default:
+		return nil, errors.New("invalid snapshot network label")
 	}
 	aud := audit.NewAuditor("snapshot", network)
 	if err := aud.ApplySnapshot(snap); err != nil {

@@ -136,12 +136,12 @@ func TestBlockReplayDistinguishesExposedAndUnexposed(t *testing.T) {
 			TxID:   tx0,
 			Inputs: []TxInput{{Coinbase: true}},
 			Outputs: []TxOutput{
-				{ValueKoinu: 10_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKScript(pkMiner)},            // vout 0: P2PK (exposed)
-				{ValueKoinu: 5_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKHScript(hAlice)},            // vout 1: Alice P2PKH (spent in blk1)
-				{ValueKoinu: 50 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKHScript(hBob)},                 // vout 2: Bob P2PKH (never spent)
-				{ValueKoinu: 500_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2SHScript(p2shHash)},         // vout 3: P2SH
+				{ValueKoinu: 10_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKScript(pkMiner)},                 // vout 0: P2PK (exposed)
+				{ValueKoinu: 5_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKHScript(hAlice)},                  // vout 1: Alice P2PKH (spent in blk1)
+				{ValueKoinu: 50 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKHScript(hBob)},                       // vout 2: Bob P2PKH (never spent)
+				{ValueKoinu: 500_000 * KoinuPerDOGE, ScriptPubKeyHex: makeP2SHScript(p2shHash)},               // vout 3: P2SH
 				{ValueKoinu: 2_000_000 * KoinuPerDOGE, ScriptPubKeyHex: makeBareMultisig2of2(pkMiner, pkBob)}, // vout 4: Bare multisig (exposed)
-				{ValueKoinu: 0, ScriptPubKeyHex: "6a0444505131"},                                        // vout 5: OP_RETURN (skipped)
+				{ValueKoinu: 0, ScriptPubKeyHex: "6a0444505131"},                                              // vout 5: OP_RETURN (skipped)
 			},
 		}},
 	}
@@ -299,6 +299,10 @@ func TestReadOnlyRPCAllowlistAndScan(t *testing.T) {
 		t.Fatalf("disallowed methods made %d outbound HTTP calls", len(calledMethods))
 	}
 
+	genesis, err := ScanBlockRange(context.Background(), client, "regtest", 0, 0)
+	if err != nil || genesis.BlocksScanned != 1 || genesis.TotalUTXOs != 0 {
+		t.Fatalf("genesis coinbase must not enter the UTXO set: %+v, %v", genesis, err)
+	}
 	// Full scan from genesis (height 0..tip)
 	rep, err := ScanBlockRange(context.Background(), client, "regtest", 0, -1)
 	if err != nil {
@@ -381,5 +385,16 @@ func TestValidationAndAmountParsingEdgeCases(t *testing.T) {
 		if _, err := parseDOGEAmountToKoinu(bad); err == nil {
 			t.Fatalf("parseDOGEAmountToKoinu(%q) expected error", bad)
 		}
+	}
+}
+
+func TestRPCOnlyUsesLoopback(t *testing.T) {
+	for _, endpoint := range []string{"http://example.org", "http://192.0.2.1", "http://localhost", "http://127.0.0.1/wallet/foo", "http://127.0.0.1:bad", "ftp://[::1]"} {
+		if _, err := NewRPCClient(endpoint, "", "", 0); !errors.Is(err, ErrInvalidInput) {
+			t.Fatal("accepted non-local or malformed URL")
+		}
+	}
+	if _, err := NewRPCClient("http://[::1]:18443", "", "", 0); err != nil {
+		t.Fatal(err)
 	}
 }

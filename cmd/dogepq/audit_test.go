@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +70,43 @@ func TestAuditExposureCLIArgumentValidation(t *testing.T) {
 		var out bytes.Buffer
 		if err := runAuditExposure(args, &out); err == nil {
 			t.Fatalf("case %d (%v): expected error", i, args)
+		}
+	}
+}
+
+func TestAuditRPCPrivacy(t *testing.T) {
+	const user, pass = "synthetic-audit-user", "synthetic-audit-value"
+	t.Setenv("DOGECOIN_RPC_USER", user)
+	t.Setenv("DOGECOIN_RPC_PASS", pass)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != user || p != pass {
+			t.Error("expected environment auth")
+		}
+		fmt.Fprintf(w, `{"error":{"code":-1,"message":"%s %s"}}`, user, pass)
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"-help"}, {"-unknown"}, {"-timeout", "invalid"},
+		{"-rpc-pass=" + pass}, {"-rpc-user", user},
+		{"-rpc-url", "http://" + user + ":" + pass + "@127.0.0.1:1234"},
+		{"-rpc-url", "http://127.0.0.1/?token=" + pass},
+		{"-rpc-url", srv.URL},
+	} {
+		var out, diag bytes.Buffer
+		err := auditExposure(args, &out, &diag)
+		if err == nil {
+			t.Fatal("expected help or error")
+		}
+		output := diag.String() + out.String() + err.Error()
+		if strings.Contains(output, user) || strings.Contains(output, pass) {
+			t.Fatal("sensitive value in diagnostic output")
+		}
+		if args[0] == "-help" && !strings.Contains(output, "DOGECOIN_RPC_PASS") {
+			t.Fatal("missing environment help")
+		}
+		if args[len(args)-1] == srv.URL && !errors.Is(err, audit.ErrRPCFailure) {
+			t.Fatal("expected sanitized RPC error")
 		}
 	}
 }
