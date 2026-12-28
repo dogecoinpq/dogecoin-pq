@@ -88,6 +88,9 @@ type PrecomputedHashes struct {
 
 // PrecomputeHashes computes the five linear-time transaction-wide SHA-256 digests.
 func PrecomputeHashes(tx *Tx, prevouts []TxOut) (*PrecomputedHashes, error) {
+	if tx == nil {
+		return nil, ErrEmptyTx
+	}
 	if err := tx.validateStructure(false); err != nil {
 		return nil, err
 	}
@@ -145,9 +148,164 @@ func PrecomputeHashes(tx *Tx, prevouts []TxOut) (*PrecomputedHashes, error) {
 	return &p, nil
 }
 
+// SigHashCache computes the five DIP-PQ-0003 §4 transaction-wide aggregate hashes
+// exactly once and reuses them across multi-input signing and verification for a
+// fixed transaction and matching prevouts slice.
+type SigHashCache struct {
+	tx              *Tx
+	prevouts        []TxOut
+	pre             *PrecomputedHashes
+	precomputeCalls int
+	inputsCount     int
+	outputsCount    int
+}
+
+// NewSigHashCache builds a reusable single-pass aggregate hash cache for tx and prevouts.
+func NewSigHashCache(tx *Tx, prevouts []TxOut) (*SigHashCache, error) {
+	pre, err := PrecomputeHashes(tx, prevouts)
+	if err != nil {
+		return nil, err
+	}
+	return &SigHashCache{
+		tx:              tx,
+		prevouts:        prevouts,
+		pre:             pre,
+		precomputeCalls: 1,
+		inputsCount:     len(tx.Inputs),
+		outputsCount:    len(tx.Outputs),
+	}, nil
+}
+
+// Precomputed returns a copy of the cached transaction-wide aggregate hashes.
+func (c *SigHashCache) Precomputed() PrecomputedHashes {
+	return *c.pre
+}
+
+// SigHash computes inputIdx's PQSigHash reusing the cached aggregate hashes.
+func (c *SigHashCache) SigHash(inputIdx int, sigHashType SigHashType, alg pqc.AlgorithmID) ([32]byte, error) {
+	if c == nil || c.tx == nil || len(c.tx.Inputs) != c.inputsCount || len(c.tx.Outputs) != c.outputsCount || len(c.prevouts) != c.inputsCount {
+		return [32]byte{}, fmt.Errorf("%w: sighash cache does not match transaction shape", ErrInvalidWitnessEntry)
+	}
+	return PQSigHash(c.tx, c.prevouts, c.pre, inputIdx, sigHashType, alg)
+}
+
+// SignP2PQHInput signs inputIdx reusing the cached transaction-wide aggregate hashes.
+// If any check or signing step fails, tx is left completely unchanged.
+func (c *SigHashCache) SignP2PQHInput(inputIdx int, net address.Network, sigHashType SigHashType, kp *pqc.KeyPair) error {
+	if c == nil || c.tx == nil || len(c.tx.Inputs) != c.inputsCount || len(c.tx.Outputs) != c.outputsCount || len(c.prevouts) != c.inputsCount {
+		return fmt.Errorf("%w: sighash cache does not match transaction shape", ErrInvalidWitnessEntry)
+	}
+	return signP2PQHInputWithPre(c.tx, c.prevouts, c.pre, inputIdx, net, sigHashType, kp)
+}
+
+// VerifyP2PQHInput verifies inputIdx reusing the cached transaction-wide aggregate hashes.
+func (c *SigHashCache) VerifyP2PQHInput(inputIdx int, net address.Network) error {
+	if c == nil || c.tx == nil || len(c.tx.Inputs) != c.inputsCount || len(c.tx.Outputs) != c.outputsCount || len(c.prevouts) != c.inputsCount {
+		return fmt.Errorf("%w: sighash cache does not match transaction shape", ErrInvalidWitnessEntry)
+	}
+	return verifyP2PQHInputWithPre(c.tx, c.prevouts, c.pre, inputIdx, net)
+}
+
+// InputSignRequest specifies signing parameters for one P2PQH input in SignP2PQHInputs.
+type InputSignRequest struct {
+	InputIndex  int
+	SigHashType SigHashType
+	KeyPair     *pqc.KeyPair
+}
+
+// SignP2PQHInputs signs multiple P2PQH inputs of a fixed Tx v3 using a single
+// PrecomputeHashes pass. All inputs are validated and signed before mutating tx;
+// any error leaves tx completely unchanged and preserves existing witness entries.
+func SignP2PQHInputs(tx *Tx, prevouts []TxOut, net address.Network, reqs []InputSignRequest) error {
+	if tx == nil {
+		return ErrEmptyTx
+	}
+	if tx.Version != Version3 {
+		return ErrInvalidVersion
+	}
+	if tx.IsCoinbase() {
+		return fmt.Errorf("%w: cannot P2PQH-sign coinbase transaction", ErrInvalidWitnessEntry)
+	}
+	if len(tx.Witnesses) != 0 && len(tx.Witnesses) != len(tx.Inputs) {
+		return fmt.Errorf("%w: got %d witnesses for %d inputs", ErrWitnessCountMismatch, len(tx.Witnesses), len(tx.Inputs))
+	}
+	if len(reqs) == 0 {
+		return nil
+	}
+	cache, err := NewSigHashCache(tx, prevouts)
+	if err != nil {
+		return err
+	}
+
+	seen := make(map[int]struct{}, len(reqs))
+	entries := make(map[int]PQWitnessEntry, len(reqs))
+	for _, req := range reqs {
+		if _, dup := seen[req.InputIndex]; dup {
+			return fmt.Errorf("%w: duplicate input index %d", ErrInvalidWitnessEntry, req.InputIndex)
+		}
+		seen[req.InputIndex] = struct{}{}
+		entry, err := buildP2PQHWitness(tx, prevouts, cache.pre, req.InputIndex, net, req.SigHashType, req.KeyPair)
+		if err != nil {
+			return err
+		}
+		entries[req.InputIndex] = entry
+	}
+
+	// Commit atomically only after every requested input succeeded.
+	if len(tx.Witnesses) == 0 {
+		tx.Witnesses = make([]PQWitnessEntry, len(tx.Inputs))
+	}
+	for idx, entry := range entries {
+		tx.Inputs[idx].ScriptSig = nil
+		tx.Witnesses[idx] = entry
+	}
+	return nil
+}
+
+// VerifyAllP2PQHInputs verifies every P2PQH input in tx using a single
+// PrecomputeHashes pass. Non-P2PQH (legacy) inputs must carry WitnessEmpty (0x00)
+// and are skipped by this helper (legacy Script evaluation is out of scope).
+func VerifyAllP2PQHInputs(tx *Tx, prevouts []TxOut, net address.Network) error {
+	if tx == nil {
+		return ErrEmptyTx
+	}
+	if tx.Version != Version3 {
+		return ErrInvalidVersion
+	}
+	if tx.IsCoinbase() {
+		return ErrCoinbaseNonceMisuse
+	}
+	if len(tx.Witnesses) != len(tx.Inputs) {
+		return fmt.Errorf("%w: got %d witnesses for %d inputs", ErrWitnessCountMismatch, len(tx.Witnesses), len(tx.Inputs))
+	}
+	cache, err := NewSigHashCache(tx, prevouts)
+	if err != nil {
+		return err
+	}
+	for i := range tx.Inputs {
+		_, _, isP2PQH := ParseP2PQHScriptPubKey(prevouts[i].ScriptPubKey)
+		if isP2PQH {
+			if err := cache.VerifyP2PQHInput(i, net); err != nil {
+				return err
+			}
+			continue
+		}
+		if tx.Witnesses[i].Type != WitnessEmpty {
+			return fmt.Errorf("%w: non-P2PQH input %d must carry 0x00 empty witness, got 0x%02x", ErrInvalidWitnessEntry, i, tx.Witnesses[i].Type)
+		}
+	}
+	return nil
+}
+
 // PQSigHash computes the 32-byte linear-time DIP-PQ-0003 §4 sighash digest for inputIdx.
 func PQSigHash(tx *Tx, prevouts []TxOut, pre *PrecomputedHashes, inputIdx int, sigHashType SigHashType, alg pqc.AlgorithmID) ([32]byte, error) {
 	var zero [32]byte
+	if tx == nil {
+		return zero, ErrEmptyTx
+	}
+	if tx.Version != Version3 {
+		return zero, ErrInvalidVersion
+	}
 	if !sigHashType.Valid() {
 		return zero, fmt.Errorf("%w: 0x%02x", ErrInvalidSigHashType, byte(sigHashType))
 	}
@@ -229,59 +387,97 @@ func PQSigHash(tx *Tx, prevouts []TxOut, pre *PrecomputedHashes, inputIdx int, s
 	return digest, nil
 }
 
-// SignP2PQHInput signs inputIdx of a Tx v3 against prevouts and populates tx.Witnesses[inputIdx].
+// SignP2PQHInput signs a single inputIdx of a Tx v3 against prevouts and populates
+// tx.Witnesses[inputIdx]. For multi-input transactions, prefer NewSigHashCache or
+// SignP2PQHInputs so transaction-wide aggregate hashes are computed only once.
+//
+// Consistency & atomicity guarantees:
+//   - Non-v3 transactions are rejected with ErrInvalidVersion.
+//   - Pre-populated witness slices whose length differs from len(tx.Inputs) are
+//     rejected with ErrWitnessCountMismatch (never silently overwritten).
+//   - Other inputs' witness entries are preserved; any error leaves tx unchanged.
 func SignP2PQHInput(tx *Tx, prevouts []TxOut, inputIdx int, net address.Network, sigHashType SigHashType, kp *pqc.KeyPair) error {
-	if kp == nil {
-		return pqc.ErrInvalidKeySize
+	return signP2PQHInputWithPre(tx, prevouts, nil, inputIdx, net, sigHashType, kp)
+}
+
+func signP2PQHInputWithPre(tx *Tx, prevouts []TxOut, pre *PrecomputedHashes, inputIdx int, net address.Network, sigHashType SigHashType, kp *pqc.KeyPair) error {
+	if tx == nil {
+		return ErrEmptyTx
+	}
+	if tx.Version != Version3 {
+		return ErrInvalidVersion
 	}
 	if tx.IsCoinbase() {
 		return fmt.Errorf("%w: cannot P2PQH-sign coinbase transaction", ErrInvalidWitnessEntry)
 	}
-	if inputIdx < 0 || inputIdx >= len(tx.Inputs) || len(prevouts) != len(tx.Inputs) {
-		return fmt.Errorf("%w: input index %d out of range", ErrInvalidWitnessEntry, inputIdx)
+	if len(tx.Witnesses) != 0 && len(tx.Witnesses) != len(tx.Inputs) {
+		return fmt.Errorf("%w: got %d witnesses for %d inputs", ErrWitnessCountMismatch, len(tx.Witnesses), len(tx.Inputs))
 	}
-	alg, pkHash, ok := ParseP2PQHScriptPubKey(prevouts[inputIdx].ScriptPubKey)
-	if !ok {
-		return ErrInvalidScriptPubKey
-	}
-	if alg != kp.Algorithm {
-		return fmt.Errorf("%w: key alg 0x%02x != scriptPubKey alg 0x%02x", ErrPubKeyHashMismatch, byte(kp.Algorithm), byte(alg))
-	}
-	gotHash, err := address.PubKeyHash(alg, kp.PublicKey)
+	entry, err := buildP2PQHWitness(tx, prevouts, pre, inputIdx, net, sigHashType, kp)
 	if err != nil {
 		return err
 	}
-	if subtle.ConstantTimeCompare(gotHash[:], pkHash[:]) != 1 {
-		return ErrPubKeyHashMismatch
-	}
-	ctxStr, err := SigningContext(net)
-	if err != nil {
-		return err
-	}
-	digest, err := PQSigHash(tx, prevouts, nil, inputIdx, sigHashType, alg)
-	if err != nil {
-		return err
-	}
-	sig, err := pqc.Sign(alg, kp.PrivateKey, digest[:], []byte(ctxStr))
-	if err != nil {
-		return err
-	}
-	if len(tx.Witnesses) != len(tx.Inputs) {
+	if len(tx.Witnesses) == 0 {
 		tx.Witnesses = make([]PQWitnessEntry, len(tx.Inputs))
 	}
 	tx.Inputs[inputIdx].ScriptSig = nil
-	tx.Witnesses[inputIdx] = PQWitnessEntry{
+	tx.Witnesses[inputIdx] = entry
+	return nil
+}
+
+func buildP2PQHWitness(tx *Tx, prevouts []TxOut, pre *PrecomputedHashes, inputIdx int, net address.Network, sigHashType SigHashType, kp *pqc.KeyPair) (PQWitnessEntry, error) {
+	if kp == nil {
+		return PQWitnessEntry{}, pqc.ErrInvalidKeySize
+	}
+	if inputIdx < 0 || inputIdx >= len(tx.Inputs) || len(prevouts) != len(tx.Inputs) {
+		return PQWitnessEntry{}, fmt.Errorf("%w: input index %d out of range", ErrInvalidWitnessEntry, inputIdx)
+	}
+	alg, pkHash, ok := ParseP2PQHScriptPubKey(prevouts[inputIdx].ScriptPubKey)
+	if !ok {
+		return PQWitnessEntry{}, ErrInvalidScriptPubKey
+	}
+	if alg != kp.Algorithm {
+		return PQWitnessEntry{}, fmt.Errorf("%w: key alg 0x%02x != scriptPubKey alg 0x%02x", ErrPubKeyHashMismatch, byte(kp.Algorithm), byte(alg))
+	}
+	gotHash, err := address.PubKeyHash(alg, kp.PublicKey)
+	if err != nil {
+		return PQWitnessEntry{}, err
+	}
+	if subtle.ConstantTimeCompare(gotHash[:], pkHash[:]) != 1 {
+		return PQWitnessEntry{}, ErrPubKeyHashMismatch
+	}
+	ctxStr, err := SigningContext(net)
+	if err != nil {
+		return PQWitnessEntry{}, err
+	}
+	digest, err := PQSigHash(tx, prevouts, pre, inputIdx, sigHashType, alg)
+	if err != nil {
+		return PQWitnessEntry{}, err
+	}
+	sig, err := pqc.Sign(alg, kp.PrivateKey, digest[:], []byte(ctxStr))
+	if err != nil {
+		return PQWitnessEntry{}, err
+	}
+	return PQWitnessEntry{
 		Type:        WitnessP2PQH,
 		AlgID:       alg,
 		SigHashType: sigHashType,
 		PubKey:      bytes.Clone(kp.PublicKey),
 		Signature:   sig,
-	}
-	return nil
+	}, nil
 }
 
-// VerifyP2PQHInput executes all five native DIP-PQ-0003 §3.1 P2PQH validation steps.
+// VerifyP2PQHInput executes all five native DIP-PQ-0003 §3.1 P2PQH validation steps
+// for a single input. For multi-input transactions, prefer NewSigHashCache or
+// VerifyAllP2PQHInputs so transaction-wide aggregate hashes are computed only once.
 func VerifyP2PQHInput(tx *Tx, prevouts []TxOut, inputIdx int, net address.Network) error {
+	return verifyP2PQHInputWithPre(tx, prevouts, nil, inputIdx, net)
+}
+
+func verifyP2PQHInputWithPre(tx *Tx, prevouts []TxOut, pre *PrecomputedHashes, inputIdx int, net address.Network) error {
+	if tx == nil {
+		return ErrEmptyTx
+	}
 	if tx.Version != Version3 {
 		return ErrInvalidVersion
 	}
@@ -325,8 +521,8 @@ func VerifyP2PQHInput(tx *Tx, prevouts []TxOut, inputIdx int, net address.Networ
 	if subtle.ConstantTimeCompare(gotHash[:], pkHash[:]) != 1 {
 		return ErrPubKeyHashMismatch
 	}
-	// Step 4: linear PQSigHash
-	digest, err := PQSigHash(tx, prevouts, nil, inputIdx, w.SigHashType, alg)
+	// Step 4: linear PQSigHash (reuses cached aggregates when pre != nil)
+	digest, err := PQSigHash(tx, prevouts, pre, inputIdx, w.SigHashType, alg)
 	if err != nil {
 		return err
 	}
@@ -384,14 +580,23 @@ func BuildCoinbaseCommitmentScript(witnessRoot, nonce [32]byte) []byte {
 	return out
 }
 
-// ValidateBlockV3 checks a block's DIP-PQ-0003 §2.1 coinbase witness commitment
-// and §5.2 block-level weight, base-byte, and PQ SigOps budgets.
+// ValidateBlockV3 checks ONLY the supplied v3 transactions' DIP-PQ-0003 §2.1
+// coinbase "dpqw" witness commitment and §5.2 candidate block-level totals
+// (MaxBlockWeight, MaxBlockBaseBytes, MaxBlockPQSigOps).
+//
+// Scope boundary:
+//   - It does NOT authenticate transaction inputs, verify PQC/legacy signatures,
+//     or check UTXO existence/value conservation.
+//   - It does NOT model legacy (nVersion < 3) transactions mixed in the block,
+//     the 80-byte block header, transaction-count CompactSize, or AuxPoW overhead.
+//   - It enforces candidate block validity caps only, NOT per-transaction relay
+//     policy (see CheckStandardLimits for relay policy checks).
 func ValidateBlockV3(txs []*Tx) error {
 	if len(txs) < 2 {
 		return fmt.Errorf("%w: v3 block requires coinbase plus at least one non-coinbase v3 tx", ErrInvalidCommitment)
 	}
 	cb := txs[0]
-	if !cb.IsCoinbase() || cb.Version != Version3 || len(cb.Witnesses) != 1 || cb.Witnesses[0].Type != WitnessCoinbaseNonce {
+	if cb == nil || !cb.IsCoinbase() || cb.Version != Version3 || len(cb.Witnesses) != 1 || cb.Witnesses[0].Type != WitnessCoinbaseNonce {
 		return fmt.Errorf("%w: coinbase must be v3 with a single 0xFE witness nonce", ErrInvalidCommitment)
 	}
 
@@ -400,6 +605,9 @@ func ValidateBlockV3(txs []*Tx) error {
 	totalBase := 0
 	totalSigOps := 0
 	for i, tx := range txs {
+		if tx == nil {
+			return fmt.Errorf("%w: nil tx at index %d", ErrInvalidCommitment, i)
+		}
 		if i > 0 && tx.IsCoinbase() {
 			return fmt.Errorf("%w: duplicate coinbase at index %d", ErrInvalidCommitment, i)
 		}

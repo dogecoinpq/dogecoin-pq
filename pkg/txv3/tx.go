@@ -30,10 +30,14 @@ const (
 	WitnessP2PQH         byte = 0x01
 	WitnessCoinbaseNonce byte = 0xFE
 
-	// Candidate DoS & capacity bounds (DIP-PQ-0003 §5.2, subject to regtest calibration).
-	MaxBlockWeight      = 8_000_000
-	MaxBlockBaseBytes   = 1_000_000
-	MaxBlockPQSigOps    = 4_000
+	// Candidate block validity bounds (DIP-PQ-0003 §5.2, subject to regtest calibration).
+	// These apply to block-level totals and are distinct from per-transaction relay policy below.
+	MaxBlockWeight    = 8_000_000
+	MaxBlockBaseBytes = 1_000_000
+	MaxBlockPQSigOps  = 4_000
+
+	// Candidate per-transaction relay / mempool policy limits (DIP-PQ-0003 §5.2).
+	// These are non-consensus relay policies, kept distinct from block validity limits above.
 	MaxStandardTxWeight = 400_000
 	MaxTxPQSigOps       = 200
 
@@ -351,7 +355,8 @@ func (tx *Tx) PQSigOps() (int, error) {
 	return total, nil
 }
 
-// CheckStandardLimits validates tx against DIP-PQ-0003 §5.2 candidate per-tx relay limits.
+// CheckStandardLimits checks tx against DIP-PQ-0003 §5.2 candidate per-tx
+// relay / mempool policy limits (distinct from block consensus validity limits).
 func (tx *Tx) CheckStandardLimits() error {
 	weight, _, _, err := tx.Weight()
 	if err != nil {

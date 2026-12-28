@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
@@ -374,5 +375,225 @@ func TestTxV3CrossLanguageVectors(t *testing.T) {
 	gotCommit := BuildCoinbaseCommitmentScript(gotRoot, nonce)
 	if hex.EncodeToString(gotCommit) != vf.CoinbaseCommitment.CommitmentScriptHex {
 		t.Fatalf("commitment script = %x, want %s", gotCommit, vf.CoinbaseCommitment.CommitmentScriptHex)
+	}
+}
+
+func TestMultiInputCacheReuseAndParity(t *testing.T) {
+	kp0, err := pqc.GenerateKey(pqc.AlgHybridSecp256k1MLDSA44)
+	if err != nil {
+		t.Fatalf("GenerateKey 0: %v", err)
+	}
+	kp1, err := pqc.GenerateKey(pqc.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("GenerateKey 1: %v", err)
+	}
+	kp2, err := pqc.GenerateKey(pqc.AlgMLDSA65)
+	if err != nil {
+		t.Fatalf("GenerateKey 2: %v", err)
+	}
+
+	makeSPK := func(kp *pqc.KeyPair) []byte {
+		h, err := address.PubKeyHash(kp.Algorithm, kp.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spk, err := P2PQHScriptPubKey(kp.Algorithm, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return spk
+	}
+	spk0, spk1, spk2 := makeSPK(kp0), makeSPK(kp1), makeSPK(kp2)
+	prevouts := []TxOut{
+		{ValueKoinu: 100_000_000, ScriptPubKey: spk0},
+		{ValueKoinu: 200_000_000, ScriptPubKey: spk1},
+		{ValueKoinu: 300_000_000, ScriptPubKey: spk2},
+	}
+
+	buildBaseTx := func() *Tx {
+		return &Tx{
+			Version: Version3,
+			Inputs: []TxIn{
+				{PrevTxID: [32]byte{0x01}, PrevVout: 0, Sequence: 0xffffffff},
+				{PrevTxID: [32]byte{0x02}, PrevVout: 1, Sequence: 0xfffffffe},
+				{PrevTxID: [32]byte{0x03}, PrevVout: 2, Sequence: 0xfffffffd},
+			},
+			Outputs: []TxOut{
+				{ValueKoinu: 250_000_000, ScriptPubKey: spk0},
+				{ValueKoinu: 250_000_000, ScriptPubKey: spk1},
+				{ValueKoinu: 99_000_000, ScriptPubKey: spk2},
+			},
+			LockTime: 42,
+		}
+	}
+
+	// Path A: single-pass SigHashCache across all 3 inputs
+	txCached := buildBaseTx()
+	cache, err := NewSigHashCache(txCached, prevouts)
+	if err != nil {
+		t.Fatalf("NewSigHashCache: %v", err)
+	}
+	if cache.precomputeCalls != 1 {
+		t.Fatalf("precomputeCalls = %d, want 1", cache.precomputeCalls)
+	}
+
+	// Parity check: cached SigHash MUST equal uncached PQSigHash for every input/mode
+	modes := []SigHashType{SigHashAll, SigHashSingle, SigHashAllAnyoneCanPay}
+	algs := []pqc.AlgorithmID{kp0.Algorithm, kp1.Algorithm, kp2.Algorithm}
+	kps := []*pqc.KeyPair{kp0, kp1, kp2}
+	for i := 0; i < 3; i++ {
+		cachedDigest, err := cache.SigHash(i, modes[i], algs[i])
+		if err != nil {
+			t.Fatalf("cache.SigHash(%d): %v", i, err)
+		}
+		uncachedDigest, err := PQSigHash(txCached, prevouts, nil, i, modes[i], algs[i])
+		if err != nil {
+			t.Fatalf("uncached PQSigHash(%d): %v", i, err)
+		}
+		if cachedDigest != uncachedDigest {
+			t.Fatalf("input %d sighash parity mismatch: %x != %x", i, cachedDigest, uncachedDigest)
+		}
+		if err := cache.SignP2PQHInput(i, address.Regtest, modes[i], kps[i]); err != nil {
+			t.Fatalf("cache.SignP2PQHInput(%d): %v", i, err)
+		}
+	}
+	if cache.precomputeCalls != 1 {
+		t.Fatalf("precomputeCalls after signing 3 inputs = %d, want 1", cache.precomputeCalls)
+	}
+	for i := 0; i < 3; i++ {
+		if err := cache.VerifyP2PQHInput(i, address.Regtest); err != nil {
+			t.Fatalf("cache.VerifyP2PQHInput(%d): %v", i, err)
+		}
+	}
+	if err := VerifyAllP2PQHInputs(txCached, prevouts, address.Regtest); err != nil {
+		t.Fatalf("VerifyAllP2PQHInputs(txCached): %v", err)
+	}
+
+	// Path B: atomic batch SignP2PQHInputs must produce identical wire signatures (deterministic)
+	txBatch := buildBaseTx()
+	err = SignP2PQHInputs(txBatch, prevouts, address.Regtest, []InputSignRequest{
+		{InputIndex: 0, SigHashType: modes[0], KeyPair: kp0},
+		{InputIndex: 1, SigHashType: modes[1], KeyPair: kp1},
+		{InputIndex: 2, SigHashType: modes[2], KeyPair: kp2},
+	})
+	if err != nil {
+		t.Fatalf("SignP2PQHInputs: %v", err)
+	}
+	fullCached, err := txCached.SerializeFull()
+	if err != nil {
+		t.Fatalf("txCached.SerializeFull: %v", err)
+	}
+	fullBatch, err := txBatch.SerializeFull()
+	if err != nil {
+		t.Fatalf("txBatch.SerializeFull: %v", err)
+	}
+	if !bytes.Equal(fullCached, fullBatch) {
+		t.Fatal("cached sequential signing and batch SignP2PQHInputs diverged")
+	}
+}
+
+func TestSignP2PQHInputRejectsBadStateWithoutMutation(t *testing.T) {
+	kp0, _ := pqc.GenerateKey(pqc.AlgMLDSA44)
+	kp1, _ := pqc.GenerateKey(pqc.AlgMLDSA44)
+	h0, _ := address.PubKeyHash(kp0.Algorithm, kp0.PublicKey)
+	h1, _ := address.PubKeyHash(kp1.Algorithm, kp1.PublicKey)
+	spk0, _ := P2PQHScriptPubKey(kp0.Algorithm, h0)
+	spk1, _ := P2PQHScriptPubKey(kp1.Algorithm, h1)
+	prevouts := []TxOut{
+		{ValueKoinu: 1000, ScriptPubKey: spk0},
+		{ValueKoinu: 2000, ScriptPubKey: spk1},
+	}
+
+	cloneTx := func(tx *Tx) *Tx {
+		cp := *tx
+		cp.Inputs = make([]TxIn, len(tx.Inputs))
+		for i, in := range tx.Inputs {
+			in.ScriptSig = bytes.Clone(in.ScriptSig)
+			cp.Inputs[i] = in
+		}
+		cp.Outputs = make([]TxOut, len(tx.Outputs))
+		for i, out := range tx.Outputs {
+			out.ScriptPubKey = bytes.Clone(out.ScriptPubKey)
+			cp.Outputs[i] = out
+		}
+		if tx.Witnesses != nil {
+			cp.Witnesses = make([]PQWitnessEntry, len(tx.Witnesses))
+			for i, w := range tx.Witnesses {
+				w.PubKey = bytes.Clone(w.PubKey)
+				w.Signature = bytes.Clone(w.Signature)
+				cp.Witnesses[i] = w
+			}
+		}
+		return &cp
+	}
+
+	// 1. Non-v3 transaction rejected without mutation
+	nonV3 := &Tx{
+		Version: 2,
+		Inputs: []TxIn{
+			{PrevTxID: [32]byte{1}, PrevVout: 0, ScriptSig: []byte{0xaa}, Sequence: 0xffffffff},
+			{PrevTxID: [32]byte{2}, PrevVout: 0, Sequence: 0xffffffff},
+		},
+		Outputs: []TxOut{{ValueKoinu: 500, ScriptPubKey: spk0}},
+	}
+	before := cloneTx(nonV3)
+	if err := SignP2PQHInput(nonV3, prevouts, 0, address.Mainnet, SigHashAll, kp0); !errors.Is(err, ErrInvalidVersion) {
+		t.Fatalf("non-v3 SignP2PQHInput err = %v, want ErrInvalidVersion", err)
+	}
+	if !reflect.DeepEqual(nonV3, before) {
+		t.Fatal("non-v3 error mutated transaction")
+	}
+
+	// 2. Non-empty mis-sized witness slice rejected without discarding existing work
+	misSized := &Tx{
+		Version: Version3,
+		Inputs: []TxIn{
+			{PrevTxID: [32]byte{1}, PrevVout: 0, ScriptSig: []byte{0xbb}, Sequence: 0xffffffff},
+			{PrevTxID: [32]byte{2}, PrevVout: 0, Sequence: 0xffffffff},
+		},
+		Outputs:   []TxOut{{ValueKoinu: 500, ScriptPubKey: spk0}},
+		Witnesses: []PQWitnessEntry{{Type: WitnessP2PQH, AlgID: pqc.AlgMLDSA44, PubKey: []byte{1, 2, 3}}},
+	}
+	before = cloneTx(misSized)
+	if err := SignP2PQHInput(misSized, prevouts, 0, address.Mainnet, SigHashAll, kp0); !errors.Is(err, ErrWitnessCountMismatch) {
+		t.Fatalf("mis-sized witnesses err = %v, want ErrWitnessCountMismatch", err)
+	}
+	if !reflect.DeepEqual(misSized, before) {
+		t.Fatal("mis-sized witness error mutated transaction")
+	}
+
+	// 3. Valid pre-populated other input witness MUST be preserved on both error and success
+	txTwo := &Tx{
+		Version: Version3,
+		Inputs: []TxIn{
+			{PrevTxID: [32]byte{1}, PrevVout: 0, Sequence: 0xffffffff},
+			{PrevTxID: [32]byte{2}, PrevVout: 0, Sequence: 0xffffffff},
+		},
+		Outputs: []TxOut{{ValueKoinu: 500, ScriptPubKey: spk0}},
+	}
+	if err := SignP2PQHInput(txTwo, prevouts, 0, address.Mainnet, SigHashAll, kp0); err != nil {
+		t.Fatalf("sign input 0: %v", err)
+	}
+	after0 := cloneTx(txTwo)
+
+	// Signing input 1 with wrong key (kp0 instead of kp1) must fail and preserve input 0 untouched
+	if err := SignP2PQHInput(txTwo, prevouts, 1, address.Mainnet, SigHashAll, kp0); !errors.Is(err, ErrPubKeyHashMismatch) {
+		t.Fatalf("wrong key err = %v, want ErrPubKeyHashMismatch", err)
+	}
+	if !reflect.DeepEqual(txTwo, after0) {
+		t.Fatal("wrong key signing error mutated transaction or input 0 witness")
+	}
+
+	// Batch SignP2PQHInputs with one invalid request must fail atomically without mutating tx
+	txBatchFail := cloneTx(after0)
+	err := SignP2PQHInputs(txBatchFail, prevouts, address.Mainnet, []InputSignRequest{
+		{InputIndex: 0, SigHashType: SigHashAll, KeyPair: kp0},
+		{InputIndex: 1, SigHashType: SigHashAll, KeyPair: kp0}, // wrong key for input 1
+	})
+	if !errors.Is(err, ErrPubKeyHashMismatch) {
+		t.Fatalf("batch wrong key err = %v, want ErrPubKeyHashMismatch", err)
+	}
+	if !reflect.DeepEqual(txBatchFail, after0) {
+		t.Fatal("batch signing error mutated transaction")
 	}
 }
