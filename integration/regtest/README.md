@@ -65,9 +65,22 @@ The same Linux runner executes `TestDualAdmissionAndRelay`. This test enables
 `-pqdual=1` alongside `-pqregtest=1` on disposable upgraded Regtest nodes.
 `generatedualfixture` mines a coinbase locked to two public commitments.
 The spend goes through ordinary `sendrawtransaction`, P2P relay, mining and
-block validation. Only this test enables P2P, using explicit loopback peers.
+block validation. This test and the peer fork control use explicit loopback peers.
 Automatic discovery and seeding stay disabled.
 
 See [the rule and test matrix](../../docs/regtest-dual-spend.md) for the
 legacy v2 encoding, policy control, negative block and disconnect checks.
 Use fresh data directories. No public network activation is defined.
+
+## Legacy wallet and fork controls
+
+The Linux runner sets `DOGECOIND_WALLET` to the checksum-verified stock
+binary, alongside `DOGECOIND` and `DOGECOIND_PQ`. The optional
+`TestRestoredLegacyMigration` creates two disposable stock wallet directories,
+backs up and restores only the synthetic test wallet, and uses an upgraded
+wallet-disabled node for validation. It accepts no wallet path or private key.
+See [the migration checklist](../../docs/legacy-wallet-migration.md).
+
+`TestDualPeerFork` checks that the stock and RPC-only nodes accept a branch
+the enforcing node marks invalid over P2P, then checks convergence when the
+enforcing node produces a longer valid branch. All peers use loopback.

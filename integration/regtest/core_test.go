@@ -26,6 +26,7 @@ import (
 type node struct {
 	url, auth string
 	peer      string
+	backupDir string
 	client    *http.Client
 }
 
@@ -97,7 +98,11 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 	return startNode(t, bin, options{pq: enablePQ})
 }
 
-type options struct{ pq, dual, listen, standard bool }
+type options struct {
+	pq, dual, listen, standard bool
+	wallet                     bool
+	restore                    *node
+}
 
 func startNode(t *testing.T, bin string, opts options) *node {
 	t.Helper()
@@ -141,10 +146,31 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(bin,
-		"-datadir="+dir, "-regtest", "-server", "-disablewallet",
+		"-datadir="+dir, "-regtest", "-server",
 		"-listenonion=0", "-dns=0", "-connect=0", "-dnsseed=0", "-discover=0", "-upnp=0",
 		"-rpcbind=127.0.0.1", fmt.Sprintf("-rpcport=%d", port),
 	)
+	if opts.wallet {
+		// Only brand new test directories. Never accept a user wallet path.
+		n.backupDir = t.TempDir()
+		cmd.Args = append(cmd.Args, "-backupdir="+n.backupDir, "-keypool=10")
+		if opts.restore != nil {
+			if opts.restore.backupDir == "" {
+				t.Fatal("expected a disposable wallet node")
+			}
+			const name = "regtest-copy.dat"
+			opts.restore.must(t, "backupwallet", nil, name)
+			chainDir := filepath.Join(dir, "regtest")
+			if err := os.Mkdir(chainDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(opts.restore.backupDir, name), filepath.Join(chainDir, "wallet.dat")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		cmd.Args = append(cmd.Args, "-disablewallet")
+	}
 	if opts.listen {
 		cmd.Args = append(cmd.Args, "-listen=1", "-bind="+peer, "-onlynet=ipv4")
 	} else {

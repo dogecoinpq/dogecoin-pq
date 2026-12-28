@@ -22,13 +22,15 @@ const fixtureAmount = int64(500000 * 100000000)
 const blockRewardDestination = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn"
 
 type dualFixture struct {
-	ec       *secp256k1.PrivateKey
-	pq       *pqc.KeyPair
-	program  []byte
-	outpoint [32]byte
+	ec          *secp256k1.PrivateKey
+	pq          *pqc.KeyPair
+	program     []byte
+	outpoint    [32]byte
+	destination []byte
+	outputValue int64
 }
 
-func fundDual(t *testing.T, n *node) (dualFixture, string) {
+func newDual(t *testing.T) dualFixture {
 	t.Helper()
 	ec, err := secp256k1.GeneratePrivateKey()
 	if err != nil {
@@ -50,8 +52,15 @@ func fundDual(t *testing.T, n *node) (dualFixture, string) {
 	spk = append(spk, 0x75, 0x6d, 0x6d, 0x6d, 0x6d, 0x76, 0xa9, 20)
 	spk = append(spk, ecHash[:]...)
 	spk = append(spk, 0x88, 0xac)
+	return dualFixture{ec: ec, pq: pq, program: spk, destination: spk, outputValue: fixtureAmount - 100000000}
+}
+
+func fundDual(t *testing.T, n *node) (dualFixture, string) {
+	t.Helper()
+	f := newDual(t)
+	spk := f.program
 	var blocks []string
-	n.must(t, "generatedualfixture", &blocks, hex.EncodeToString(hash[:])+hex.EncodeToString(ecHash[:]))
+	n.must(t, "generatedualfixture", &blocks, hex.EncodeToString(spk[6:38])+hex.EncodeToString(spk[46:66]))
 	if len(blocks) != 1 {
 		t.Fatal("missing dual fixture block")
 	}
@@ -70,7 +79,8 @@ func fundDual(t *testing.T, n *node) (dualFixture, string) {
 		t.Fatal("unexpected locking script")
 	}
 	slices.Reverse(id)
-	return dualFixture{ec, pq, spk, [32]byte(id)}, blocks[0]
+	f.outpoint = [32]byte(id)
+	return f, blocks[0]
 }
 
 func hash256(b []byte) [32]byte {
@@ -93,9 +103,9 @@ func (f dualFixture) wire(script []byte) []byte {
 	b = append(b, script...)
 	b = le.AppendUint32(b, 0xffffffff)
 	b = append(b, 1)
-	b = le.AppendUint64(b, uint64(fixtureAmount-100000000))
-	b = append(b, byte(len(f.program)))
-	b = append(b, f.program...)
+	b = le.AppendUint64(b, uint64(f.outputValue))
+	b = append(b, byte(len(f.destination)))
+	b = append(b, f.destination...)
 	return le.AppendUint32(b, 0)
 }
 
