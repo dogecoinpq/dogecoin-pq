@@ -16,6 +16,8 @@ jobs:
           go-version: "1.25"
       - name: Check public P2PQH and HD address vectors independently
         run: python3 tools/check_p2pqh_vectors.py
+      - name: Check the offline migration report schema
+        run: node --test tools/check_migration_view.mjs
       - name: Vet
         run: go vet ./...
       - name: Test (race)

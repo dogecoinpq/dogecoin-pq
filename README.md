@@ -98,6 +98,21 @@ uses an in-memory link and accepts no real wallet data. On macOS or Linux,
 run `go run ./cmd/device-sim process revoke` to exercise a separate signer
 process, on-disk host revocation and a blocked reconnect.
 
+## View migration progress offline
+
+Open [the standalone viewer](tools/migration-view.html) locally in a
+modern browser. It starts with labeled synthetic Regtest data. Select
+only the **redacted JSON output** of `dogepq reconcile-regtest` or a
+nonempty `dogepq journal-regtest` report. Never select wallet data,
+checkpoints, signing material or raw journal files. The viewer accepts
+up to 1 MiB and 4096 batches. It counts a lost confirmation as a review
+item even if the transaction has returned to the mempool.
+
+The page uses no network resources or persistent storage. It cannot
+authenticate a report, establish freshness or authorize any action.
+Recheck independent records and current node observations before
+acting. Run `node --test tools/check_migration_view.mjs` for parser tests.
+
 ## Cross-Language Test Vectors
 
 Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte compatibility against:
