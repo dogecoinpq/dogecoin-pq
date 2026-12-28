@@ -74,3 +74,28 @@ soft-fork compatibility or support for extended Tx v3 bytes. The prototype
 does synchronous verification without a dedicated cost budget or cache.
 Provider failure handling, sustained load, restart and activation boundaries
 need separate evaluation before any broader use.
+
+## Separate multi-input Regtest rule
+
+Only on a fresh isolated chain, `-pqmultidual=1` in addition to both
+existing validation flags permits one to eight dual inputs and one to
+nine dual outputs. The original one-input, one-output case retains its
+existing rules. If either count is greater than one and any input is
+dual, every input and output must be dual. Ordinary legacy funding with
+no dual inputs is unaffected. Version 2 and no witness remain mandatory.
+
+Each input uses the same proof framing, public commitment, context and
+transcript as above. Compute the legacy SIGHASH_ALL for the actual input
+index with its own previous script. Each ML-DSA proof includes that
+digest, its own previous amount and its own classical proof. Verify all
+inputs through both the added checks and normal Script validation. The
+bounds limit repeated legacy hashing and synchronous verification per
+transaction. They do not provide a block-level resource budget.
+
+An enforcing node running the earlier experiment rejects these extended
+transactions with `bad-pq-shape`. Stock Core still checks only classical
+Script. This deliberately divergent Regtest experiment must not be used
+on public networks or enabled partway through a running test chain.
+The [wallet test](../integration/regtest/selection_test.go) checks the
+earlier rule, a modified second proof, independent signatures, stock
+block acceptance, disconnection and reconnection.

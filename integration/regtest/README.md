@@ -223,3 +223,54 @@ All tests use disposable wallets.
 The root follows the [profile 2 derivation](../../docs/DIP-PQ-0005-wallet-derivation-and-recovery.md).
 It does not reuse the Core BIP-32 seed or export a Go snapshot. The new
 methods issue existing Regtest v2 dual scripts, not mainnet addresses.
+
+### Automatic HD discovery and multi-output payments
+
+For synthetic Regtest wallets only. Use the HD wallet gates above and
+enable the [separate validation rule](../../docs/regtest-dual-spend.md#separate-multi-input-regtest-rule)
+with `-pqmultidual=1` on a fresh chain. This changes which transactions
+the experimental node accepts. The original dual experiment stays
+one-in/one-out by default.
+
+* `discoverdualhd account` checks all 2,048 receive and 2,048 change paths
+  for the selected account without a starting index or gap heuristic.
+  Seen paths include spent, coinbase and pending outputs. Confirmed and
+  available totals cover only non-coinbase chain outputs. Locked and
+  mempool-spent outputs are excluded from selection. The earlier random
+  slots remain available through their explicit RPCs.
+* `plandualpayment account recipients max_fee_koinu` takes one to eight
+  distinct payees. Each object contains exactly `script`, `recipient_id`
+  and integer `amount_koinu`. Check each ID with the recipient through an
+  independent channel. The current account's scripts are excluded.
+  Review input paths, unsigned bytes, ordered amounts, final change,
+  maximum bytes, fee and best block. This preview signs and reserves nothing.
+* `signdualplan account recipients max_fee_koinu plan_id` repeats discovery
+  and selection and requires the reviewed ID. The ID binds the tip,
+  account, fee rate, cap, change position, unsigned transaction, previous
+  outputs and input paths. Re-review after any mismatch. A successful call
+  returns signed bytes for separate inspection and explicit broadcast.
+  It does not reserve inputs or prevent competing spends.
+
+The wallet prefers the smallest sufficient single output, then tries a
+largest-first prefix with deterministic outpoint tie-breaking. It stops
+at eight inputs. This heuristic can miss other feasible subsets. Fees
+use the highest wallet minimum, configured payment rate, relay floor
+and current mempool minimum, in koinu per 1,000 bytes. This is a local
+policy estimate without a confirmation-time prediction. The conservative
+byte bound is 10 + 3,907 per input + 77 per output. Round up to integral
+koinu. If a separate change output would fall below the dust or discard
+threshold after its marginal fee, the remainder becomes part of the
+displayed fee, subject to the explicit cap and wallet policy.
+
+Change uses the first internal index absent from active history, mempool
+and local change reservations. A successful signature synchronously records
+the change reservation before returning. Back up after signing to retain
+these reservations. A restored older copy may lack unbroadcast reservations.
+Keep the change branch private to automatic selection. Manually issued but
+unused scripts cannot be inferred from chain history.
+
+The history scan requires readable blocks and an unlocked wallet. Limits
+are height 4,096, 4,096 mempool transactions, 64 MiB combined serialized
+blocks and mempool, and 1,024 matched unspent outputs. Incomplete scans
+fail. The scan holds chain locks and is intended for small disposable
+nodes. No mainnet address, fee policy or transaction version is changed.

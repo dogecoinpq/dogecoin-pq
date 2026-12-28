@@ -30,7 +30,14 @@ func checkCustodySpend(t *testing.T, raw string, f dualFixture, amount int64) {
 	if size > len(tx)-44 || !bytes.Equal(tx, f.wire(tx[44:44+size])) {
 		t.Fatal("signed transaction differs from reviewed transfer")
 	}
-	script := bytes.NewReader(tx[44 : 44+size])
+	legacy := hash256(le.AppendUint32(f.wire(f.program), 1))
+	verifyDualInput(t, tx[44:44+size], f.program, amount, legacy)
+}
+
+func verifyDualInput(t *testing.T, proof, program []byte, amount int64, legacy [32]byte) {
+	t.Helper()
+	le := binary.LittleEndian
+	script := bytes.NewReader(proof)
 	read := func(n int) []byte {
 		b := make([]byte, n)
 		if k, err := script.Read(b); err != nil || k != n {
@@ -60,13 +67,12 @@ func checkCustodySpend(t *testing.T, raw string, f dualFixture, amount int64) {
 		t.Fatal(err)
 	}
 	der, err := ecdsa.ParseDERSignature(ec[:len(ec)-1])
-	legacy := hash256(le.AppendUint32(f.wire(f.program), 1))
 	ecID := audit.Hash160(pk)
-	if err != nil || !bytes.Equal(der.Serialize(), ec[:len(ec)-1]) || !der.Verify(legacy[:], key) || !bytes.Equal(ecID[:], f.program[46:66]) {
+	if err != nil || !bytes.Equal(der.Serialize(), ec[:len(ec)-1]) || !der.Verify(legacy[:], key) || !bytes.Equal(ecID[:], program[46:66]) {
 		t.Fatal("classical proof mismatch")
 	}
 	commitment, err := address.PubKeyHash(pqc.AlgMLDSA44, pub)
-	if err != nil || script.Len() != 0 || !bytes.Equal(commitment[:], f.program[6:38]) {
+	if err != nil || script.Len() != 0 || !bytes.Equal(commitment[:], program[6:38]) {
 		t.Fatal("ML-DSA key mismatch")
 	}
 	pre := append([]byte("dogecoin-pq:dual-spend:v1\x00"), legacy[:]...)

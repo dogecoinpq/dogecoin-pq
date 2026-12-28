@@ -106,6 +106,7 @@ type options struct {
 	pq, dual, listen, standard         bool
 	wallet                             bool
 	nativePreview, custody, hdPayments bool
+	multiDual                          bool
 	restore                            *node
 	savedBackup                        bool // reuse the pre-signing snapshot without taking another backup
 	historical                         bool
@@ -187,6 +188,9 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	}
 	if opts.standard {
 		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")
+	}
+	if opts.multiDual {
+		cmd.Args = append(cmd.Args, "-pqmultidual=1")
 	}
 	if opts.hdPayments {
 		cmd.Args = append(cmd.Args, "-pqhdwallet=1")
