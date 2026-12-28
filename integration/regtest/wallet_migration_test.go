@@ -250,6 +250,42 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	}
 	var id string
 	wallet.must(t, "sendrawtransaction", &id, signed)
+	// Reload an independent checkpoint after each Core state transition.
+	reconcile := func(n *node, blockID string, was, confirmed bool) {
+		t.Helper()
+		var txout *struct{ Confirmations int64 }
+		n.must(t, "gettxout", &txout, funding, 0, true)
+		available := txout != nil
+		pool := inPool(t, n, id)
+		depth := int64(0)
+		if blockID != "" {
+			var info struct {
+				Tx            []string
+				Confirmations int64
+			}
+			n.must(t, "getblock", &info, blockID, 1)
+			if !slices.Contains(info.Tx, id) {
+				t.Fatal("missing migration transaction")
+			}
+			depth = max(info.Confirmations, 0)
+		}
+		vout := uint32(0)
+		obs := migration.Observation{SignedHex: signed, TxID: id, InPool: &pool, Confirmations: &depth, WasConfirmed: &was, Inputs: []migration.InputCheck{{TxID: funding, Vout: &vout, Available: &available}}}
+		raw, err := json.Marshal(migration.Checkpoint{Inventory: inv, Fee: testCoin, BatchSize: 1, Observations: []migration.Observation{obs}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := migration.ReconcileRegtest(bytes.NewReader(raw), plan.Digest)
+		if err != nil || report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
+			t.Fatalf("checkpoint mismatch: %v", err)
+		}
+		status := report.Batches[0].State
+		if !confirmed && status != "mempool" && !(was && status == "reorg_review") {
+			t.Fatalf("unexpected recovery state %s", status)
+		}
+		t.Logf("checkpoint state=%s lost_confirmation=%v", status, report.Batches[0].LostConfirmation)
+	}
+	reconcile(wallet, "", false, false)
 	mined := mineBlocks(t, wallet, 1, 1)
 	transfer(t, wallet, up, mined)
 	for _, n := range []*node{wallet, up} {
@@ -257,12 +293,15 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		checkCoin(t, n, id, 0, program, migrated/testCoin)
 		checkCoin(t, n, id, 1, changeScript, 10)
 	}
+	reconcile(up, mined[0], false, true)
 	up.must(t, "invalidateblock", nil, mined[0])
+	reconcile(up, mined[0], true, false)
 	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
 	checkCoin(t, up, id, 0, nil, 0)
 	checkCoin(t, up, id, 1, nil, 0)
 	up.must(t, "reconsiderblock", nil, mined[0])
 	awaitTip(t, up, mined[0])
+	reconcile(up, mined[0], true, true)
 	t.Log("restored stock wallet signed the migration; rollback restored the legacy UTXO")
 
 	// Spend each side independently. Rotate the dual destination and return
