@@ -20,3 +20,28 @@ jobs:
         run: go test -race -count=1 -v ./...
       - name: Build CLI
         run: go build ./cmd/dogepq
+
+  core-regtest:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Verify stock Dogecoin Core and run the Regtest boundary test
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=dogecoin-1.14.9-x86_64-linux-gnu.tar.gz
+          dir="$(mktemp -d)"
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            "https://github.com/dogecoin/dogecoin/releases/download/v1.14.9/$archive" -o "$dir/$archive"
+          echo "4f227117b411a7c98622c970986e27bcfc3f547a72bef65e7d9e82989175d4f8  $dir/$archive" | sha256sum --check
+          tar -xzf "$dir/$archive" -C "$dir" dogecoin-1.14.9/bin/dogecoind
+          export DOGECOIND="$dir/dogecoin-1.14.9/bin/dogecoind"
+          go test -race -count=1 -v -timeout=3m ./integration/regtest

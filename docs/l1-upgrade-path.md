@@ -71,3 +71,9 @@ rejection is not evidence of an identical interpreter error.
 Next acceptance gate: run these same transactions on a pinned Dogecoin Core
 reference build with old and upgraded peers. Test inclusion, relay, activation
 boundaries, reorg and restart before considering any public deployment.
+
+## Reproducible Core baseline
+
+The [stock Core Regtest test](../integration/regtest/README.md) checks the audit
+against the node's UTXO totals across a tip replacement. It also distinguishes
+a matching stripped txid from support for the full local Tx v3 encoding.

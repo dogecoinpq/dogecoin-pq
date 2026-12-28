@@ -1,0 +1,278 @@
+// Package regtest exercises an unmodified Core daemon in an isolated data directory.
+package regtest
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/audit"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
+)
+
+type node struct {
+	url, auth string
+	client    *http.Client
+}
+
+type rpcError struct {
+	Code int `json:"code"`
+}
+
+func (e *rpcError) Error() string { return fmt.Sprintf("Core RPC error %d", e.Code) }
+
+// Only the test harness controls this fresh node. The audit client retains its
+// production read-only method allowlist.
+func (n *node) call(method string, dst any, args ...any) error {
+	if args == nil {
+		args = []any{}
+	}
+	payload, err := json.Marshal(map[string]any{"id": 1, "method": method, "params": args})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, n.url, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth("regtest", n.auth)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var envelope struct {
+		Result json.RawMessage
+		Error  *rpcError
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return err
+	}
+	if envelope.Error != nil {
+		return envelope.Error
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+	}
+	if dst == nil {
+		return nil
+	}
+	return json.Unmarshal(envelope.Result, dst)
+}
+
+func (n *node) must(t *testing.T, method string, dst any, args ...any) {
+	t.Helper()
+	if err := n.call(method, dst, args...); err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+}
+
+func startCore(t *testing.T) *node {
+	t.Helper()
+	bin := os.Getenv("DOGECOIND")
+	if bin == "" {
+		t.Skip("set DOGECOIND to the path of an unmodified Dogecoin Core 1.14.9 daemon")
+	}
+	if !filepath.IsAbs(bin) {
+		t.Fatal("DOGECOIND must be an absolute executable path")
+	}
+	dir := t.TempDir()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n := &node{
+		url:  fmt.Sprintf("http://127.0.0.1:%d", port),
+		auth: rand.Text(),
+		client: &http.Client{
+			Timeout:       10 * time.Second,
+			Transport:     &http.Transport{Proxy: nil},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	// Fresh per-test authentication. Do not inherit a user configuration or wallet.
+	if err := os.WriteFile(filepath.Join(dir, "dogecoin.conf"), []byte("rpcuser=regtest\nrpcpassword="+n.auth+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin,
+		"-datadir="+dir, "-regtest", "-server", "-disablewallet",
+		"-listen=0", "-connect=0", "-dnsseed=0", "-discover=0", "-upnp=0",
+		"-rpcbind=127.0.0.1", fmt.Sprintf("-rpcport=%d", port),
+	)
+	cmd.Env = []string{"HOME=" + dir, "LANG=C"}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	ready := false
+	t.Cleanup(func() {
+		defer n.client.CloseIdleConnections()
+		if ready {
+			if err := n.call("stop", nil); err != nil {
+				t.Errorf("stop private test daemon: %v", err)
+			}
+		} else {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case err := <-done:
+			if ready && err != nil {
+				t.Errorf("Core exit: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("test daemon did not exit")
+		}
+	})
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("private daemon exited during startup: %v", err)
+		default:
+		}
+		var info struct {
+			Chain  string
+			Blocks int
+		}
+		if n.call("getblockchaininfo", &info) == nil {
+			if info.Chain != "regtest" || info.Blocks != 0 {
+				t.Fatal("expected a fresh regtest chain")
+			}
+			ready = true
+			var network struct {
+				Version     int
+				Connections int
+			}
+			n.must(t, "getnetworkinfo", &network)
+			if network.Version != 1140900 || network.Connections != 0 {
+				t.Fatalf("expected isolated Core 1.14.9, got version %d with %d peers", network.Version, network.Connections)
+			}
+			return n
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatal("Core failed to become ready")
+	return nil
+}
+
+func TestCoreRegtest(t *testing.T) {
+	n := startCore(t)
+	client, err := audit.NewRPCClient(n.url, "regtest", n.auth, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(height int64) {
+		t.Helper()
+		var stats struct {
+			Height int64
+			Txouts uint64
+			Total  json.Number `json:"total_amount"`
+		}
+		n.must(t, "gettxoutsetinfo", &stats)
+		report, err := audit.ScanBlockRange(context.Background(), client, "regtest", 0, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.Height != height || report.EndHeight != height || report.BlocksScanned != uint64(height+1) || report.TotalUTXOs != stats.Txouts || report.TotalDOGE != stats.Total.String() {
+			t.Fatalf("height %d: audit (%d,%s), Core (%d,%s)", height, report.TotalUTXOs, report.TotalDOGE, stats.Txouts, stats.Total)
+		}
+		t.Logf("height %d: %d UTXOs and %s DOGE agree with Core", height, stats.Txouts, report.TotalDOGE)
+	}
+	check(0)
+	// A public regtest P2PKH destination. No wallet or spend keys are involved.
+	const destination = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn"
+	var blocks []string
+	n.must(t, "generatetoaddress", &blocks, 3, destination)
+	if len(blocks) != 3 {
+		t.Fatal("expected three mined blocks")
+	}
+	check(3)
+	n.must(t, "invalidateblock", nil, blocks[2])
+	check(2)
+	var alternate []string
+	n.must(t, "generatetoaddress", &alternate, 2, "mk2QpYatsKicvFVuTAQLBryyccRXMUaGHP")
+	if len(alternate) != 2 || alternate[0] == blocks[2] {
+		t.Fatal("missing alternate branch")
+	}
+	check(4)
+	t.Run("v3-decoder-boundary", func(t *testing.T) { checkWire(t, n) })
+}
+
+func checkWire(t *testing.T, n *node) {
+	kp, err := pqc.GenerateKey(pqc.AlgMLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := address.PubKeyHash(kp.Algorithm, kp.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spk, err := txv3.P2PQHScriptPubKey(kp.Algorithm, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Synthetic prevout, never broadcast. This checks codec interoperability only.
+	prev := []txv3.TxOut{{ValueKoinu: 1000, ScriptPubKey: spk}}
+	tx := &txv3.Tx{
+		Version: txv3.Version3,
+		Inputs:  []txv3.TxIn{{PrevTxID: [32]byte{1}, Sequence: 0xffffffff}},
+		Outputs: []txv3.TxOut{{ValueKoinu: 900, ScriptPubKey: spk}},
+	}
+	if err := txv3.SignP2PQHInput(tx, prev, 0, address.Regtest, txv3.SigHashAll, kp); err != nil {
+		t.Fatal(err)
+	}
+	full, err := tx.SerializeFull()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := txv3.DeserializeFull(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txv3.VerifyAllP2PQHInputs(decoded, prev, address.Regtest); err != nil {
+		t.Fatal(err)
+	}
+	stripped, err := tx.SerializeStripped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := tx.TxID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(id[:])
+	var legacy struct {
+		TxID    string
+		Version int
+	}
+	n.must(t, "decoderawtransaction", &legacy, hex.EncodeToString(stripped))
+	if legacy.Version != 3 || legacy.TxID != hex.EncodeToString(id[:]) {
+		t.Fatal("stripped transaction identity mismatch")
+	}
+	err = n.call("decoderawtransaction", nil, hex.EncodeToString(full))
+	if e, ok := err.(*rpcError); !ok || e.Code != -22 {
+		t.Fatalf("expected Core decoding error -22 for extended serialization, got %v", err)
+	}
+	t.Log("Go verified the signed fixture, Core matched the stripped txid and rejected extended bytes (-22)")
+}
