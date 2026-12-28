@@ -13,3 +13,20 @@
 +    pqregtest::Register(t);
      for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
          t.appendCommand(commands[vcidx].name, &commands[vcidx]);
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -35,4 +35,5 @@
+ #include "undo.h"
+ #include "util.h"
++#include "pqdual.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -1466,5 +1467,7 @@
+         if (!Consensus::CheckTxInputs(Params(), tx, state, inputs, GetSpendHeight(inputs)))
+             return false;
+-
++        if (!pqregtest::CheckDual(tx, inputs, state, flags, fScriptChecks))
++            return false;
++
+         if (pvChecks)
+             pvChecks->reserve(tx.vin.size());
