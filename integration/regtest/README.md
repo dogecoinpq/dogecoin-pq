@@ -44,13 +44,16 @@ The overlay adds two RPCs only when the selected chain is Regtest and
 protect funds and must never receive real coins.
 
 - `generatepqfixture` mines a height-one coinbase containing a local P2PQH
-  public commitment. The ordinary block is transferred to a stock node.
+  public commitment (`alg_id` `1` = `ML-DSA-44` default, or `17` = `Hybrid 0x11`).
+  The ordinary block is transferred to a stock node.
 - `checkpqinput` reads a confirmed UTXO at the reported chain tip. C++ computes
   the local DIP-PQ-0003 commitment, transaction ID and SIGHASH_ALL digest.
-  OpenSSL verifies the CIRCL signature under the Regtest context. The only
-  profile is one input, one output, ML-DSA-44 (local ID 0x01). Signature validity
-  and next-block coinbase maturity are reported independently. The RPC never
-  submits a spend. It ignores mempool conflicts and does not check finality.
+  OpenSSL 3.5+ verifies `ML-DSA-44` (`0x01`), and for `Hybrid` (`0x11`) Core's
+  native `CPubKey`/`libsecp256k1` additionally verifies the canonical low-S
+  ECDSA component over the DIP-PQ-0001 §6 prehash (logical AND). The only
+  profile is one input, one output. Signature validity and next-block coinbase
+  maturity are reported independently. The RPC never submits a spend. It ignores
+  mempool conflicts and does not check finality.
 
 The test transfers blocks by RPC in both directions, including AuxPoW at height
 20. It checks maturity at heights 59 and 60, disconnects the funding block,
