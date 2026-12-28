@@ -4,11 +4,11 @@ Supply an absolute path to an unmodified [Dogecoin Core 1.14.9 daemon](https://g
 Verify the chosen release archive against its published checksum first.
 
 ```sh
-DOGECOIND=/absolute/path/to/dogecoind go test -count=1 -v -timeout=3m ./integration/regtest
+DOGECOIND=/absolute/path/to/dogecoind go test -count=1 -v -timeout=5m ./integration/regtest
 ```
 
-The test skips when `DOGECOIND` is unset. The separate CI job verifies a pinned
-Linux archive and runs the test with the race detector. The harness creates a
+The stock baseline skips when `DOGECOIND` is unset. The separate CI job verifies a pinned
+Linux archive and runs the test with the race detector. The baseline creates a
 private data directory and fresh RPC settings, disables the wallet and peer
 connections, checks the daemon version and chain, and stops its own process.
 It does not use an existing node. Only the harness may mine or invalidate blocks.
@@ -39,7 +39,7 @@ directory for inspection. No global installation is needed. The build directory
 remains after the run. To use existing builds, set `DOGECOIND` (stock) and
 `DOGECOIND_PQ` (patched) to absolute paths and run the Go test above.
 
-The overlay adds two RPCs only when the selected chain is Regtest and
+The signature experiment adds two RPCs only when the selected chain is Regtest and
 `-pqregtest=1` is set. Use disposable nodes only. The experiment does not
 protect funds and must never receive real coins.
 
@@ -58,3 +58,16 @@ then reconsiders it. Negative cases cover wire framing, key commitment, signatur
 and network context. Both ordinary decoders still reject the extended bytes.
 A shared funding block and matching digest do not establish P2P relay, validity
 of a PQ spend under stock rules, or any consensus activation mechanism.
+
+## Native dual-signature spend
+
+The same Linux runner executes `TestDualAdmissionAndRelay`. This test enables
+`-pqdual=1` alongside `-pqregtest=1` on disposable upgraded Regtest nodes.
+`generatedualfixture` mines a coinbase locked to two public commitments.
+The spend goes through ordinary `sendrawtransaction`, P2P relay, mining and
+block validation. Only this test enables P2P, using explicit loopback peers.
+Automatic discovery and seeding stay disabled.
+
+See [the rule and test matrix](../../docs/regtest-dual-spend.md) for the
+legacy v2 encoding, policy control, negative block and disconnect checks.
+Use fresh data directories. No public network activation is defined.
