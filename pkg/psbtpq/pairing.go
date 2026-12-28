@@ -149,21 +149,53 @@ func (s PairStore) Enroll(pin DevicePin, expected string) error {
 	if err := checkActive(root, pin); err != nil {
 		return err
 	}
+	return publishPair(root, id, pin)
+}
+
+func publishPair(root *os.Root, id string, pin DevicePin) error {
+	if err := publishRegistry(root, id+".pair", append(bytes.Clone(pin.MLDSA44), pin.CertificateDER...)); err != nil {
+		return err
+	}
+	return checkActive(root, pin)
+}
+
+func publishRegistry(root *os.Root, target string, data []byte) error {
 	name := ".enroll-" + rand.Text()
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return ErrPairing
 	}
 	defer root.Remove(name)
-	_, err = f.Write(append(bytes.Clone(pin.MLDSA44), pin.CertificateDER...))
+	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
-	if err != nil || closeErr != nil || root.Link(name, id+".pair") != nil || syncRegistry(root) != nil {
+	if err != nil || closeErr != nil || root.Link(name, target) != nil || syncRegistry(root) != nil {
 		return ErrPairing
 	}
-	return checkActive(root, pin)
+	return nil
+}
+
+func registryBytes(root *os.Root, name string, limit int64) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return nil, ErrPairing
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, ErrPairing
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Mode().Perm() != 0600 || !os.SameFile(info, st) {
+		return nil, ErrPairing
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, ErrPairing
+	}
+	return data, nil
 }
 
 func readPair(root *os.Root, expected string) (DevicePin, error) {
@@ -172,25 +204,15 @@ func readPair(root *os.Root, expected string) (DevicePin, error) {
 		return DevicePin{}, err
 	}
 	name := id + ".pair"
-	info, err := root.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return DevicePin{}, ErrPairing
-	}
-	f, err := root.Open(name)
+	data, err := registryBytes(root, name, 8192)
 	if err != nil {
-		return DevicePin{}, ErrPairing
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || st.Mode().Perm() != 0600 || !os.SameFile(info, st) {
-		return DevicePin{}, ErrPairing
+		return DevicePin{}, err
 	}
 	spec, err := pqc.SpecOf(pqc.AlgMLDSA44)
 	if err != nil {
 		return DevicePin{}, ErrPairing
 	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(spec.PubKeyBytes+4097)))
-	if err != nil || len(data) <= spec.PubKeyBytes {
+	if len(data) <= spec.PubKeyBytes {
 		return DevicePin{}, ErrPairing
 	}
 	pin := DevicePin{CertificateDER: data[spec.PubKeyBytes:], MLDSA44: data[:spec.PubKeyBytes:spec.PubKeyBytes]}

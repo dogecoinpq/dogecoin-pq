@@ -398,3 +398,29 @@ certificate lasts 365 days. On expiry, key loss or replacement, revoke
 the old pairing and provision a new identity in a new directory. There
 is no automatic rotation, hardware binding or protection against cloning
 both the file and key. This format does not change PSBT-PQ or consensus.
+
+### Replacing an enrolled simulator
+
+Provision a new identity in a **new** private directory using a fresh
+independent wrapping key. Keep its full fingerprint from the trusted
+provisioning step. Do not enroll the new pin separately. With exclusive
+administrative control of the registry, run
+`device-sim rotate NEW_DEVICE REGISTRY OLD_FINGERPRINT NEW_FINGERPRINT`.
+Pass only the new 32-byte binary wrapping key on stdin. No old device,
+spending wallet or transaction is needed. This is a host-authorized
+replacement, not a transfer of wallet keys or manufacturer attestation.
+
+The replacement child proves possession of both new keys over a fresh
+authenticated session. A wrong fingerprint, failed proof or reuse of
+either old public key cannot authorize the switch. The host publishes
+the old ML-DSA denial marker **before** publishing the new pin. Its
+contents are ASCII `dogecoin-pq:rotate:regtest:v1`, one zero byte and
+the 32 decoded bytes of the new fingerprint. Existing readers already
+treat any marker as a denial. Plain revocations remain final.
+
+A crash may leave both devices unavailable. Retry with exactly the same
+old and new fingerprints and replacement device. Never delete markers
+or restore an older registry to regain access. A different successor
+cannot resume that operation. Retain the registry independently of
+the device. Review active sessions before rotating, since revocation
+cannot recall a previously delivered signature.

@@ -14,7 +14,7 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "--signer-child", "revoke", "pair", "paired", "export-pin", "provision":
+		case "--signer-child", "rotate", "revoke", "pair", "paired", "export-pin", "provision":
 			main()
 			return
 		}
@@ -96,6 +96,26 @@ func TestPersistentSignerProcesses(t *testing.T) {
 			t.Fatal("bad paired response")
 		}
 	}
+	replacement := t.TempDir()
+	if err := os.Chmod(replacement, 0700); err != nil {
+		t.Fatal(err)
+	}
+	newPin, newFP := run(true, wrong, "provision", replacement)
+	run(false, key, "rotate", replacement, reg, fp, newFP)
+	run(false, wrong, "rotate", replacement, reg, fp, fp)
+	run(true, key, "paired", "approve", dev, reg, fp)
+	output, display := run(true, wrong, "rotate", replacement, reg, strings.ToUpper(fp), strings.ToUpper(newFP))
+	if !bytes.Contains(output, []byte("Previous device revoked")) || display != "" {
+		t.Fatal("unexpected rotation output")
+	}
+	run(true, wrong, "rotate", replacement, reg, fp, newFP)
+	run(false, key, "paired", "approve", dev, reg, fp)
+	run(false, pin, "pair", reg, fp)
+	run(true, wrong, "paired", "approve", replacement, reg, newFP)
+	run(true, nil, "revoke", reg, newFP)
+	run(false, wrong, "rotate", replacement, reg, fp, newFP)
+	run(false, newPin, "pair", reg, newFP)
+	run(false, wrong, "paired", "approve", replacement, reg, newFP)
 	run(true, nil, "revoke", reg, fp)
 	run(false, key, "paired", "approve", dev, reg, fp)
 	run(false, pin, "pair", reg, fp)
