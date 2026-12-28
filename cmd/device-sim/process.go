@@ -36,9 +36,12 @@ func control(args []string, out, screen io.Writer) error {
 		return pair(args[1], args[2], os.Stdin)
 	}
 	if len(args) == 5 && args[0] == "paired" && args[2] != "" && (args[1] == "approve" || args[1] == "decline") {
-		return runSigner(args[1], out, screen, args[2], args[3], args[4])
+		return runSigner(args[1], out, screen, args[2], args[3], args[4], "")
 	}
-	if len(args) == 3 && args[0] == "--signer-child" && args[2] != "" && (args[1] == "approve" || args[1] == "decline") {
+	if len(args) == 5 && args[0] == "rotate" && args[1] != "" && args[3] != "" {
+		return runSigner("rotate", out, screen, args[1], args[2], args[4], args[3])
+	}
+	if len(args) == 3 && args[0] == "--signer-child" && args[2] != "" && (args[1] == "approve" || args[1] == "decline" || args[1] == "rotate") {
 		return childSigner(args[1], screen, args[2])
 	}
 	if len(args) == 3 && args[0] == "revoke" {
@@ -83,6 +86,12 @@ func childSigner(scenario string, screen io.Writer, directory string) error {
 		return err
 	}
 	defer id.Close()
+	if scenario == "rotate" {
+		if json.NewEncoder(os.Stdout).Encode(bootstrap{Pin: pin}) != nil || os.Stdout.Close() != nil {
+			return errProcess
+		}
+		return id.ProveIdentity(link, time.Now().Add(15*time.Second))
+	}
 	wallets, coins, wire, err := fixture()
 	if err != nil {
 		return err
@@ -152,10 +161,10 @@ func isolated(scenario string, out, screen io.Writer) error {
 		return errProcess
 	}
 	defer os.RemoveAll(dir)
-	return runSigner(scenario, out, screen, "", dir, "")
+	return runSigner(scenario, out, screen, "", dir, "", "")
 }
 
-func runSigner(scenario string, out, screen io.Writer, directory, dir, expected string) error {
+func runSigner(scenario string, out, screen io.Writer, directory, dir, expected, old string) error {
 	if dir == "" || (directory != "" && expected == "") {
 		return errProcess
 	}
@@ -214,6 +223,21 @@ func runSigner(scenario string, out, screen io.Writer, directory, dir, expected 
 	var b bootstrap
 	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &b) != nil {
 		return errProcess
+	}
+	if scenario == "rotate" {
+		if directory == "" || old == "" || len(b.Unsigned) != 0 {
+			return errProcess
+		}
+		if err := store.Rotate(host[0], time.Now().Add(15*time.Second), old, expected, b.Pin); err != nil {
+			return err
+		}
+		err = cmd.Wait()
+		waited = true
+		if err != nil {
+			return errProcess
+		}
+		_, err = fmt.Fprintln(out, "Replacement verified and paired. Previous device revoked.")
+		return err
 	}
 	if directory == "" {
 		if store.Enroll(b.Pin, b.Fingerprint) != nil {
