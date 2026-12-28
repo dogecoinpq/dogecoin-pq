@@ -126,3 +126,26 @@ func TestInventoryBoundaries(t *testing.T) {
 		t.Fatalf("wire order: %s", p.Batches[1].Unsigned)
 	}
 }
+
+func TestSkippedScriptReuse(t *testing.T) {
+	inv := sample()
+	inv.Unspent[0].Address = ""
+	inv.Unspent[0].Script = "76a914" + strings.Repeat("02", 20) + "88ac"
+	if p, err := PlanRegtest(inv, 2, 1000000); err == nil || p != nil {
+		t.Fatal("pending change key reused")
+	}
+	inv = sample()
+	inv.Targets[1].Change = "mfnsvtcCyP2gwYLXKPLksyiAr4MZ6ewZNw"
+	if p, err := PlanRegtest(inv, 2, 1000000); err == nil || p != nil {
+		t.Fatal("unexpected change address")
+	}
+	for _, s := range []string{`{"unspent":[{"ſpendable":true}]}`, `{"unspent":[{"amount":[[0]]}]}`} {
+		if _, err := ReadInventory(strings.NewReader(s)); err == nil {
+			t.Fatal("ambiguous document")
+		}
+	}
+	inv.Unspent = make([]Coin, 4097)
+	if _, err := PlanRegtest(inv, 2, 1); err == nil {
+		t.Fatal("too many rows")
+	}
+}

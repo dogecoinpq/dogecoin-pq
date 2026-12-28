@@ -187,7 +187,17 @@ func PlanRegtest(inv Inventory, batchSize int, fee int64) (*Preview, error) {
 			return nil, ErrInventory
 		}
 		seen[key] = true
-		if spk := legacyScript(row.Address); spk != nil {
+		// Even skipped coins can reveal that a proposed change key is reused.
+		script, err := hex.DecodeString(row.Script)
+		if err != nil || len(script) == 0 {
+			return nil, ErrInventory
+		}
+		p2pkh := len(script) == 25 && bytes.HasPrefix(script, []byte{0x76, 0xa9, 20}) && bytes.HasSuffix(script, []byte{0x88, 0xac})
+		if p2pkh {
+			usedEC[[20]byte(script[3:23])] = true
+		}
+		spk := legacyScript(row.Address)
+		if spk != nil {
 			usedEC[[20]byte(spk[3:23])] = true
 		}
 		if existing := dualScript(row.Script); existing != nil {
@@ -202,15 +212,11 @@ func PlanRegtest(inv Inventory, batchSize int, fee int64) (*Preview, error) {
 			p.Skipped["pending_or_unsafe"]++
 			continue
 		}
-		script, err := hex.DecodeString(row.Script)
-		if err != nil || len(script) == 0 {
-			return nil, ErrInventory
-		}
-		if len(script) != 25 || !bytes.HasPrefix(script, []byte{0x76, 0xa9, 20}) || !bytes.HasSuffix(script, []byte{0x88, 0xac}) {
+		if !p2pkh {
 			p.Skipped["unsupported_script"]++
 			continue
 		}
-		if !bytes.Equal(script, legacyScript(row.Address)) || row.RedeemScript != "" {
+		if !bytes.Equal(script, spk) || row.RedeemScript != "" {
 			return nil, ErrInventory
 		}
 		v, err := amount(row.Amount)
