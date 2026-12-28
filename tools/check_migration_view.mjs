@@ -48,3 +48,24 @@ test("reject contradictory states, unknown data, malformed and duplicate fields"
     raw.replace('"confirmed"','"\\u0063onfirmed"')
   ]) assert.throws(()=>parse(bad));
 });
+
+test("the guide stops on missing evidence and stale observations", () => {
+  const logic = html.split('<script id="decision">')[1].split("</script>")[0];
+  const decide = runInNewContext(logic+"\ndecision");
+  const snapshot = read({...journal,anchored:true});
+  const confirmed = row("confirmed");
+  const run = (r,seen) => decide(snapshot,r,"verified","both",seen);
+  assert.equal(decide(snapshot,confirmed,"stop","both","confirmed"),"source");
+  assert.equal(decide({...snapshot,inspected:true},confirmed,"verified","both","confirmed"),"source");
+  assert.equal(decide(snapshot,confirmed,"verified","stop","confirmed"),"backup");
+  assert.equal(run(confirmed,"unknown"),"sync");
+  assert.equal(run(confirmed,"mempool"),"refresh");
+  assert.equal(run(confirmed,"confirmed"),"confirmed");
+  assert.equal(run(row("mempool"),"mempool"),"pending");
+  assert.equal(run(row("mempool",true),"mempool"),"lost");
+  assert.equal(run(row("reorg_review",true),"absent"),"lost");
+  for (const state of ["conflict_or_missing","signed_unseen","untracked_review"]) {
+    assert.equal(run(row(state),"absent"),"manual");
+    assert.equal(run(row(state),"confirmed"),"refresh");
+  }
+});
