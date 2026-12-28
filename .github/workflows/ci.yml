@@ -14,6 +14,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
+      - name: Check public P2PQH and HD address vectors independently
+        run: python3 tools/check_p2pqh_vectors.py
       - name: Vet
         run: go vet ./...
       - name: Test (race)
@@ -57,7 +59,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git patch pkg-config libevent-dev libssl-dev \
+            build-essential python3 ca-certificates curl git patch pkg-config libevent-dev libssl-dev \
             libboost-system-dev libboost-filesystem-dev libboost-thread-dev \
             libboost-chrono-dev libboost-program-options-dev
       - uses: actions/checkout@v4
@@ -67,5 +69,10 @@ jobs:
         with:
           go-version: "1.25"
           cache: false
+      - name: Reproduce HD public keys with OpenSSL
+        run: |
+          pkg-config --atleast-version=3.5 libcrypto
+          c++ -std=c++14 tools/hd_fixture.cpp -lcrypto -o "$RUNNER_TEMP/hd-fixture"
+          python3 tools/check_p2pqh_vectors.py --openssl-oracle "$RUNNER_TEMP/hd-fixture"
       - name: Compare stock Core and the C++ PQ Regtest overlay
         run: bash integration/regtest/core/run-linux.sh

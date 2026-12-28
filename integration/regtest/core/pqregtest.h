@@ -1,7 +1,9 @@
-// Local DIP-PQ-0003 experiment, included by rpc/mining.cpp in Core 1.14.9.
-// This file does not change Core transaction, Script, mempool or block validation.
+// Regtest fixture RPCs for Core 1.14.9. The optional dual spend rule lives
+// separately in pqdual.h and is called from validation.cpp.
 #ifndef DOGECOIN_PQ_REGTEST_H
 #define DOGECOIN_PQ_REGTEST_H
+
+#include "pqdual.h"
 
 #include "coins.h"
 #include "crypto/sha256.h"
@@ -199,6 +201,26 @@ static UniValue CheckInput(const JSONRPCRequest& request)
     return result;
 }
 
+static UniValue GenerateDualFixture(const JSONRPCRequest& request)
+{
+    if (!DualEnabled()) throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Dual Regtest disabled");
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error("generatedualfixture \"commitment_and_key_hash\"");
+    const std::string hex = request.params[0].get_str();
+    if (hex.size() != 104 || !IsHex(hex))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected 32-byte commitment and 20-byte key hash");
+    const auto data = ParseHex(hex);
+    const Bytes ecHash(data.begin() + 32, data.end());
+    auto script = std::make_shared<CReserveScript>();
+    script->reserveScript = DualScript(Bytes(data.begin(), data.begin() + 32), ecHash);
+    {
+        LOCK(cs_main);
+        if (chainActive.Height() != 0)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Fixture requires a fresh regtest chain");
+    }
+    return generateBlocks(script, 1, 1000000, false, 0);
+}
+
 static void Register(CRPCTable& table)
 {
     if (!Enabled()) return;
@@ -207,6 +229,10 @@ static void Register(CRPCTable& table)
         {"regtest", "checkpqinput", &CheckInput, true, {"hex"}}
     };
     for (const auto& cmd : cmds) table.appendCommand(cmd.name, &cmd);
+    if (DualEnabled()) {
+        static const CRPCCommand dual = {"regtest", "generatedualfixture", &GenerateDualFixture, false, {"data"}};
+        table.appendCommand(dual.name, &dual);
+    }
 }
 
 } // namespace pqregtest

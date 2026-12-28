@@ -1,0 +1,271 @@
+package regtest
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func wireID(t *testing.T, id string) [32]byte {
+	t.Helper()
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 32 {
+		t.Fatal("invalid transaction id")
+	}
+	slices.Reverse(raw)
+	return [32]byte(raw)
+}
+
+func ownedScript(t *testing.T, n *node, addr string) []byte {
+	t.Helper()
+	var info struct {
+		IsMine       bool
+		ScriptPubKey string
+	}
+	n.must(t, "validateaddress", &info, addr)
+	spk, err := hex.DecodeString(info.ScriptPubKey)
+	if !info.IsMine || err != nil || len(spk) != 25 {
+		t.Fatal("expected restored wallet to own a P2PKH address")
+	}
+	return spk
+}
+
+const backupName = "regtest-copy.dat"
+const testCoin = 100000000
+const migrated = fixtureAmount - 11*testCoin
+
+// A new client constructs the exact destination and a separate legacy change
+// output. The unmodified wallet signs the ordinary P2PKH input over both.
+func migrationTemplate(id [32]byte, dest, change []byte) string {
+	le := binary.LittleEndian
+	b := le.AppendUint32(nil, 2)
+	b = append(b, 1)
+	b = append(b, id[:]...)
+	b = le.AppendUint32(b, 0)
+	b = append(b, 0)
+	b = le.AppendUint32(b, 0xffffffff)
+	b = append(b, 2)
+	b = le.AppendUint64(b, uint64(migrated))
+	b = append(b, byte(len(dest)))
+	b = append(b, dest...)
+	b = le.AppendUint64(b, 10*testCoin)
+	b = append(b, byte(len(change)))
+	b = append(b, change...)
+	return hex.EncodeToString(le.AppendUint32(b, 0))
+}
+
+func signLegacy(t *testing.T, wallet *node, unsigned string) string {
+	t.Helper()
+	var result struct {
+		Complete bool
+		Hex      string
+	}
+	wallet.must(t, "signrawtransaction", &result, unsigned)
+	if !result.Complete || result.Hex == "" {
+		t.Fatal("legacy wallet could not sign the input")
+	}
+	return result.Hex
+}
+
+func checkCoin(t *testing.T, n *node, id string, index int, program []byte, coins int64) {
+	t.Helper()
+	// All fixtures here pay whole coins. Core emits a fixed decimal scale.
+	var out *struct {
+		Value        json.Number
+		ScriptPubKey struct{ Hex string }
+	}
+	n.must(t, "gettxout", &out, id, index, false)
+	if program == nil {
+		if out != nil {
+			t.Fatal("expected spent output")
+		}
+		return
+	}
+	if out == nil || out.ScriptPubKey.Hex != hex.EncodeToString(program) || out.Value.String() != fmt.Sprintf("%d.00000000", coins) {
+		t.Fatal("unexpected confirmed script or value")
+	}
+}
+
+// The stock wallet creates only disposable Regtest keys. The Go harness
+// receives addresses and signed transactions, never exported private keys.
+func TestRestoredLegacyMigration(t *testing.T) {
+	bin := os.Getenv("DOGECOIND_WALLET")
+	if bin == "" {
+		t.Skip("set DOGECOIND_WALLET to a wallet-enabled stock Regtest daemon")
+	}
+	runWalletMigration(t, bin, "")
+}
+
+func TestHistoricalEncryptedMigration(t *testing.T) {
+	old := os.Getenv("DOGECOIND_HISTORICAL")
+	if old == "" {
+		t.Skip("set DOGECOIND_HISTORICAL for the Core 1.14.6 encrypted wallet test")
+	}
+	bin := os.Getenv("DOGECOIND_WALLET")
+	if bin == "" || os.Getenv("DOGECOIND_PQ") == "" {
+		t.Fatal("historical migration requires DOGECOIND_WALLET and DOGECOIND_PQ")
+	}
+	runWalletMigration(t, bin, old)
+}
+
+// Core shuts down on encryption. Make a cold copy only after a clean exit,
+// using exclusively the temporary data directory created by startNode.
+func encryptedBackup(t *testing.T, n *node, pass string) {
+	t.Helper()
+	n.must(t, "encryptwallet", nil, pass)
+	select {
+	case err := <-n.done:
+		n.stopped = true
+		if err != nil {
+			t.Fatalf("historical wallet shutdown failed: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("historical wallet did not stop after encryption")
+	}
+	src, err := os.Open(n.walletFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(filepath.Join(n.backupDir, backupName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("cold wallet backup failed: copy=%v close=%v", err, closeErr)
+	}
+	if size == 0 {
+		t.Fatal("empty cold wallet backup")
+	}
+}
+
+func expectWalletError(t *testing.T, n *node, code int, method string, args ...any) {
+	t.Helper()
+	rpc, ok := n.call(method, nil, args...).(*rpcError)
+	if !ok || rpc.Code != code {
+		t.Fatalf("expected wallet RPC error %d for %s", code, method)
+	}
+}
+
+func runWalletMigration(t *testing.T, bin, old string) {
+	t.Helper()
+	sourceBin := bin
+	if old != "" {
+		sourceBin = old
+	}
+	original := startNode(t, sourceBin, options{wallet: true, historical: old != ""})
+	var source, change string
+	original.must(t, "getnewaddress", &source)
+	original.must(t, "getrawchangeaddress", &change)
+	if source == change {
+		t.Fatal("change must use a fresh address")
+	}
+	miner := original
+	var pass string
+	if old != "" {
+		pass = rand.Text()
+		encryptedBackup(t, original, pass)
+		// Funds arrive after the backup. Replay must discover them while locked.
+		miner = startNode(t, bin, options{})
+	}
+	var first []string
+	miner.must(t, "generatetoaddress", &first, 1, source, 1000000, 0)
+	if len(first) != 1 {
+		t.Fatal("expected one funding block")
+	}
+	var block struct{ Tx []string }
+	miner.must(t, "getblock", &block, first[0], 1)
+	if len(block.Tx) != 1 {
+		t.Fatal("expected coinbase only")
+	}
+	funding := block.Tx[0]
+	history := append(first, mineBlocks(t, miner, 18, 0)...)
+	history = append(history, mineBlocks(t, miner, 42, 1)...)
+	wallet := startNode(t, bin, options{wallet: true, restore: original})
+	sourceScript := ownedScript(t, wallet, source)
+	changeScript := ownedScript(t, wallet, change)
+	up := startNode(t, os.Getenv("DOGECOIND_PQ"), options{pq: true, dual: true})
+	transfer(t, miner, wallet, history)
+	checkCoin(t, wallet, funding, 0, sourceScript, fixtureAmount/testCoin)
+	transfer(t, wallet, up, history)
+	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
+
+	program, restore := prepareDual(t)
+	unsigned := migrationTemplate(wireID(t, funding), program, changeScript)
+	if old != "" {
+		expectWalletError(t, wallet, -13, "signrawtransaction", unsigned)
+		expectWalletError(t, wallet, -14, "walletpassphrase", rand.Text(), 60)
+		expectWalletError(t, wallet, -13, "signmessage", source, "regtest fixture")
+		wallet.must(t, "walletpassphrase", nil, pass, 120)
+		var signature string
+		var valid bool
+		wallet.must(t, "signmessage", &signature, source, "regtest fixture")
+		miner.must(t, "verifymessage", &valid, source, signature, "regtest fixture")
+		if !valid {
+			t.Fatal("legacy message proof was not preserved")
+		}
+		miner.must(t, "verifymessage", &valid, source, signature, "different fixture")
+		if valid {
+			t.Fatal("modified legacy message accepted")
+		}
+		t.Log("Core 1.14.9 restored the encrypted 1.14.6 cold backup and verified legacy message ownership")
+	}
+	signed := signLegacy(t, wallet, unsigned)
+	if old != "" {
+		wallet.must(t, "walletlock", nil)
+		expectWalletError(t, wallet, -13, "signrawtransaction", unsigned)
+	}
+	var id string
+	wallet.must(t, "sendrawtransaction", &id, signed)
+	mined := mineBlocks(t, wallet, 1, 1)
+	transfer(t, wallet, up, mined)
+	for _, n := range []*node{wallet, up} {
+		checkCoin(t, n, funding, 0, nil, 0)
+		checkCoin(t, n, id, 0, program, migrated/testCoin)
+		checkCoin(t, n, id, 1, changeScript, 10)
+	}
+	up.must(t, "invalidateblock", nil, mined[0])
+	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
+	checkCoin(t, up, id, 0, nil, 0)
+	checkCoin(t, up, id, 1, nil, 0)
+	up.must(t, "reconsiderblock", nil, mined[0])
+	awaitTip(t, up, mined[0])
+	t.Log("restored stock wallet signed the migration; rollback restored the legacy UTXO")
+
+	// Spend each side independently. Rotate the dual destination and return
+	// legacy change to a new address in the restored wallet.
+	f := restore()
+	f.outpoint = wireID(t, id)
+	f.outputValue = migrated - testCoin
+	var dualID, legacyID, next, raw string
+	if old != "" {
+		wallet.must(t, "walletpassphrase", nil, pass, 120)
+	}
+	wallet.must(t, "getnewaddress", &next)
+	nextScript := ownedScript(t, wallet, next)
+	wallet.must(t, "createrawtransaction", &raw, []map[string]any{{"txid": id, "vout": 1}}, map[string]int{next: 9})
+	up.must(t, "sendrawtransaction", &legacyID, signLegacy(t, wallet, raw))
+	if old != "" {
+		wallet.must(t, "walletlock", nil)
+	}
+	proof := f.spend(t, f.ec, "dogecoin-pq:dual:regtest:v1", migrated)
+	up.must(t, "sendrawtransaction", &dualID, hex.EncodeToString(proof))
+	transfer(t, up, wallet, mineBlocks(t, up, 1, 1))
+	for _, n := range []*node{wallet, up} {
+		checkCoin(t, n, id, 0, nil, 0)
+		checkCoin(t, n, id, 1, nil, 0)
+		checkCoin(t, n, legacyID, 0, nextScript, 9)
+		checkCoin(t, n, dualID, 0, f.destination, f.outputValue/testCoin)
+	}
+	t.Log("both nodes confirmed a new dual spend and an independent restored-wallet change spend")
+}

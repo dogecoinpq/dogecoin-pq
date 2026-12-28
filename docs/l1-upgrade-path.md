@@ -2,7 +2,7 @@
 
 This project targets Dogecoin's existing chain, DOGE balances, transaction
 history, UTXO set and AuxPoW mining. It proposes no new genesis block, token,
-bridge or swap. Today this repository is a Go reference implementation. Only
+bridge or swap. The repository includes a Go reference implementation and a Regtest Core overlay. Only
 a rule enforced by validating Dogecoin nodes can change which spends are valid.
 
 ## Deployment decision
@@ -79,6 +79,12 @@ against the node's UTXO totals across a tip replacement. It also distinguishes
 a matching stripped txid from support for the full local Tx v3 encoding.
 
 The [C++ Regtest overlay](../integration/regtest/README.md#c-signature-experiment)
-checks a local ML-DSA-44 signature against a live funding output. It keeps the
+checks a local ML-DSA-44 signature against a live funding output. With only `-pqregtest=1` it keeps the
 ordinary transaction decoder, mempool and consensus rules unchanged. Its result
 is specific to the reported tip and cannot authorize a spend.
+
+The separate [dual-signature Regtest experiment](regtest-dual-spend.md)
+adds an opt-in input rule for one legacy-serialized v2 template. It tests
+mempool admission, stock-peer relay, AuxPoW inclusion and block rejection.
+Standard policy rejects its large scriptSig. It does not implement the
+upstream opcode or activate the local Tx v3 format.
