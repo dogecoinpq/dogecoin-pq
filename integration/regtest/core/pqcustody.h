@@ -7,8 +7,12 @@
 #include "random.h"
 #include "txmempool.h"
 
-// The internal HD record is outside the 0..255 random-slot RPC namespace.
-namespace pqregtest { constexpr uint32_t HD_ROOT = 256; }
+// Internal records are outside the 0..255 random-slot RPC namespace.
+namespace pqregtest {
+constexpr uint32_t HD_ROOT = 256;
+constexpr uint32_t HD_INDEX = 257;
+constexpr size_t INDEX_BYTES = 4 + 4096 * 32;
+}
 
 // A random slot holds an EC scalar and an independent ML-DSA-44 seed.
 // The reserved HD slot holds only a 32-byte profile-2 root.
@@ -18,10 +22,12 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                                       std::vector<unsigned char>& record) const
 {
     LOCK(cs_KeyStore);
-    const int size = slot == pqregtest::HD_ROOT ? 32 : 64;
+    const bool index = slot == pqregtest::HD_INDEX;
+    const int size = index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
     if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
-        (slot == pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_ROOT ||
+        (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
+        (index && !pqregtest::MultiEnabled()) ||
+        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_INDEX ||
         (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";
@@ -34,7 +40,7 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                    label, sizeof(label), key.data(), key.size(), &len) || len != key.size())
         return false;
 
-    // Fixed encoding: 12-byte random nonce | 32- or 64-byte ciphertext | 16-byte tag.
+    // Fixed encoding: 12-byte nonce | fixed-size ciphertext | 16-byte tag.
     if (seal) {
         record.resize(size+28);
         GetStrongRandBytes(record.data(), 12);
@@ -90,15 +96,19 @@ static uint32_t Slot(const UniValue& number)
 // This is the entire DB value. Reject extra bytes and lengths controlled by
 // the file before allocating. The slot index is bound by the wrapping key.
 static const char SLOT_MARKER[] = "DPQ-SLOT-v1";
+static const char INDEX_MARKER[] = "DPQ-INDX-v1";
+static_assert(sizeof(INDEX_MARKER) == sizeof(SLOT_MARKER), "Record prefix length");
 struct SealedSlot
 {
     size_t size;
     Bytes record;
 
+    const char* Marker() const { return size == INDEX_BYTES+28 ? INDEX_MARKER : SLOT_MARKER; }
+
     template<typename Stream> void Serialize(Stream& stream) const
     {
         WalletCheck(record.size() == size);
-        stream.write(SLOT_MARKER, sizeof(SLOT_MARKER));
+        stream.write(Marker(), sizeof(SLOT_MARKER));
         stream.write(reinterpret_cast<const char*>(record.data()), record.size());
     }
 
@@ -107,7 +117,7 @@ struct SealedSlot
         char marker[sizeof(SLOT_MARKER)];
         if (stream.size() != sizeof(marker) + size) throw std::ios_base::failure("Invalid slot length");
         stream.read(marker, sizeof(marker));
-        if (memcmp(marker, SLOT_MARKER, sizeof(marker))) throw std::ios_base::failure("Invalid slot version");
+        if (memcmp(marker, Marker(), sizeof(marker))) throw std::ios_base::failure("Invalid slot version");
         record.resize(size);
         stream.read(reinterpret_cast<char*>(record.data()), record.size());
     }

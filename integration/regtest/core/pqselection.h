@@ -2,6 +2,8 @@
 #ifndef DOGECOIN_PQ_SELECTION_H
 #define DOGECOIN_PQ_SELECTION_H
 
+#include <atomic>
+
 namespace pqregtest {
 
 static void PlanCheck(bool ok, const char* reason)
@@ -21,8 +23,41 @@ struct OwnedCoin
     HDPosition path;
 };
 
-// A single process-local cache. Only public scripts and matching confirmed
-// transactions survive a call. Access and replacement require cs_wallet.
+// Only the last account's address commitments are persisted. The BDB key
+// reveals neither the account number nor a per-address lookup token.
+class IndexDB : public InputDB
+{
+    const std::string key{"pqhdindex1"};
+public:
+    bool Load(uint32_t account, CKeyingMaterial& plain)
+    {
+        if (!Present(key)) return false;
+        SealedSlot sealed{INDEX_BYTES+28, {}};
+        WalletCheck(Read(key, sealed) &&
+                    pwalletMain->CryptRegtestSlot(false, HD_INDEX, plain, sealed.record));
+        return ReadBE32(plain.data()) == account;
+    }
+
+    void Store(CKeyingMaterial& plain)
+    {
+        SealedSlot sealed{INDEX_BYTES+28, {}};
+        WalletCheck(pwalletMain->CryptRegtestSlot(true, HD_INDEX, plain, sealed.record));
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn && Write(key, sealed) && TxnCommit());
+        IncrementUpdateCounter();
+    }
+
+    void Clear()
+    {
+        if (!Present(key)) return;
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn && Erase(key) && TxnCommit());
+        IncrementUpdateCounter();
+    }
+};
+
+// Block matches live only in RAM. Re-read the active chain after restart
+// or relock. Wipe the address map on deallocation.
 struct HDHistory
 {
     struct Block
@@ -31,16 +66,43 @@ struct HDHistory
         uint64_t cumulativeBytes;
         std::vector<CTransactionRef> matches;
     };
-    CScript first;
     uint32_t account;
-    std::map<Bytes, HDPosition> scripts;
+    using Entry = std::pair<const uint256, HDPosition>;
+    std::map<uint256, HDPosition, std::less<uint256>, secure_allocator<Entry>> scripts;
     std::vector<Block> blocks;
 };
+
+// Core 1.14 has one wallet. Its timer can signal Lock() without holding
+// cs_wallet. Never take a wallet or chain lock from this callback.
+static std::shared_ptr<HDHistory>& HistoryCache()
+{
+    // Its secure_allocator must release all nodes before Core destroys
+    // the backing pool during process teardown.
+    (void)LockedPoolManager::Instance();
+    static std::shared_ptr<HDHistory> cached;
+    return cached;
+}
+
+static void DropHistory()
+{
+    std::atomic_store(&HistoryCache(), std::shared_ptr<HDHistory>());
+}
+
+static UniValue ClearIndex(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 0, "cleardualindex");
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    RequireCustody();
+    DropHistory();
+    IndexDB().Clear();
+    return UniValue(true);
+}
 
 struct AccountView
 {
     std::shared_ptr<HDHistory> history;
     unsigned int blocksRead = 0;
+    std::string source = "memory";
     std::set<std::pair<uint32_t, uint32_t>> seen;
     std::vector<OwnedCoin> coins;
     CAmount confirmed = 0, available = 0;
@@ -52,22 +114,38 @@ struct AccountView
         // Do not hold cs_main while deriving. No private material is cached.
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         const CKeyingMaterial profile = LoadProfile();
-        const CScript first = DualKey(profile, account, 0, 0).Script();
-        static std::shared_ptr<HDHistory> last;
-        if (last && last->account == account && last->first == first) {
-            history = last;
-            return;
-        }
+        static const auto connection = pwalletMain->NotifyStatusChanged.connect(
+            [](CCryptoKeyStore* wallet) { if (wallet->IsLocked()) DropHistory(); });
+        (void)connection;
+        const auto first = RecipientID(DualKey(profile, account, 0, 0).Script());
+        history = std::atomic_load(&HistoryCache());
+        if (history && history->account == account && history->scripts.count(first)) return;
+
         history = std::make_shared<HDHistory>();
-        history->first = first;
         history->account = account;
-        for (uint32_t branch = 0; branch < 2; ++branch) {
-            for (uint32_t i = 0; i < 2048; ++i) {
-                const CScript script = DualKey(profile, account, branch, i).Script();
-                WalletCheck(history->scripts.emplace(ToByteVector(script), HDPosition{branch, i}).second);
-            }
+        IndexDB db;
+        CKeyingMaterial plain;
+        const bool loaded = db.Load(account, plain);
+        source = loaded ? "wallet" : "derived";
+        if (!loaded) {
+            plain.resize(INDEX_BYTES);
+            WriteBE32(plain.data(), account);
         }
-        last = history;
+        for (uint32_t n = 0; n < 4096; ++n) {
+            const HDPosition path{n / 2048, n % 2048};
+            unsigned char* bytes = plain.data()+4+32*n;
+            uint256 id;
+            if (loaded) {
+                std::copy(bytes, bytes+32, id.begin());
+            } else {
+                id = RecipientID(DualKey(profile, account, path.branch, path.index).Script());
+                std::copy(id.begin(), id.end(), bytes);
+            }
+            WalletCheck((n != 0 || id == first) && history->scripts.emplace(id, path).second);
+        }
+        RequireCustody();
+        if (!loaded) db.Store(plain);
+        std::atomic_store(&HistoryCache(), history);
     }
 
     void Observe(const CTransaction& tx, bool inPool, InputDB& reservations)
@@ -78,7 +156,7 @@ struct AccountView
         for (unsigned int n = 0; n < tx.vout.size(); ++n) {
             const CTxOut& prev = tx.vout[n];
             if (prev.scriptPubKey.size() != 68) continue;
-            const auto it = scripts.find(ToByteVector(prev.scriptPubKey));
+            const auto it = scripts.find(RecipientID(prev.scriptPubKey));
             if (it == scripts.end()) continue;
             const HDPosition path = it->second;
             // Even a spent or pending output makes this change path unsuitable.
@@ -139,7 +217,7 @@ struct AccountView
             HDHistory::Block entry{chainActive[h]->GetBlockHash(), used, {}};
             for (const auto& tx : block.vtx) {
                 for (const auto& out : tx->vout) {
-                    if (out.scriptPubKey.size() == 68 && history->scripts.count(ToByteVector(out.scriptPubKey))) {
+                    if (out.scriptPubKey.size() == 68 && history->scripts.count(RecipientID(out.scriptPubKey))) {
                         entry.matches.push_back(tx);
                         break;
                     }
@@ -184,6 +262,7 @@ static UniValue DiscoverDualHD(const JSONRPCRequest& request)
     }
     result.pushKV("account", int64_t(account));
     result.pushKV("bestblock", view.tip.GetHex());
+    result.pushKV("index_source", view.source);
     result.pushKV("blocks_read", int64_t(view.blocksRead));
     result.pushKV("seen_paths", paths);
     result.pushKV("confirmed_koinu", view.confirmed);
@@ -209,13 +288,15 @@ public:
     }
     uint256 Revision()
     {
+        AssertLockHeld(pwalletMain->cs_wallet);
         uint256 last;
         const std::string key("pqlastplan1");
         if (Present(key)) WalletCheck(Read(key, last));
         return last;
     }
 
-    void Reserve(uint32_t account, const std::vector<OwnedCoin>& inputs, uint32_t index, const uint256& plan)
+    void Reserve(uint32_t account, const std::vector<OwnedCoin>& inputs, uint32_t index,
+                 const uint256& plan, const uint256& txid)
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
         WalletCheck(activeTxn != nullptr);
@@ -226,6 +307,7 @@ public:
         }
         if (index < 2048) WalletCheck(Write(Key(account, index), plan, false));
         WalletCheck(Write(std::make_pair(std::string("pqplan1"), plan), points, false) &&
+                    Write(std::make_pair(std::string("pqspend1"), plan), txid, false) &&
                     Write(std::string("pqlastplan1"), plan) && TxnCommit());
         IncrementUpdateCounter();
     }
@@ -243,42 +325,165 @@ public:
         }
     };
 
-    void Release(const uint256& plan)
+    struct Status
     {
-        const auto key = std::make_pair(std::string("pqplan1"), plan);
+        std::string state;
+        int depth = 0;
+        uint256 txid;
+        bool tracked = false;
         InputList list;
-        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        WalletCheck(activeTxn != nullptr);
+    };
+
+    static void CheckInputs(const CTransaction& tx, const InputList& list)
+    {
+        WalletCheck(tx.vin.size() == list.points.size());
+        for (size_t i = 0; i < tx.vin.size(); ++i)
+            WalletCheck(tx.vin[i].prevout == list.points[i]);
+    }
+
+    Status Inspect(const uint256& plan)
+    {
+        AssertLockHeld(cs_main);
+        AssertLockHeld(pwalletMain->cs_wallet);
+        AssertLockHeld(mempool.cs);
+        const auto key = std::make_pair(std::string("pqplan1"), plan);
+        const auto spend = std::make_pair(std::string("pqspend1"), plan);
+        Status result;
         PlanCheck(Present(key), "Unknown input reservation");
-        WalletCheck(Read(key, list));
-        for (const auto& point : list.points) {
+        WalletCheck(Read(key, result.list));
+        result.tracked = Present(spend);
+        if (result.tracked) WalletCheck(Read(spend, result.txid));
+
+        bool missing = false, pending = false;
+        for (const auto& point : result.list.points) {
             uint256 owner;
             CCoins coins;
             WalletCheck(Held(point, owner) && owner == plan);
-            PlanCheck(pcoinsTip->GetCoins(point.hash, coins), "Input no longer confirmed");
+            if (!pcoinsTip->GetCoins(point.hash, coins) || !coins.IsAvailable(point.n)) {
+                missing = true;
+                continue;
+            }
             mempool.pruneSpent(point.hash, coins);
-            PlanCheck(coins.IsAvailable(point.n), "Input spent or pending");
-            WalletCheck(Erase(InputKey(point)));
+            if (!coins.IsAvailable(point.n)) pending = true;
+        }
+        // Pre-upgrade records can still be released under the original
+        // rules, but have no recorded txid to justify retirement.
+        if (!missing) {
+            result.state = pending ? "blocked" : "held";
+            if (pending && result.tracked) {
+                const CTransactionRef tx = mempool.get(result.txid);
+                if (tx) {
+                    CheckInputs(*tx, result.list);
+                    result.state = "pending";
+                }
+            }
+            return result;
+        }
+        result.state = "unavailable";
+        if (!result.tracked) return result;
+
+        // Never interpret a missing UTXO as confirmation. Check the actual
+        // transaction on the active chain, even when its outputs are spent.
+        WalletCheck(chainActive.Height() <= 4096);
+        uint64_t used = 0;
+        for (int h = chainActive.Height(); h > 0; --h) {
+            CBlock block;
+            WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
+            used += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
+            WalletCheck(used <= 64 * 1024 * 1024);
+            for (const auto& tx : block.vtx) {
+                if (tx->GetHash() == result.txid) {
+                    CheckInputs(*tx, result.list);
+                    result.state = "confirmed";
+                    result.depth = chainActive.Height()-h+1;
+                    return result;
+                }
+                for (const auto& in : tx->vin) {
+                    const auto& points = result.list.points;
+                    if (std::find(points.begin(), points.end(), in.prevout) != points.end()) {
+                        result.state = "conflicted";
+                        return result;
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    void Remove(const uint256& plan, const Status& status)
+    {
+        AssertLockHeld(pwalletMain->cs_wallet);
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn != nullptr);
+        for (const auto& point : status.list.points) {
+            uint256 owner;
+            WalletCheck(Held(point, owner) && owner == plan && Erase(InputKey(point)));
         }
         // Never recycle a revealed change script or rewind the revision.
-        WalletCheck(Erase(key) && TxnCommit());
+        if (status.tracked) WalletCheck(Erase(std::make_pair(std::string("pqspend1"), plan)));
+        WalletCheck(Erase(std::make_pair(std::string("pqplan1"), plan)) && TxnCommit());
         IncrementUpdateCounter();
     }
 };
+
+static uint256 ReservationID(const UniValue& value)
+{
+    PlanCheck(value.isStr() && value.get_str().size() == 64 && IsHex(value.get_str()), "Invalid reservation ID");
+    return uint256(ParseHex(value.get_str()));
+}
+
+static UniValue Reservation(const JSONRPCRequest& request, bool retire)
+{
+    CheckHDRequest(request, retire ? 3 : 1, retire ?
+        "retiredualinputs plan_id bestblock acknowledge_deep_reorg_risk" : "getdualreservation plan_id");
+    const uint256 plan = ReservationID(request.params[0]);
+    LOCK(cs_main);
+    LOCK(pwalletMain->cs_wallet);
+    LOCK(cs_nWalletUnlockTime);
+    LOCK(mempool.cs);
+    RequireCustody();
+    WalletCheck(chainActive.Tip() != nullptr);
+    const std::string tip = chainActive.Tip()->GetBlockHash().GetHex();
+    PlanDB db;
+    const auto status = db.Inspect(plan);
+    RequireCustody();
+    // An experimental retention threshold, never a claim of finality.
+    const bool eligible = status.state == "confirmed" && status.depth >= 6;
+    if (retire) {
+        PlanCheck(eligible && request.params[1].isStr() && request.params[1].get_str() == tip &&
+                  request.params[2].isBool() && request.params[2].get_bool(),
+                  "Expected mature reservation, reviewed tip and explicit reorg acknowledgement");
+        db.Remove(plan, status);
+        return UniValue(true);
+    }
+    UniValue out(UniValue::VOBJ);
+    out.pushKV("state", status.state);
+    out.pushKV("confirmations", status.depth);
+    out.pushKV("bestblock", tip);
+    out.pushKV("can_retire", eligible);
+    if (status.tracked) out.pushKV("txid", status.txid.GetHex());
+    return out;
+}
+
+static UniValue GetReservation(const JSONRPCRequest& request) { return Reservation(request, false); }
+static UniValue RetireInputs(const JSONRPCRequest& request) { return Reservation(request, true); }
 
 static UniValue ReleaseInputs(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 2, "releasedualinputs plan_id acknowledge_signed_tx_remains_valid");
     PlanCheck(request.params[0].isStr() && request.params[1].isBool() && request.params[1].get_bool(),
               "Acknowledge that signed bytes remain valid");
-    const std::string id = request.params[0].get_str();
-    PlanCheck(id.size() == 64 && IsHex(id), "Invalid reservation ID");
+    const uint256 plan = ReservationID(request.params[0]);
     LOCK(cs_main);
     LOCK(pwalletMain->cs_wallet);
     LOCK(cs_nWalletUnlockTime);
     LOCK(mempool.cs);
     RequireCustody();
-    PlanDB().Release(uint256(ParseHex(id)));
+    PlanDB db;
+    const auto status = db.Inspect(plan);
+    PlanCheck(status.state == "held", "Input unavailable, spent or pending");
+    RequireCustody();
+    db.Remove(plan, status);
     return UniValue(true);
 }
 
@@ -410,7 +615,7 @@ struct DualPlan
     void Select(AccountView& view, uint32_t account)
     {
         for (const CTxOut& out : tx.vout)
-            PlanCheck(!view.history->scripts.count(ToByteVector(out.scriptPubKey)), "Use a different recipient account");
+            PlanCheck(!view.history->scripts.count(RecipientID(out.scriptPubKey)), "Use a different recipient account");
         const int64_t poolMB = GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE);
         WalletCheck(poolMB > 0 && uint64_t(poolMB) <= SIZE_MAX/1000000);
         rate = std::max({CWallet::minTxFee.GetFeePerK(), minRelayTxFeeRate.GetFeePerK(),
@@ -502,7 +707,7 @@ static UniValue PlanPayment(const JSONRPCRequest& request, bool sign)
     const std::string hex = EncodeHexTx(plan.tx);
     WalletCheck(hex.size()/2 <= plan.maxBytes);
     RequireCustody();
-    PlanDB().Reserve(account, plan.inputs, plan.changeIndex, id);
+    PlanDB().Reserve(account, plan.inputs, plan.changeIndex, id, plan.tx.GetHash());
     result.pushKV("signed_hex", hex);
     return result;
 }
@@ -514,6 +719,9 @@ static void RegisterSelection(CRPCTable& table)
 {
     if (!HDEnabled() || !MultiEnabled()) return;
     static const CRPCCommand commands[] = {
+        {"regtest", "getdualreservation", &GetReservation, true, {"plan_id"}},
+        {"regtest", "retiredualinputs", &RetireInputs, false, {"plan_id","bestblock","acknowledge_deep_reorg_risk"}},
+        {"regtest", "cleardualindex", &ClearIndex, false, {}},
         {"regtest", "releasedualinputs", &ReleaseInputs, false, {"plan_id","acknowledge_signed_tx_remains_valid"}},
         {"regtest", "discoverdualhd", &DiscoverDualHD, true, {"account"}},
         {"regtest", "plandualpayment", &PreviewPayment, false, {"account","recipients","max_fee_koinu"}},

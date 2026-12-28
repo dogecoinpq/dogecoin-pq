@@ -259,6 +259,34 @@ one-in/one-out by default.
   can still be broadcast and conflict with a replacement. All inputs must
   remain confirmed and unspent with no pending spend. Release affects the
   entire plan and never frees its change path.
+* `getdualreservation plan_id` checks all input owners under the wallet
+  lock and returns the current tip, state, depth and retirement eligibility.
+  Keep the plan ID when signing. It may be needed after the inputs disappear
+  from the discovery results. A new plan also records its signed transaction
+  ID in wallet metadata. This metadata and held outpoints are sensitive even
+  in an encrypted wallet.
+* `retiredualinputs plan_id bestblock true` explicitly deletes the input
+  holds and plan metadata after at least six confirmations of the exact
+  signed transaction. Copy the current tip from a fresh status check.
+  **A deeper reorg can restore those inputs without their local holds.**
+  Leave holds in place if that risk is unacceptable. Six is an experimental
+  retention threshold, not a consensus parameter. Retirement never recycles
+  change or rewinds the plan revision. No automatic expiry runs.
+
+| State | Observation |
+|---|---|
+| `held` | All inputs are available on chain with no pending spend. Explicit release is possible. |
+| `pending` | The recorded transaction spends the reserved inputs in the local mempool. |
+| `blocked` | A pending spend exists without a matching recorded transaction. |
+| `confirmed` | An active block contains the recorded transaction with the reserved inputs in order. |
+| `conflicted` | A different confirmed transaction spends a reserved input. |
+| `unavailable` | At least one input is missing without an identified spend, or a spent legacy hold lacks a recorded transaction ID. |
+
+Status follows the active chain on every call. A missing UTXO alone never
+proves confirmation. The bounded block lookup also works after all outputs
+of the spending transaction are spent. Older holds lacking a transaction ID
+remain protected, support ordinary release in the held state and cannot be
+retired by depth. A removed plan returns an unknown-reservation error.
 
 The wallet ranks candidates by actual fee, input count, then change amount.
 It considers every single coin and both fee breakpoints for pairs. For
@@ -282,21 +310,39 @@ and unsigned payment places change among the ordered recipients. Check
 identify change. Keep branch 1 private to the planner. Manually issued but
 unused scripts cannot be inferred from chain history.
 
-Signing commits input holds, the plan record and any change reservation
-in one synchronous wallet transaction before returning bytes. The older
-single-input signer respects these holds but does not create its own.
-Both balance RPCs exclude held coins from available funds. Holds survive
-restart and remain on file after confirmation so a reorg cannot silently
-free the inputs. Records can grow over time. Back up after signing or
-releasing. A stale backup, another wallet copy or an older binary may lack
-these protections. They are local wallet policy, never consensus locks.
+Signing commits input holds, the plan and transaction IDs and any change
+reservation in one synchronous wallet transaction before returning bytes.
+The older single-input signer respects holds but does not create its own.
+Both balance RPCs exclude held coins from available funds. Back up after
+signing, releasing or retiring. A stale backup, another wallet copy or an
+older binary may lack current holds. These are local wallet policies.
 
-Discovery caches one account's public scripts and matching confirmed
-transactions in memory. It drops disconnected blocks by hash and reads
-only the new suffix. `blocks_read` counts fresh block reads. Restart or
-account replacement needs a cold scan. Wallet unlock checks, UTXO state,
-local holds, coin locks and mempool state are refreshed on every call.
-The cache retains public ownership metadata in memory across wallet lock.
+#### Address index and privacy
+
+Discovery and planning maintain a single replaceable wallet index. It
+contains a four-byte account number and 4,096 ordered 32-byte recipient
+commitments. The existing authenticated wallet envelope uses a separate
+internal slot (257) and a fresh nonce for each write. The first call for
+a different account can write the index even during an unsigned preview.
+No balances or chain matches are persisted in this index.
+
+`index_source` reports `derived`, `wallet` or `memory`. Manual lock and
+timer lock drop the shared in-memory index and its matching transactions.
+In-flight references can live until their calls finish. The address map uses
+cleansing storage. This does not guarantee erasure of all transaction copies,
+database logs or older backups. After unlock or restart, the wallet checks
+the index against the HD root and scans the active chain again. Warm queries
+discard disconnected blocks by hash and read only new blocks. `blocks_read`
+counts these reads. UTXOs, holds, coin locks and pending spends are always
+refreshed. A damaged index fails closed. On an unlocked test wallet,
+`cleardualindex` discards the cached record without releasing any funds,
+changing the HD root or clearing change reservations. The next discovery
+derives a fresh index.
+
+The [scale test](scale_test.go) funds distinct addresses in stages and
+reports scan and eight-input preview timings. Compare timings on the same
+machine. The assertions check balances, fresh block reads, consistent plans,
+refusal at 1,025 confirmed outputs and recovery after disconnect.
 
 The history scan requires readable blocks and an unlocked wallet. Limits
 are height 4,096, 4,096 mempool transactions, 64 MiB combined serialized
