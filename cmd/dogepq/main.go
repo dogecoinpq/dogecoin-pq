@@ -28,6 +28,12 @@ func main() {
 		cmdMigrateCommit(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
+	case "verify-draft":
+		if len(os.Args) != 2 {
+			usage()
+			os.Exit(2)
+		}
+		must(verifyDraft(os.Stdin, os.Stdout))
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -43,7 +49,8 @@ func usage() {
 Usage:
   dogepq keygen         [-alg mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq]
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
-  dogepq bench          [-n 5]`)
+  dogepq bench          [-n 5]
+  dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)`)
 }
 
 func cmdKeyGen(args []string) {
