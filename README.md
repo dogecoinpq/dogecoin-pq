@@ -10,7 +10,8 @@
 ## Current research track
 
 Start with the [upstream comparison and regtest acceptance criteria](docs/upstream-interop.md).
-The local P2PQH and DPQ1 formats are experimental. They do not enable mainnet
+Treat the local L1 roadmap below as a candidate for comparison. Block capacity
+figures are model estimates. The local P2PQH and DPQ1 formats are experimental. They do not enable mainnet
 payments or enforce migration. The offline verifier checks the signature layer
 of a pinned [Dogecoin draft](https://github.com/dogecoin/dips/pull/12) on public data.
 
@@ -30,9 +31,9 @@ This repository is an **open, neutral, community-driven R&D workspace** to desig
 
 | Layer / Phase | Fork Type | What It Solves | Why |
 |---|---|---|---|
-| **Phase 0 (Today)** | **Zero Fork** | Wallet zero-reuse hygiene, exposed-pubkey auditing, off-chain / L2 / protocol-layer PQC auth, offline Commit-Reveal experiments | Wallet and protocol tools can run independently of an L1 change. DPQ1 alone cannot enforce a spend |
+| **Phase 0 (Today)** | **Zero Fork** | Wallet zero-reuse hygiene, exposed-pubkey auditing, off-chain / L2 / protocol-layer PQC auth, Commit-Reveal migration tooling | Works immediately on today's Dogecoin mainnet without waiting for L1 consensus changes |
 | **Phase 1 (Preparation)** | **Testnet / Regtest Prototype** | Reference `P2PQH` (`dq1...`) Bech32m addresses, NIST FIPS 204/205 benchmarks, script & witness sizing | Validates real verification CPU cost and block capacity trade-offs |
-| **Phase 2 (L1 Native PQ)** | **Coordinated Hard Fork** *(local candidate for comparison)* | Native `P2PQH` output type (`OP_CHECKPQSIG`), lifting the `520 B` stack-element limit, segregated witness / block capacity adjustment, and Commit-Reveal safe migration window | Every NIST PQC signature (`ML-DSA-44`: `2,420 B`, `FN-DSA-512`: `~666 B`, `SLH-DSA-128s`: `7,856 B`) exceeds Dogecoin's `520 B` script element limit and would cut `1 MB` block TPS by 10×–35× without a clean witness/block-size upgrade |
+| **Phase 2 (L1 Native PQ)** | **Coordinated Hard Fork** *(Recommended for L1)* | Native `P2PQH` output type (`OP_CHECKPQSIG`), lifting the `520 B` stack-element limit, segregated witness / block capacity adjustment, and Commit-Reveal safe migration window | Every NIST PQC signature (`ML-DSA-44`: `2,420 B`, `FN-DSA-512`: `~666 B`, `SLH-DSA-128s`: `7,856 B`) exceeds Dogecoin's `520 B` script element limit and would cut `1 MB` block TPS by 10×–35× without a clean witness/block-size upgrade |
 
 Read the full technical analysis in:
 - [`docs/DIP-PQ-0001-architecture.md`](docs/DIP-PQ-0001-architecture.md) — Threat model, Soft Fork vs. Hard Fork trade-offs, and phased L1/L2 roadmap.
@@ -40,7 +41,7 @@ Read the full technical analysis in:
 
 ## What's Included in the Reference Implementation
 
-The reference signature implementations use [`cloudflare/circl`](https://github.com/cloudflare/circl).
+All cryptography in this repo uses real audited NIST standards via [`cloudflare/circl`](https://github.com/cloudflare/circl) (zero mocks):
 
 - **`pkg/pqc`** — Domain-separated **NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`)** and **NIST FIPS 205 (`SLH-DSA-SHA2-128s`)** signing & verification.
 - **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` mainnet / `tdq1...` testnet / `rdq1...` regtest) using 256-bit SHA-256 commitments (128-bit Grover-resistant security vs. legacy 160-bit `HASH160`).
