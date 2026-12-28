@@ -245,3 +245,27 @@ can add missing suffix receipts. Never trust a digest obtained solely by
 inspecting a suspect copy. Keep a single writer during enrollment and
 recovery. Rolling back both directories together still requires an independent
 head or a trusted monotonic service to detect.
+
+## Reviewing the next batch after interruption
+
+Keep the original reviewed plan ID and both independent backups. First
+verify the latest journal and receipts, restore the private checkpoint
+and reconcile observations against a synced Regtest node. Check the
+signer's own history for any unpublished signatures. A checkpoint cannot
+prove that no other signature exists.
+
+For an explicit, zero-based batch index, use
+`dogepq batch-regtest -expect PLAN_ID -index INDEX`. Feed a private JSON
+object on stdin with exactly two fields. Set `checkpoint` to the complete
+updated checkpoint and `unspent` to a new Core listunspent array containing
+only the original remaining inputs. Exclude legacy change and unrelated
+coins. The command prints a single **private unsigned** batch for manual
+review. Do not import this output into the redacted status viewer.
+
+All earlier batches must be confirmed. The selected and later batches
+must have available inputs and no tracked signatures. The tool rebuilds
+the remaining batches and checks the full original plan digest, including
+input amounts and ordering. It stops on a conflict, reorg, missing coin,
+unexpected coin or changed plan. It neither contacts Core nor signs,
+reserves inputs or broadcasts. Recheck state before any separate signing
+decision. Never treat this preview as permission to repeat a payment.

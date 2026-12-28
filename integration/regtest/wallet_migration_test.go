@@ -302,7 +302,7 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		}
 		sequence++
 		report := cli.checkpoint(t, journalKey, raw, plan.Digest, journalDir, anchorDir, exportDir, sequence)
-		if report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
+		if len(report.Batches) != 1 || report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
 			t.Fatal("checkpoint mismatch")
 		}
 		status := report.Batches[0].State

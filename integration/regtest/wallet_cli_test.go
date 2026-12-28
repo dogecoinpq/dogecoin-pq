@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,8 +123,7 @@ func (cli walletCLI) checkpoint(t *testing.T, key, raw []byte, plan, dir, anchor
 		t.Fatal("restored head changed")
 	}
 	if !reopened.Anchored || reopened.InspectedOnly || reopened.Count != seq || reopened.Report == nil ||
-		len(report.Batches) != 1 || len(saved.Report.Batches) != 1 || len(reopened.Report.Batches) != 1 ||
-		saved.Report.Batches[0] != report.Batches[0] || reopened.Report.Batches[0] != report.Batches[0] ||
+		len(report.Batches) == 0 || !slices.Equal(saved.Report.Batches, report.Batches) || !slices.Equal(reopened.Report.Batches, report.Batches) ||
 		saved.Report.AllConfirmed != report.AllConfirmed || reopened.Report.AllConfirmed != report.AllConfirmed {
 		t.Fatal("disagreeing cross-process reports")
 	}
