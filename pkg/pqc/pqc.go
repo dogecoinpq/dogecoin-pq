@@ -1,9 +1,11 @@
 // Package pqc provides unified, domain-separated NIST Post-Quantum Cryptography
-// (FIPS 204 ML-DSA and FIPS 205 SLH-DSA) primitives for Dogecoin post-quantum research.
+// (FIPS 204 ML-DSA, FIPS 205 SLH-DSA) and Hybrid (secp256k1 + ML-DSA-44)
+// primitives for Dogecoin post-quantum research.
 package pqc
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +13,8 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/slhdsa"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 // AlgorithmID identifies a post-quantum signature algorithm in P2PQH addresses
@@ -32,11 +36,28 @@ const (
 
 	// AlgFNDSA512 is reserved for NIST FIPS 206 FN-DSA-512 (Falcon-512) once standardized.
 	AlgFNDSA512 AlgorithmID = 0x04
+
+	// AlgHybridSecp256k1MLDSA44 combines classical secp256k1 ECDSA (compressed 33B pubkey,
+	// canonical low-S compact 64B R||S signature) with NIST FIPS 204 ML-DSA-44.
+	// Recommended transition default: never weaker than legacy ECDSA while quantum-safe today.
+	AlgHybridSecp256k1MLDSA44 AlgorithmID = 0x11
 )
 
-// DefaultContext is the domain-separation context string passed to FIPS 204 / FIPS 205
-// signing and verification to prevent cross-protocol signature replay.
-const DefaultContext = "dogecoin-pq:v1"
+const (
+	// DefaultContext is the domain-separation context string passed to FIPS 204 / FIPS 205
+	// and Hybrid signing/verification to prevent cross-protocol signature replay.
+	DefaultContext = "dogecoin-pq:v1"
+
+	// HybridECDSADomain domain-separates the secp256k1 ECDSA prehash inside AlgHybridSecp256k1MLDSA44.
+	HybridECDSADomain = "dogecoin-pq:hybrid-ecdsa:v1"
+
+	secp256k1PubKeySize  = 33
+	secp256k1PrivKeySize = 32
+	secp256k1SigSize     = 64
+	slhdsa128sPubSize    = 32
+	slhdsa128sPrivSize   = 64
+	slhdsa128sSigSize    = 7856
+)
 
 var (
 	ErrUnsupportedAlgorithm = errors.New("pqc: unsupported algorithm")
@@ -55,6 +76,7 @@ type Spec struct {
 	PubKeyBytes   int         `json:"pubkey_bytes"`
 	PrivKeyBytes  int         `json:"privkey_bytes"`
 	SigBytes      int         `json:"sig_bytes"`
+	SigOpsWeight  int         `json:"sigops_weight"`
 }
 
 // KeyPair holds raw serialized public and private keys for a given AlgorithmID.
@@ -66,12 +88,19 @@ type KeyPair struct {
 
 // Supported returns all implemented algorithms in recommended order.
 func Supported() []AlgorithmID {
-	return []AlgorithmID{AlgMLDSA44, AlgMLDSA65, AlgSLHDSASHA2128s}
+	return []AlgorithmID{
+		AlgHybridSecp256k1MLDSA44,
+		AlgMLDSA44,
+		AlgMLDSA65,
+		AlgSLHDSASHA2128s,
+	}
 }
 
 // ParseAlgorithm parses a human-readable algorithm name (case-insensitive).
 func ParseAlgorithm(name string) (AlgorithmID, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "hybrid-mldsa44", "hybrid", "secp256k1+mldsa44", "secp256k1-mldsa44":
+		return AlgHybridSecp256k1MLDSA44, nil
 	case "mldsa44", "ml-dsa-44", "dilithium2":
 		return AlgMLDSA44, nil
 	case "mldsa65", "ml-dsa-65", "dilithium3":
@@ -79,13 +108,25 @@ func ParseAlgorithm(name string) (AlgorithmID, error) {
 	case "slhdsa128s", "slh-dsa-128s", "slh-dsa-sha2-128s", "sphincs+":
 		return AlgSLHDSASHA2128s, nil
 	default:
-		return 0, fmt.Errorf("%w: %q (supported: mldsa44, mldsa65, slhdsa128s)", ErrUnsupportedAlgorithm, name)
+		return 0, fmt.Errorf("%w: %q (supported: hybrid-mldsa44, mldsa44, mldsa65, slhdsa128s)", ErrUnsupportedAlgorithm, name)
 	}
 }
 
 // SpecOf returns the static specification of an implemented algorithm.
 func SpecOf(alg AlgorithmID) (Spec, error) {
 	switch alg {
+	case AlgHybridSecp256k1MLDSA44:
+		return Spec{
+			ID:            AlgHybridSecp256k1MLDSA44,
+			Name:          "Hybrid-secp256k1+ML-DSA-44",
+			Standard:      "ECDSA + FIPS 204",
+			SecurityBasis: "secp256k1 ECDLP AND Module-LWE Lattice",
+			NISTLevel:     2,
+			PubKeyBytes:   secp256k1PubKeySize + mldsa44.PublicKeySize,
+			PrivKeyBytes:  secp256k1PrivKeySize + mldsa44.PrivateKeySize,
+			SigBytes:      secp256k1SigSize + mldsa44.SignatureSize,
+			SigOpsWeight:  2,
+		}, nil
 	case AlgMLDSA44:
 		return Spec{
 			ID:            AlgMLDSA44,
@@ -96,6 +137,7 @@ func SpecOf(alg AlgorithmID) (Spec, error) {
 			PubKeyBytes:   mldsa44.PublicKeySize,
 			PrivKeyBytes:  mldsa44.PrivateKeySize,
 			SigBytes:      mldsa44.SignatureSize,
+			SigOpsWeight:  1,
 		}, nil
 	case AlgMLDSA65:
 		return Spec{
@@ -107,6 +149,7 @@ func SpecOf(alg AlgorithmID) (Spec, error) {
 			PubKeyBytes:   mldsa65.PublicKeySize,
 			PrivKeyBytes:  mldsa65.PrivateKeySize,
 			SigBytes:      mldsa65.SignatureSize,
+			SigOpsWeight:  2,
 		}, nil
 	case AlgSLHDSASHA2128s:
 		return Spec{
@@ -115,9 +158,10 @@ func SpecOf(alg AlgorithmID) (Spec, error) {
 			Standard:      "NIST FIPS 205",
 			SecurityBasis: "Stateless Hash-Based (SHA-256)",
 			NISTLevel:     1,
-			PubKeyBytes:   32,
-			PrivKeyBytes:  64,
-			SigBytes:      7856,
+			PubKeyBytes:   slhdsa128sPubSize,
+			PrivKeyBytes:  slhdsa128sPrivSize,
+			SigBytes:      slhdsa128sSigSize,
+			SigOpsWeight:  3,
 		}, nil
 	default:
 		return Spec{}, fmt.Errorf("%w: 0x%02x", ErrUnsupportedAlgorithm, byte(alg))
@@ -127,6 +171,35 @@ func SpecOf(alg AlgorithmID) (Spec, error) {
 // GenerateKey generates a fresh cryptographically secure keypair for alg.
 func GenerateKey(alg AlgorithmID) (*KeyPair, error) {
 	switch alg {
+	case AlgHybridSecp256k1MLDSA44:
+		ecSK, err := secp256k1.GeneratePrivateKeyFromRand(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		pqPK, pqSK, err := mldsa44.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		pqPub, err := pqPK.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		pqPriv, err := pqSK.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		ecPub := ecSK.PubKey().SerializeCompressed()
+		ecPriv := ecSK.Serialize()
+
+		pub := make([]byte, 0, secp256k1PubKeySize+len(pqPub))
+		pub = append(pub, ecPub...)
+		pub = append(pub, pqPub...)
+
+		priv := make([]byte, 0, secp256k1PrivKeySize+len(pqPriv))
+		priv = append(priv, ecPriv...)
+		priv = append(priv, pqPriv...)
+		return &KeyPair{Algorithm: alg, PublicKey: pub, PrivateKey: priv}, nil
+
 	case AlgMLDSA44:
 		pk, sk, err := mldsa44.GenerateKey(rand.Reader)
 		if err != nil {
@@ -187,6 +260,17 @@ func resolveContext(ctx []byte) ([]byte, error) {
 	return ctx, nil
 }
 
+func hybridECDSADigest(ctx, msg []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(HybridECDSADomain))
+	h.Write([]byte{0x00, byte(len(ctx))})
+	h.Write(ctx)
+	h.Write(msg)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // Sign produces a domain-separated post-quantum signature over msg using privKey.
 // If ctx is empty, DefaultContext is used.
 func Sign(alg AlgorithmID, privKey, msg, ctx []byte) ([]byte, error) {
@@ -195,6 +279,35 @@ func Sign(alg AlgorithmID, privKey, msg, ctx []byte) ([]byte, error) {
 		return nil, err
 	}
 	switch alg {
+	case AlgHybridSecp256k1MLDSA44:
+		if len(privKey) != secp256k1PrivKeySize+mldsa44.PrivateKeySize {
+			return nil, fmt.Errorf("%w: hybrid privkey len %d, want %d", ErrInvalidKeySize, len(privKey), secp256k1PrivKeySize+mldsa44.PrivateKeySize)
+		}
+		var scalar secp256k1.ModNScalar
+		if overflow := scalar.SetByteSlice(privKey[:secp256k1PrivKeySize]); overflow || scalar.IsZero() {
+			return nil, fmt.Errorf("%w: invalid secp256k1 scalar", ErrInvalidKeySize)
+		}
+		ecSK := secp256k1.NewPrivateKey(&scalar)
+		var pqSK mldsa44.PrivateKey
+		if err := pqSK.UnmarshalBinary(privKey[secp256k1PrivKeySize:]); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidKeySize, err)
+		}
+
+		digest := hybridECDSADigest(c, msg)
+		ecSig := ecdsa.Sign(ecSK, digest[:]) // RFC 6979 deterministic, canonical low-S
+		r := ecSig.R()
+		s := ecSig.S()
+
+		sig := make([]byte, secp256k1SigSize+mldsa44.SignatureSize)
+		rBytes := r.Bytes()
+		sBytes := s.Bytes()
+		copy(sig[0:32], rBytes[:])
+		copy(sig[32:64], sBytes[:])
+		if err := mldsa44.SignTo(&pqSK, msg, c, false, sig[secp256k1SigSize:]); err != nil {
+			return nil, err
+		}
+		return sig, nil
+
 	case AlgMLDSA44:
 		var sk mldsa44.PrivateKey
 		if err := sk.UnmarshalBinary(privKey); err != nil {
@@ -237,6 +350,38 @@ func Verify(alg AlgorithmID, pubKey, msg, sig, ctx []byte) (bool, error) {
 		return false, err
 	}
 	switch alg {
+	case AlgHybridSecp256k1MLDSA44:
+		if len(pubKey) != secp256k1PubKeySize+mldsa44.PublicKeySize {
+			return false, fmt.Errorf("%w: hybrid pubkey len %d, want %d", ErrInvalidKeySize, len(pubKey), secp256k1PubKeySize+mldsa44.PublicKeySize)
+		}
+		ecPubBytes := pubKey[:secp256k1PubKeySize]
+		if ecPubBytes[0] != 0x02 && ecPubBytes[0] != 0x03 {
+			return false, fmt.Errorf("%w: secp256k1 pubkey must be 33-byte compressed", ErrInvalidKeySize)
+		}
+		ecPK, err := secp256k1.ParsePubKey(ecPubBytes)
+		if err != nil {
+			return false, fmt.Errorf("%w: %v", ErrInvalidKeySize, err)
+		}
+		var pqPK mldsa44.PublicKey
+		if err := pqPK.UnmarshalBinary(pubKey[secp256k1PubKeySize:]); err != nil {
+			return false, fmt.Errorf("%w: %v", ErrInvalidKeySize, err)
+		}
+		if len(sig) != secp256k1SigSize+mldsa44.SignatureSize {
+			return false, nil
+		}
+		var r, s secp256k1.ModNScalar
+		if r.SetByteSlice(sig[0:32]) || s.SetByteSlice(sig[32:64]) {
+			return false, nil
+		}
+		if r.IsZero() || s.IsZero() || s.IsOverHalfOrder() {
+			// Enforce canonical low-S to prevent ECDSA signature malleability.
+			return false, nil
+		}
+		digest := hybridECDSADigest(c, msg)
+		ecOK := ecdsa.NewSignature(&r, &s).Verify(digest[:], ecPK)
+		pqOK := mldsa44.Verify(&pqPK, msg, c, sig[secp256k1SigSize:])
+		return ecOK && pqOK, nil
+
 	case AlgMLDSA44:
 		var pk mldsa44.PublicKey
 		if err := pk.UnmarshalBinary(pubKey); err != nil {
@@ -261,6 +406,9 @@ func Verify(alg AlgorithmID, pubKey, msg, sig, ctx []byte) (bool, error) {
 		pk := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
 		if err := pk.UnmarshalBinary(pubKey); err != nil {
 			return false, fmt.Errorf("%w: %v", ErrInvalidKeySize, err)
+		}
+		if len(sig) != slhdsa128sSigSize {
+			return false, nil
 		}
 		return slhdsa.Verify(&pk, slhdsa.NewMessage(msg), sig, c), nil
 

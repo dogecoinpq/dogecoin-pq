@@ -2,7 +2,10 @@ module github.com/dogecoinpq/dogecoin-pq
 
 go 1.25.0
 
-require github.com/cloudflare/circl v1.6.5
+require (
+	github.com/cloudflare/circl v1.6.5
+	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
+)
 
 require (
 	golang.org/x/crypto v0.54.0 // indirect

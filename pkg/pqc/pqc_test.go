@@ -2,7 +2,10 @@ package pqc
 
 import (
 	"bytes"
+	"errors"
 	"testing"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 func TestRoundTripAllAlgorithms(t *testing.T) {
@@ -58,12 +61,81 @@ func TestRoundTripAllAlgorithms(t *testing.T) {
 			if err != nil || ok {
 				t.Fatalf("Verify tampered sig = (%v, %v), want (false, nil)", ok, err)
 			}
+
+			// Truncated signature must fail cleanly
+			ok, err = Verify(alg, kp.PublicKey, msg, sig[:len(sig)-1], ctx)
+			if err != nil || ok {
+				t.Fatalf("Verify truncated sig = (%v, %v), want (false, nil)", ok, err)
+			}
 		})
+	}
+}
+
+func TestHybridSingleComponentTamperAndHighS(t *testing.T) {
+	msg := []byte("dogecoin-pq hybrid composite signature test")
+	ctx := []byte("dogecoin-pq:tx:v3:mainnet")
+
+	kp, err := GenerateKey(AlgHybridSecp256k1MLDSA44)
+	if err != nil {
+		t.Fatalf("GenerateKey hybrid: %v", err)
+	}
+	sig, err := Sign(AlgHybridSecp256k1MLDSA44, kp.PrivateKey, msg, ctx)
+	if err != nil {
+		t.Fatalf("Sign hybrid: %v", err)
+	}
+
+	// 1. Tamper ONLY secp256k1 R component (ML-DSA-44 remains valid) -> must fail
+	tamperEC := bytes.Clone(sig)
+	tamperEC[10] ^= 0x01
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, kp.PublicKey, msg, tamperEC, ctx); err != nil || ok {
+		t.Fatalf("Verify tampered ECDSA component = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// 2. Tamper ONLY ML-DSA-44 component (secp256k1 remains valid) -> must fail
+	tamperPQ := bytes.Clone(sig)
+	tamperPQ[secp256k1SigSize+100] ^= 0x01
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, kp.PublicKey, msg, tamperPQ, ctx); err != nil || ok {
+		t.Fatalf("Verify tampered ML-DSA component = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// 3. Malleate valid low-S into high-S (N - s) -> must be rejected
+	highSSig := bytes.Clone(sig)
+	var s secp256k1.ModNScalar
+	if overflow := s.SetByteSlice(highSSig[32:64]); overflow {
+		t.Fatal("unexpected scalar overflow")
+	}
+	s.Negate()
+	if !s.IsOverHalfOrder() {
+		t.Fatal("expected negated low-S to be over half order")
+	}
+	negBytes := s.Bytes()
+	copy(highSSig[32:64], negBytes[:])
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, kp.PublicKey, msg, highSSig, ctx); err != nil || ok {
+		t.Fatalf("Verify high-S ECDSA signature = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// 4. Reject zero secp256k1 private scalar
+	zeroPriv := bytes.Clone(kp.PrivateKey)
+	for i := 0; i < secp256k1PrivKeySize; i++ {
+		zeroPriv[i] = 0
+	}
+	if _, err := Sign(AlgHybridSecp256k1MLDSA44, zeroPriv, msg, ctx); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Sign zero scalar err = %v, want ErrInvalidKeySize", err)
+	}
+
+	// 5. Reject non-compressed secp256k1 pubkey prefix (0x04)
+	badPub := bytes.Clone(kp.PublicKey)
+	badPub[0] = 0x04
+	if _, err := Verify(AlgHybridSecp256k1MLDSA44, badPub, msg, sig, ctx); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Verify bad pubkey prefix err = %v, want ErrInvalidKeySize", err)
 	}
 }
 
 func TestParseAlgorithm(t *testing.T) {
 	cases := map[string]AlgorithmID{
+		"hybrid-mldsa44":    AlgHybridSecp256k1MLDSA44,
+		"HYBRID":            AlgHybridSecp256k1MLDSA44,
+		"secp256k1+mldsa44": AlgHybridSecp256k1MLDSA44,
 		"mldsa44":           AlgMLDSA44,
 		"ML-DSA-44":         AlgMLDSA44,
 		"mldsa65":           AlgMLDSA65,
