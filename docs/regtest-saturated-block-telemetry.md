@@ -21,7 +21,25 @@
 
 ---
 
-## 2. Running Locally or in CI
+## 2. Initial Measured Baseline (Linux CI `CI/core-pq-interop`)
+
+Single-run loopback baseline captured inside `CI/core-pq-interop` (`debian:13-slim`, Dogecoin Core `1.14.9` + `OpenSSL 3.5+`, `TestDualSaturatedBlockTelemetry`):
+
+| Metric | Measured Value |
+|---|---|
+| Batch size / total spend wire bytes | 200 dual (`ECDSA + ML-DSA-44`) txs / `798,512 B` (~3,992 B/tx) |
+| Go keygen (400 EC + 400 ML-DSA-44 keys) / signing (200 txs) | `508 ms` / `684 ms` |
+| Core `1.14.9` `AcceptToMemoryPool` (200 dual txs) | `560 ms` (**357.4 tx/s**, ~2.8 ms/tx incl. RPC overhead) |
+| Mined AuxPoW blocks (default `750 KB` template ceiling) | **2 blocks**: Block 1 = **187 txs (`747,034 B`)**, Block 2 = **13 txs (`52,340 B`)** |
+| AuxPoW mining time (both blocks) | `465 ms` |
+| 2-hop P2P block propagation + `ConnectBlock` (`enforcerA → stockRelay → enforcerB`) | `1 ms` |
+| On-disk block storage growth (`size_on_disk` on `enforcerB`) | `+814,072 B` (`41,529 B` → `855,601 B`) |
+| UTXO set serialized bytes (`gettxoutsetinfo` on `enforcerB`) | `17,884 B` → `25,203 B` (`+7,319 B`) |
+| Full 200-tx reorg (`invalidateblock` + `reconsiderblock` on `enforcerB`) | `474 ms` (all UTXOs verified consistent) |
+
+---
+
+## 3. Running Locally or in CI
 
 Runs automatically inside Linux `CI/core-pq-interop`:
 
