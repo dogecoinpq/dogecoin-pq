@@ -200,7 +200,7 @@ func bech32mEncode(hrp string, data []byte) (string, error) {
 }
 
 func bech32mDecode(s string) (string, []byte, error) {
-	if len(s) < 8 || len(s) > 128 {
+	if len(s) < 8 || len(s) > 90 {
 		return "", nil, ErrInvalidAddress
 	}
 	var hasLower, hasUpper bool

@@ -1,6 +1,6 @@
 // Command dogepq is the reference CLI for Dogecoin Post-Quantum Cryptography
-// key generation, P2PQH Bech32m addresses, Commit-Reveal migration commitments,
-// and Dogecoin block capacity benchmarks.
+// key generation, P2PQH Bech32m addresses, Commit-Reveal migration commitments
+// and reveals, and Dogecoin block capacity benchmarks.
 package main
 
 import (
@@ -24,8 +24,12 @@ func main() {
 	switch os.Args[1] {
 	case "keygen":
 		cmdKeyGen(os.Args[2:])
+	case "decode-addr":
+		cmdDecodeAddr(os.Args[2:])
 	case "migrate-commit":
 		cmdMigrateCommit(os.Args[2:])
+	case "migrate-verify":
+		cmdMigrateVerify(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
 	case "help", "-h", "--help":
@@ -41,14 +45,16 @@ func usage() {
 	fmt.Println(`dogepq — Dogecoin Post-Quantum Reference CLI
 
 Usage:
-  dogepq keygen         [-alg mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq]
+  dogepq keygen         [-alg hybrid-mldsa44|mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq] [-show-private]
+  dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
+  dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
   dogepq bench          [-n 5]`)
 }
 
 func cmdKeyGen(args []string) {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
-	algName := fs.String("alg", "mldsa44", "PQC algorithm: mldsa44, mldsa65, slhdsa128s")
+	algName := fs.String("alg", "hybrid-mldsa44", "PQC algorithm: hybrid-mldsa44, mldsa44, mldsa65, slhdsa128s")
 	netStr := fs.String("net", "dq", "Network HRP: dq (mainnet), tdq (testnet), rdq (regtest)")
 	showPriv := fs.Bool("show-private", false, "Print raw hex private key (unsafe on shared terminals)")
 	_ = fs.Parse(args)
@@ -64,6 +70,7 @@ func cmdKeyGen(args []string) {
 
 	out := map[string]any{
 		"algorithm":    spec.Name,
+		"alg_id":       fmt.Sprintf("0x%02x", byte(alg)),
 		"standard":     spec.Standard,
 		"nist_level":   spec.NISTLevel,
 		"p2pqh_addr":   addr,
@@ -74,14 +81,33 @@ func cmdKeyGen(args []string) {
 	if *showPriv {
 		out["privkey_hex"] = hex.EncodeToString(kp.PrivateKey)
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	must(enc.Encode(out))
+	writeJSON(out)
+}
+
+func cmdDecodeAddr(args []string) {
+	fs := flag.NewFlagSet("decode-addr", flag.ExitOnError)
+	addr := fs.String("addr", "", "Bech32m P2PQH address (dq1.../tdq1.../rdq1...)")
+	_ = fs.Parse(args)
+	if *addr == "" {
+		fs.Usage()
+		os.Exit(2)
+	}
+	dec, err := address.DecodeP2PQH(*addr)
+	must(err)
+	spec, err := pqc.SpecOf(dec.Algorithm)
+	must(err)
+	writeJSON(map[string]any{
+		"network":         dec.Network,
+		"version":         dec.Version,
+		"alg_id":          fmt.Sprintf("0x%02x", byte(dec.Algorithm)),
+		"algorithm":       spec.Name,
+		"pubkey_hash_hex": hex.EncodeToString(dec.PubKeyHash[:]),
+	})
 }
 
 func cmdMigrateCommit(args []string) {
 	fs := flag.NewFlagSet("migrate-commit", flag.ExitOnError)
-	legacy := fs.String("legacy", "", "Legacy Dogecoin P2PKH address (D...)")
+	legacy := fs.String("legacy", "", "Legacy Dogecoin Base58Check address (D...)")
 	dest := fs.String("dest", "", "Destination P2PQH address (dq1...)")
 	txid := fs.String("txid", "", "Legacy UTXO txid (64 hex chars)")
 	vout := fs.Uint("vout", 0, "Legacy UTXO vout index")
@@ -102,16 +128,36 @@ func cmdMigrateCommit(args []string) {
 	commit, err := migration.BuildCommitment(intent)
 	must(err)
 
-	out := map[string]any{
+	writeJSON(map[string]any{
 		"phase":              "1_commit_before_revealing_legacy_pubkey",
 		"min_confirmations":  migration.MinCommitConfirmations,
 		"commit_hash_hex":    commit.HashHex,
 		"op_return_hex":      commit.OpReturnHex,
 		"keep_secret_intent": intent,
+	})
+}
+
+func cmdMigrateVerify(args []string) {
+	fs := flag.NewFlagSet("migrate-verify", flag.ExitOnError)
+	commitHash := fs.String("commit-hash", "", "Confirmed Phase-1 commit_hash_hex (64 hex chars)")
+	proofFile := fs.String("proof-file", "", "Path to JSON-encoded RevealProof file")
+	_ = fs.Parse(args)
+	if *commitHash == "" || *proofFile == "" {
+		fs.Usage()
+		os.Exit(2)
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	must(enc.Encode(out))
+	raw, err := os.ReadFile(*proofFile)
+	must(err)
+	var proof migration.RevealProof
+	must(json.Unmarshal(raw, &proof))
+	must(migration.VerifyReveal(*commitHash, &proof))
+	writeJSON(map[string]any{
+		"status":        "valid",
+		"legacy_addr":   proof.Intent.LegacyAddress,
+		"dest_pq_addr":  proof.Intent.DestPQAddress,
+		"commit_height": proof.CommitHeight,
+		"reveal_height": proof.RevealHeight,
+	})
 }
 
 func cmdBench(args []string) {
@@ -121,14 +167,22 @@ func cmdBench(args []string) {
 
 	rows, err := bench.Run(*n)
 	must(err)
-	fmt.Printf("%-20s %-18s %7s %7s %8s %9s %7s %8s %8s %8s\n",
-		"Algorithm", "Standard", "Pub(B)", "Sig(B)", "Tx(B)", "Tx/1MB", "TPS", "KG(ms)", "Sign(ms)", "Ver(ms)")
-	fmt.Println("-----------------------------------------------------------------------------------------------------------------")
+	fmt.Printf("%-26s %-18s %6s %6s %7s %8s %7s %8s %7s %7s %7s %7s\n",
+		"Algorithm", "Standard", "Pub(B)", "Sig(B)", "Tx(B)", "Tx/1MB", "1MB-TPS", "Tx/8MB*", "8MB-TPS", "KG(ms)", "Sgn(ms)", "Ver(ms)")
+	fmt.Println("----------------------------------------------------------------------------------------------------------------------------------")
 	for _, r := range rows {
-		fmt.Printf("%-20s %-18s %7d %7d %8d %9d %7.2f %8.2f %8.2f %8.2f\n",
+		fmt.Printf("%-26s %-18s %6d %6d %7d %8d %7.2f %8d %7.2f %7.2f %7.2f %7.2f\n",
 			r.Name, r.Standard, r.PubKeyBytes, r.SigBytes, r.EstTxBytes,
-			r.Legacy1MBTxBlock, r.Legacy1MBTPS, r.KeyGenMs, r.SignMs, r.VerifyMs)
+			r.Legacy1MBTxBlock, r.Legacy1MBTPS, r.PQWeight8MBTxBlock, r.PQWeight8MBTPS,
+			r.KeyGenMs, r.SignMs, r.VerifyMs)
 	}
+	fmt.Println("\n* 8MB PQ-Weight = DIP-PQ-0003 budget (8,000,000 WU & 4,000 PQ SigOps/block, 60s block interval)")
+}
+
+func writeJSON(v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	must(enc.Encode(v))
 }
 
 func must(err error) {
