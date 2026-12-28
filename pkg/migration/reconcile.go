@@ -86,7 +86,7 @@ func ReconcileRegtest(r io.Reader, expected string) (*Report, error) {
 		} else if !matchesSignedBatch(b, o.SignedHex, o.TxID) {
 			return nil, ErrCheckpoint
 		}
-		if (pool && depth != 0) || ((depth > 0 || pool) && available != 0) {
+		if (depth < 0 && available == len(b.Inputs)) || (pool && depth != 0) || ((depth > 0 || pool) && available != 0) {
 			return nil, ErrCheckpoint
 		}
 		row := BatchStatus{Index: i, LostConfirmation: *o.WasConfirmed && depth <= 0}
@@ -180,7 +180,11 @@ func verifyLegacyInput(unsigned []byte, offset int, prev, script []byte) bool {
 		return false
 	}
 	sig, err := ecdsa.ParseDERSignature(script[1:n])
-	if err != nil || !bytes.Equal(sig.Serialize(), script[1:n]) {
+	if err != nil {
+		return false
+	}
+	s := sig.S()
+	if s.IsOverHalfOrder() || !bytes.Equal(sig.Serialize(), script[1:n]) {
 		return false
 	}
 	preimage := append(bytes.Clone(unsigned[:offset]), byte(len(prev)))
