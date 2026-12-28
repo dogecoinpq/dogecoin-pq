@@ -1,6 +1,7 @@
 """Independently check public P2PQH commitments and Bech32m encodings."""
 
 import argparse
+import base64
 import hashlib
 import hmac
 import struct
@@ -84,10 +85,33 @@ def check_generation(oracle, hd):
         print("OpenSSL public key matches", case["name"])
 
 
+def check_message(oracle):
+    case = json.loads((VECTORS / "message_v1.json").read_text())
+    proof = base64.b64decode(case["proof_base64"], validate=True)
+    if len(proof) != 6 + 1312 + 2420 or proof[:6] != b"DPQM\x01\x01":
+        raise ValueError("unexpected ML-DSA-44 proof layout")
+    key = proof[6:6 + 1312]
+    commitment = hashlib.sha256(b"dogecoin-pq:p2pqh:v1\0\x01" + key).digest()
+    if case["network"] != "rdq" or decode(case["address"]) != ("rdq", 1, commitment):
+        raise ValueError("message address")
+    msg = bytes.fromhex(case["message_hex"])
+    framed = (b"dogecoin-pq:message:v1\0\x03rdq\0\x01" + commitment
+              + struct.pack(">I", len(msg)) + msg)
+    if framed != bytes.fromhex(case["transcript_hex"]):
+        raise ValueError("message transcript")
+    if oracle:
+        for data, expected in [(framed, 0), (framed[:-1] + bytes([framed[-1] ^ 1]), 1)]:
+            result = subprocess.run([oracle.resolve(), "--verify-message"], input=proof[6:] + data)
+            if result.returncode != expected:
+                raise ValueError("OpenSSL message verification mismatch")
+        print("OpenSSL verified the ML-DSA-44 message and rejected a modified message")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--openssl-oracle", type=Path)
     args = parser.parse_args()
+    check_message(args.openssl_oracle)
     public = json.loads((VECTORS / "p2pqh_v1.json").read_text())
     hd = json.loads((VECTORS / "hd_pq_v1.json").read_text())
     derived = hd["derived_addresses"]

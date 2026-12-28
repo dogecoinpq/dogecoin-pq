@@ -55,9 +55,10 @@ Signature adapters use [CIRCL](https://github.com/cloudflare/circl) and [Decred 
 - **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` / `tdq1...` / `rdq1...`).
 - **`pkg/migration`** — Two-phase **Commit-Reveal** proof generator/verifier with strict Dogecoin Base58Check + network-match validation and constant-time digest checks.
 - **`pkg/hd` and `pkg/recovery`** — [Experimental derivation and encrypted account recovery](docs/DIP-PQ-0005-wallet-derivation-and-recovery.md) for synthetic funds.
+- **`pkg/message`** — [Detached address-bound message proofs](docs/DIP-PQ-0007-message-proofs.md) and offline `sign-message` / `verify-message` commands. A proof reveals the full public key.
 - **`pkg/bench`** — Live keygen/sign/verify benchmark comparing legacy `1 MB` vs. `DIP-PQ-0003` `8 MB` PQ-weight blocks.
-- **`vectors/`** — Deterministic, language-neutral JSON test vectors (`p2pqh_v1.json`, `migration_v1.json`) for C++ (`Dogecoin Core` / `libdogecoin`), Rust, TypeScript, and Python implementers.
-- **`cmd/dogepq`** — Runnable CLI (`keygen`, `decode-addr`, `migrate-commit`, `migrate-verify`, `verify-draft`, `bench`).
+- **`vectors/`** — Deterministic, language-neutral JSON test vectors (`p2pqh_v1.json`, `migration_v1.json`, `message_v1.json`) for C++ (`Dogecoin Core` / `libdogecoin`), Rust, TypeScript, and Python implementers.
+- **`cmd/dogepq`** — Runnable CLI (`keygen`, `decode-addr`, `migrate-commit`, `migrate-verify`, `verify-draft`, `sign-message`, `verify-message`, `bench`).
 
 ## Quick Start
 
@@ -94,6 +95,7 @@ Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte comp
 - [Hybrid verification vector](vectors/hybrid_v1.json) — Public synthetic regtest example for local 0x11, including the ECDSA digest.
 - [`vectors/p2pqh_v1.json`](vectors/p2pqh_v1.json) — Positive & negative Bech32m `P2PQH` vectors across `dq`/`tdq`/`rdq` and `0x01`/`0x02`/`0x03`/`0x11`.
 - [`vectors/hd_pq_v1.json`](vectors/hd_pq_v1.json) — Synthetic recovery paths, public commitments and addresses for independent checks.
+- [`vectors/message_v1.json`](vectors/message_v1.json) — Synthetic ML-DSA-44 proof and byte-exact message transcript checked by Go, Python and OpenSSL.
 - [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
 
 ## Contributing

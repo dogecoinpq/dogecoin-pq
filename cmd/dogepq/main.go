@@ -34,6 +34,8 @@ func main() {
 		cmdMigrateVerify(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
+	case "sign-message", "verify-message":
+		must(messageCommand(os.Args[1] == "sign-message", os.Args[2:], os.Stdin, os.Stdout))
 	case "verify-draft":
 		if len(os.Args) != 2 {
 			usage()
@@ -59,6 +61,8 @@ Usage:
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
+  dogepq sign-message   -net rdq -addr <P2PQH> -message-file <file> -snapshot <backup> [-account 0] [-index 0] < binary-recovery-key
+  dogepq verify-message -net rdq -addr <P2PQH> -message-file <file> < proof.b64
   dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
   dogepq audit-exposure (-snapshot <file.json> | -rpc-url <url>) [-format json|markdown]
   dogepq bench          [-n 5]`)
