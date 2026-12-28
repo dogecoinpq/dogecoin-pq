@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	MasterSalt   = "dogecoin-pq:hd-master:v1"
-	DeriveDomain = "dogecoin-pq:hd-derive:v1"
+	MasterSalt        = "dogecoin-pq:hd-master:v1"
+	DeriveDomain      = "dogecoin-pq:hd-derive:v1"
+	FingerprintDomain = "dogecoin-pq:hd-fingerprint:v1"
 
 	MinSeedBytes = 32  // 256-bit minimum entropy (128-bit post-quantum Grover margin)
 	MaxSeedBytes = 128 // Accommodates 64-byte BIP-39 seeds while bounding input size
@@ -35,9 +36,11 @@ const (
 )
 
 var (
-	ErrInvalidSeedLength = errors.New("hd: master seed must be between 32 and 128 bytes")
-	ErrInvalidPath       = errors.New("hd: invalid derivation path")
-	ErrScalarDerivation  = errors.New("hd: failed to derive valid secp256k1 scalar")
+	ErrInvalidSeedLength   = errors.New("hd: master seed must be between 32 and 128 bytes")
+	ErrMasterUninitialized = errors.New("hd: master is nil or uninitialized")
+	ErrMasterRetired       = errors.New("hd: master has been zeroized and retired")
+	ErrInvalidPath         = errors.New("hd: invalid derivation path")
+	ErrScalarDerivation    = errors.New("hd: failed to derive valid secp256k1 scalar")
 )
 
 // Path identifies a deterministic hardened key slot under DIP-PQ-0005.
@@ -63,10 +66,14 @@ func (p Path) Validate() error {
 	return nil
 }
 
-// Master holds the HKDF-Extract-SHA256 master pseudorandom key (PRK).
-// Call Zeroize when finished deriving keys.
+// Master holds the HKDF-Extract-SHA256 master pseudorandom key (PRK) and tracks
+// explicit initialization and retirement state.
+// Call Zeroize when finished deriving keys; once retired, all derivation methods
+// return ErrMasterRetired and no key material.
 type Master struct {
-	prk [32]byte
+	prk         [32]byte
+	initialized bool
+	retired     bool
 }
 
 // NewMaster derives a Master PRK from a 32..128-byte seed via RFC 5869 HKDF-Extract-SHA256.
@@ -75,15 +82,51 @@ func NewMaster(seed []byte) (*Master, error) {
 		return nil, fmt.Errorf("%w: got %d bytes", ErrInvalidSeedLength, len(seed))
 	}
 	prk := hkdfExtractSHA256([]byte(MasterSalt), seed)
-	return &Master{prk: prk}, nil
+	return &Master{prk: prk, initialized: true}, nil
 }
 
-// Zeroize overwrites the master PRK in memory.
+func (m *Master) checkActive() error {
+	if m == nil || !m.initialized {
+		return ErrMasterUninitialized
+	}
+	if m.retired {
+		return ErrMasterRetired
+	}
+	return nil
+}
+
+// IsActive reports whether m is initialized and has not been retired via Zeroize.
+func (m *Master) IsActive() bool {
+	return m != nil && m.initialized && !m.retired
+}
+
+// Fingerprint returns a 4-byte public identifier for this master seed derived via
+// an isolated domain (FingerprintDomain) independent of all signing key paths.
+func (m *Master) Fingerprint() ([4]byte, error) {
+	var fp [4]byte
+	if err := m.checkActive(); err != nil {
+		return fp, err
+	}
+	var expanded [32]byte
+	defer Zeroize(expanded[:])
+	if err := hkdfExpandSHA256(m.prk[:], []byte(FingerprintDomain), expanded[:]); err != nil {
+		return fp, err
+	}
+	sum := sha256.Sum256(expanded[:])
+	copy(fp[:], sum[:4])
+	return fp, nil
+}
+
+// Zeroize overwrites the master PRK in memory and permanently retires m.
+// Calling Zeroize repeatedly or on a nil/uninitialized Master is safe and idempotent.
 func (m *Master) Zeroize() {
 	if m == nil {
 		return
 	}
 	Zeroize(m.prk[:])
+	if m.initialized {
+		m.retired = true
+	}
 }
 
 // Zeroize overwrites a byte slice with zeros.
@@ -95,9 +138,10 @@ func Zeroize(b []byte) {
 
 // DeriveKeyPair deterministically derives a pkg/pqc KeyPair for path with zero
 // external randomness, enabling exact backup-and-restore across devices.
+// Returns ErrMasterUninitialized or ErrMasterRetired (and nil KeyPair) if m is inactive.
 func (m *Master) DeriveKeyPair(path Path) (*pqc.KeyPair, error) {
-	if m == nil {
-		return nil, ErrInvalidSeedLength
+	if err := m.checkActive(); err != nil {
+		return nil, err
 	}
 	if err := path.Validate(); err != nil {
 		return nil, err
