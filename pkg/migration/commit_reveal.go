@@ -127,14 +127,16 @@ func BuildReveal(intent Intent, kp *pqc.KeyPair, commitHeight, revealHeight int6
 	}, nil
 }
 
-// VerifyReveal validates a Phase 2 reveal against the confirmed Phase 1 commitHashHex.
+// VerifyReveal checks an offline proof against a caller-supplied commitment.
+// Heights are inputs, not evidence of block inclusion or legacy spend authority.
 func VerifyReveal(commitHashHex string, proof *RevealProof) error {
 	if proof == nil {
 		return ErrCommitMismatch
 	}
-	if proof.CommitHeight <= 0 || proof.RevealHeight < proof.CommitHeight+MinCommitConfirmations {
-		return fmt.Errorf("%w: commit=%d reveal=%d need>=%d",
-			ErrCommitNotMature, proof.CommitHeight, proof.RevealHeight, proof.CommitHeight+MinCommitConfirmations)
+	if proof.CommitHeight <= 0 || proof.RevealHeight < proof.CommitHeight ||
+		proof.RevealHeight-proof.CommitHeight < MinCommitConfirmations {
+		return fmt.Errorf("%w: commit=%d reveal=%d minimum depth=%d",
+			ErrCommitNotMature, proof.CommitHeight, proof.RevealHeight, MinCommitConfirmations)
 	}
 	expectedHash, err := hex.DecodeString(commitHashHex)
 	if err != nil || len(expectedHash) != 32 {

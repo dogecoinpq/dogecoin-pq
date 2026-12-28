@@ -3,7 +3,9 @@ package pqc
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
@@ -198,5 +200,42 @@ func TestHybridECDSADigestFramingVector(t *testing.T) {
 	}
 	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, pub, msg, sig, ctx); err != nil || !ok {
 		t.Fatalf("Verify hybrid deterministic = (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+func TestPublicHybridVector(t *testing.T) {
+	raw, err := os.ReadFile("../../vectors/hybrid_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Algorithm AlgorithmID `json:"alg_id"`
+		Context   string      `json:"context"`
+		Message   string      `json:"message_hex"`
+		PublicKey string      `json:"pubkey_hex"`
+		Signature string      `json:"signature_hex"`
+		Digest    string      `json:"ecdsa_digest_hex"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	decode := func(s string) []byte {
+		t.Helper()
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if v.Algorithm != AlgHybridSecp256k1MLDSA44 || v.Context != "dogecoin-pq:tx:v3:regtest" {
+		t.Fatal("wrong hybrid profile")
+	}
+	msg, ctx := decode(v.Message), []byte(v.Context)
+	sum := hybridECDSADigest(ctx, msg)
+	if !bytes.Equal(sum[:], decode(v.Digest)) {
+		t.Fatal("unexpected hybrid digest")
+	}
+	if ok, err := Verify(v.Algorithm, decode(v.PublicKey), msg, decode(v.Signature), ctx); err != nil || !ok {
+		t.Fatalf("hybrid fixture failed: %v", err)
 	}
 }

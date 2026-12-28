@@ -23,7 +23,7 @@ go run ./cmd/dogepq verify-draft < pkg/checksigpq/testdata/ml44.json
 
 Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's elliptic-curve signatures (`secp256k1`) via **Shor's algorithm**, while hash-based primitives (Scrypt AuxPoW, SHA-256, BLAKE3) only face a quadratic speedup from **Grover's algorithm**.
 
-Because Dogecoin Core (`1.14.x`) currently has **no SegWit, no Taproot, a `520`-byte script push limit (`MAX_SCRIPT_ELEMENT_SIZE`), and a `1 MB` legacy block size limit**, Dogecoin cannot blindly copy Bitcoin's SegWit soft-fork path — nor should it remain on non-consensus `OP_RETURN`-only experiments.
+The research baseline is Dogecoin Core v1.14.9. Mainnet SegWit is disabled. The 520-byte stack element limit and 1 MB base block limit constrain transaction design.
 
 ## Candidate Research Architecture (4 Pillars)
 
@@ -33,18 +33,18 @@ Because Dogecoin Core (`1.14.x`) currently has **no SegWit, no Taproot, a `520`-
 2. **Zero-Exposure Outputs (`P2PQH` + Reserved `P2PQMR`)**:
    - 256-bit SHA-256 Bech32m `P2PQH` (`dq1...` / `tdq1...` / `rdq1...`) providing 128-bit Grover-resistant commitments with zero raw pubkeys on-chain before spend (absorbing Bitcoin BIP-360's zero key-path principle).
 3. **Structured Anti-Bloat Tx v3 PQ Witness Experiment (`DIP-PQ-0003`)**:
-   - Segregated, **strictly typed** PQ authentication entries eliminate `txid` malleability and forbid arbitrary unexecuted bytes in witness slots. Modeled 8 MB PQ-weight capacity (~30+ TPS, ~250 ms single-core signature verify) is a **payload/CPU estimate only** — not a full-node relay, disk, or IBD benchmark (a weight discount does not reduce wire bytes).
+   - Explore typed authentication data and separately account for its weight. The model estimates capacity. Full-block validation time and propagation remain unmeasured.
 4. **Offline Commit-Reveal Migration Prototype (`DIP-PQ-0002`)**:
    - Two-phase `DPQ1` commitment + reveal proof format designed to study anti-front-running migration during Dogecoin's ~60s block interval. **Current Go code is an offline proof verifier only**: it checks caller-supplied heights, commitment hashes, and destination PQC signatures, and does **not** inspect chain state, verify legacy spends, or enforce consensus rules.
 
 ### Technical Specifications (DIPs)
-- [`docs/DIP-PQ-0001-architecture.md`](docs/DIP-PQ-0001-architecture.md) — Threat model, 2025–2026 community comparison, 4-pillar optimal architecture & Hybrid `0x11` binary encoding.
-- [`docs/DIP-PQ-0002-commit-reveal-migration.md`](docs/DIP-PQ-0002-commit-reveal-migration.md) — Two-phase Commit-Reveal migration protocol to stop 60s mempool front-running.
-- [`docs/DIP-PQ-0003-op-checkpqsig.md`](docs/DIP-PQ-0003-op-checkpqsig.md) — Byte-level `Tx v3`, anti-bloat structured PQ witness, `OP_CHECKPQSIG` / `OP_CHECKSIGPQVERIFY`, linear `PQSigHash`, and DoS bounds for Dogecoin Core regtest.
+- [DIP-PQ-0001](docs/DIP-PQ-0001-architecture.md) — Local architecture candidates and Hybrid 0x11 binary encoding.
+- [DIP-PQ-0002](docs/DIP-PQ-0002-commit-reveal-migration.md) — Offline migration proof and proposed chain requirements.
+- [DIP-PQ-0003](docs/DIP-PQ-0003-op-checkpqsig.md) — Proposed Tx v3 laboratory format and resource model. The opcode names in this local draft do not imply compatibility with upstream PR 12.
 
 ## What's Included
 
-All cryptography uses real audited libraries ([`cloudflare/circl`](https://github.com/cloudflare/circl) & [`decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd)) with zero mocks:
+Signature adapters use [CIRCL](https://github.com/cloudflare/circl) and [Decred secp256k1](https://github.com/decred/dcrd). The composition remains experimental.
 
 - **`pkg/pqc`** — Domain-separated `Hybrid secp256k1 + ML-DSA-44` (`0x11`), NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`), and NIST FIPS 205 (`SLH-DSA-SHA2-128s`).
 - **`pkg/checksigpq`** — Offline public-data verifier for pinned upstream `dogecoin/dips#12` fixtures (strictly isolated from local `pkg/pqc` algorithm IDs).
@@ -75,7 +75,7 @@ go run ./cmd/dogepq keygen -alg hybrid-mldsa44 -net dq
 # Decode and inspect any P2PQH address
 go run ./cmd/dogepq decode-addr -addr dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0
 
-# Build a Phase-1 anti-mempool-hijack Commit-Reveal migration commitment
+# Build an offline migration commitment with example data
 go run ./cmd/dogepq migrate-commit \
   -legacy DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr \
   -dest dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0 \
@@ -86,6 +86,7 @@ go run ./cmd/dogepq migrate-commit \
 ## Cross-Language Test Vectors
 
 Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte compatibility against:
+- [Hybrid verification vector](vectors/hybrid_v1.json) — Public synthetic regtest example for local 0x11, including the ECDSA digest.
 - [`vectors/p2pqh_v1.json`](vectors/p2pqh_v1.json) — Positive & negative Bech32m `P2PQH` vectors across `dq`/`tdq`/`rdq` and `0x01`/`0x02`/`0x03`/`0x11`.
 - [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
 

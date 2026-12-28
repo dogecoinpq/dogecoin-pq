@@ -3,6 +3,7 @@ package migration
 import (
 	"encoding/hex"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -103,5 +104,14 @@ func TestLegacyAddressValidationAndNetworkMismatch(t *testing.T) {
 		SaltHex:       saltHex,
 	}); !errors.Is(err, ErrNetworkMismatch) {
 		t.Fatalf("network mismatch err = %v, want ErrNetworkMismatch", err)
+	}
+}
+
+func TestCommitDepthBounds(t *testing.T) {
+	for _, pair := range [][2]int64{{0, 6}, {1, 6}, {1, -1}, {math.MaxInt64 - 1, math.MaxInt64}, {math.MaxInt64, math.MinInt64}} {
+		proof := &RevealProof{CommitHeight: pair[0], RevealHeight: pair[1]}
+		if err := VerifyReveal("", proof); !errors.Is(err, ErrCommitNotMature) {
+			t.Fatalf("heights %v: %v", pair, err)
+		}
 	}
 }

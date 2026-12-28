@@ -39,7 +39,7 @@ const (
 
 	// AlgHybridSecp256k1MLDSA44 combines classical secp256k1 ECDSA (compressed 33B pubkey,
 	// canonical low-S compact 64B R||S signature) with NIST FIPS 204 ML-DSA-44.
-	// Recommended transition default: never weaker than legacy ECDSA while quantum-safe today.
+	// Experimental transition profile. Verification requires both signatures.
 	AlgHybridSecp256k1MLDSA44 AlgorithmID = 0x11
 )
 

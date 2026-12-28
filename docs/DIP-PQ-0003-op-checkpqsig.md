@@ -10,9 +10,9 @@
 
 ## 1. Design Goals & Constraints
 
-Dogecoin Core (`1.14.x`) currently has no SegWit/Taproot, caps stack elements at `MAX_SCRIPT_ELEMENT_SIZE = 520` bytes, and caps legacy blocks at `1,000,000` bytes. A production L1 post-quantum upgrade for Dogecoin MUST satisfy five constraints simultaneously:
+Dogecoin Core v1.14.9 has SegWit disabled on mainnet, caps stack elements at `MAX_SCRIPT_ELEMENT_SIZE = 520` bytes, and caps legacy blocks at `1,000,000` bytes. A production L1 post-quantum upgrade for Dogecoin MUST satisfy five constraints simultaneously:
 
-1. **Zero `txid` malleability**: PQ signatures (`2.4 KB–7.8 KB`) MUST be segregated from `txid` calculation.
+1. **Transaction identity** — Exclude PQ authentication bytes from the txid. Legacy input scriptSigs remain part of the stripped transaction.
 2. **Anti-bloat by construction**: Unlike Bitcoin Taproot's unconstrained witness scripts, Dogecoin's PQ witness MUST be **strictly typed** so arbitrary unexecuted payload data (spam/inscriptions) cannot piggyback on the witness weight discount.
 3. **Zero quadratic sighash DoS**: Sighash digests MUST be computed in linear `O(n)` time per transaction (BIP-143/341 style).
 4. **Bounded CPU & memory verification DoS**: Every block MUST enforce an explicit PQ SigOps budget so 60-second block propagation stays fast on commodity nodes.
@@ -37,21 +37,21 @@ Legacy `nVersion = 1` and `nVersion = 2` transactions remain unchanged. A post-q
 ```
 
 ### 2.1 `txid` vs. `wtxid` & Block Commitment
-- **`txid`**: `SHA256d` of the **stripped** serialization (omitting `marker`, `flag`, and `pq_witness`). This preserves backwards-compatible UTXO referencing and eliminates signature malleability.
+- **`txid`** is SHA256d of the stripped serialization, omitting marker, flag and pq_witness. Mixed-input transactions retain legacy scriptSig semantics.
 - **`wtxid`**: `SHA256d` of the **full** serialization including `pq_witness`. For legacy `nVersion < 3` transactions, `wtxid == txid`.
-- **Coinbase PQ Witness Commitment**: Any block containing at least one `nVersion == 3` transaction MUST include an `OP_RETURN` output in the coinbase transaction:
+- **Coinbase PQ witness commitment** — A block with a non-coinbase v3 transaction MUST use a v3 coinbase with exactly one commitment output. Its sole input carries the 0xFE entry defined below. A block without a non-coinbase v3 transaction uses a legacy coinbase.
   ```text
   OP_RETURN <36 bytes: 0x64 0x70 0x71 0x77 ("dpqw") || SHA256d(pq_witness_merkle_root || witness_nonce_32B)>
   ```
   where `pq_witness_merkle_root` is the Bitcoin-style double-SHA256 Merkle root of all transaction `wtxid`s in the block (with coinbase `wtxid` set to `32` zero bytes), and `witness_nonce_32B` is committed in the coinbase `pq_witness[0]`.
 
 ### 2.2 Strictly Typed `PQWitnessEntry` (Anti-Bloat Guarantee)
-Each input `i` carries a `PQWitnessEntry`:
+Use minimal CompactSize encodings. Each input `i` carries a `PQWitnessEntry`.
 
 ```text
 PQWitnessEntry:
   entry_type: uint8
-    - 0x00: Empty (REQUIRED for legacy P2PKH/P2SH/P2PK inputs; 0 trailing bytes)
+    - 0x00: Empty (required for legacy non-coinbase inputs, no data)
     - 0x01: P2PQH Single/Hybrid Authentication
     - 0xFE: Coinbase Witness Nonce (REQUIRED on coinbase input 0 when block has v3 txs; invalid on all non-coinbase inputs)
     - 0x02..0xFD, 0xFF: Reserved (consensus-invalid until specified and activated; e.g. future legacy migration or P2PQMR layouts)
@@ -73,11 +73,10 @@ For `entry_type == 0x01` (`P2PQH` spend):
 ```
 
 **Anti-Bloat Consensus Rules:**
-- Any trailing bytes after `sig` (for `0x01`) or after `witness_nonce` (for `0xFE`) make the transaction **consensus-invalid**.
-- Any reserved `entry_type` (`0x02..0xFD`, `0xFF`) is **consensus-invalid** until a dedicated DIP defines its exact wire layout and activation rules.
+- Each entry ends immediately after its declared fields. Reject reserved types, extra bytes in an entry and bytes after the final lock time.
 - Any mismatch between `pubkey_len` / `sig_len` and the frozen `Spec(alg_id)` table makes the transaction **consensus-invalid**.
 - Legacy `scriptSig` for a `P2PQH` input MUST be empty (`0x00`).
-- Result: **zero arbitrary bytes can ever be smuggled into the discounted PQ witness region**.
+- The only spending entry in the first experiment is 0x01. The 0xFE nonce is exclusive to coinbase. Admission, propagation and resource costs require node tests.
 
 ---
 
@@ -90,7 +89,7 @@ A Bech32m `P2PQH` address (`dq1...` / `tdq1...` / `rdq1...`) decodes to a 34-byt
 OP_0 (0x00)  OP_PUSHBYTES_34 (0x22)  <version:1B=0x00 || algID:1B || pk_hash:32B>
 ```
 
-> Note: Because Dogecoin currently has no SegWit, `OP_0 <34B>` is non-standard on `1.14.x` and cleanly unambiguous for `nVersion = 3` consensus activation. Native `P2PQH` verification executes directly in C++ without pushing kilobyte blobs onto the legacy 520 B script stack:
+> This local program is a candidate for isolated regtest only. Network assignment, compatibility with witness rules and activation remain unresolved. The proposed native validation steps are
 > 1. Confirm `tx.nVersion == 3`, input `scriptSig` is empty, and `pq_witness[i].entry_type == 0x01`.
 > 2. Confirm `pq_witness[i].alg_id == scriptPubKey.algID` and `algID` is active.
 > 3. Compute `SHA256("dogecoin-pq:p2pqh:v1" || 0x00 || algID || pubkey)` and require exact 32-byte equality with `scriptPubKey.pk_hash`.
@@ -98,7 +97,7 @@ OP_0 (0x00)  OP_PUSHBYTES_34 (0x22)  <version:1B=0x00 || algID:1B || pk_hash:32B
 > 5. Execute `VerifyPQ(algID, pubkey, sighash, sig, ctx="dogecoin-pq:tx:v3:<net>")` and require `true`.
 
 ### 3.2 Script-Level Opcodes (`OP_CHECKPQSIG` / `OP_CHECKSIGPQVERIFY`)
-For future scriptable policies (multisig, HTLCs, timelocks, and `P2PQMR` `version=0x01` leaves), Dogecoin Core reserves two opcodes (replacing unused `OP_NOP4` / `OP_NOP5` or dedicated v3 script context):
+These are unassigned design sketches outside the initial regtest scope. There is no witness-slot table in entry 0x01. A later proposal must define it before scriptable policies can be implemented.
 
 - **`OP_CHECKPQSIG`**:
   - Stack input (top → bottom): `<algID:1B> <pk_hash:32B> <witness_slot_index:1B>`
@@ -107,15 +106,15 @@ For future scriptable policies (multisig, HTLCs, timelocks, and `P2PQMR` `versio
   - Verifies `PubKeyHash(algID, pubkey) == pk_hash` and `VerifyPQ(...)`.
   - Pushes `0x01` on success, `0x00` (empty vector) on failure.
 - **`OP_CHECKSIGPQVERIFY`**:
-  - Identical to `OP_CHECKPQSIG` followed by `OP_VERIFY` (aligning with community proposals such as `xanimo`'s `pqc-opcode` exploration).
+  - Local shorthand for the preceding operation followed by OP_VERIFY. This differs from [upstream PR 12](upstream-interop.md) in stack semantics, algorithm IDs and digest.
 
-> **Key Architectural Benefit**: Keeping kilobyte public keys and signatures in the indexed `PQWitness` table and passing only 32-byte hashes on the script stack avoids rewriting legacy script memory limits while remaining 100% immune to stack-bomb DoS.
+> No opcode number has been assigned. The initial profile uses native validation only.
 
 ---
 
 ## 4. Linear-Time `PQSigHash` Construction (Anti-Quadratic DoS)
 
-Modeled on BIP-143/BIP-341, every `nVersion = 3` transaction precomputes four reusable 32-byte hashes **once per transaction**:
+A v3 implementation precomputes five reusable SHA256 values per transaction. Each list is concatenated in transaction order, with outpoints in wire order and script lengths encoded as CompactSize.
 
 ```text
 hashPrevouts      = SHA256(for each in: prev_txid(32B) || prev_vout(4B LE))
@@ -148,7 +147,7 @@ PQSigHash(tx, i, sighash_type) = SHA256(
 )
 ```
 
-- Commits to **all input amounts and scriptPubKeys** (eliminating hardware-wallet fee-overpayment attacks).
+- For SINGLE, hash the serialized output at index i and reject a missing output. ANYONECANPAY omits the aggregate input commitments as shown above.
 - Hashing work scales strictly as `O(N)` instead of legacy ECDSA's `O(N^2)`.
 - Signing domain context passed to FIPS 204/205 is network-bound:
   - Mainnet: `"dogecoin-pq:tx:v3:mainnet"`
@@ -159,33 +158,29 @@ PQSigHash(tx, i, sighash_type) = SHA256(
 
 ## 5. Algorithm Dispatch Table, Block Weight & DoS Bounds
 
-### 5.1 Frozen Algorithm Parameters & PQ SigOps Cost
+### 5.1 Proposed algorithm parameters and provisional costs
 
-| `algID` | Scheme | PubKey (B) | Sig (B) | Measured Verify (arm64) | PQ SigOps Weight | Peak Verify RAM |
-|:---:|---|---:|---:|---:|---:|---:|
-| `0x01` | `ML-DSA-44` (FIPS 204) | 1,312 | 2,420 | ~0.11 ms | **1 unit** | < 64 KB |
-| `0x02` | `ML-DSA-65` (FIPS 204) | 1,952 | 3,309 | ~0.18 ms | **2 units** | < 96 KB |
-| `0x03` | `SLH-DSA-SHA2-128s` (FIPS 205) | 32 | 7,856 | ~0.27 ms | **3 units** | < 64 KB |
-| `0x11` | `Hybrid secp256k1 + ML-DSA-44` | 1,345 | 2,484 | ~0.16 ms | **2 units** | < 64 KB |
-| `0x04` | `FN-DSA-512` (Reserved / Inactive) | 897 | ~666 | TBD | TBD | TBD |
+| Local ID | Profile | Public key bytes | Signature bytes | Proposed units |
+|---|---|---:|---:|---:|
+| 0x01 | ML-DSA-44 | 1,312 | 2,420 | 1 |
+| 0x02 | ML-DSA-65 | 1,952 | 3,309 | 2 |
+| 0x03 | SLH-DSA-SHA2-128s | 32 | 7,856 | 3 |
+| 0x11 | Hybrid secp256k1 + ML-DSA-44 | 1,345 | 2,484 | 2 |
 
-### 5.2 Block Capacity & DoS Budgets
-- **Block Weight Formula**:
-  $$\text{Weight} = 4 \times \text{BaseBytes} + 1 \times \text{PQWitnessBytes}$$
-- **`MAX_BLOCK_WEIGHT = 8,000,000` WU**:
-  - Legacy transactions (`PQWitnessBytes == 0`) remain bounded at `<= 2,000,000` base bytes (or capped at existing `1,000,000` legacy base bytes via `MAX_LEGACY_BASE_BYTES = 1,000,000` so legacy non-PQ spam cannot double).
-  - Under 100% `ML-DSA-44` usage (~120 B base + ~3,738 B PQ witness = ~4,218 WU per 1-in-2-out tx), a block fits **~1,896 transactions (~31.6 TPS)** at ~7.3 MB raw serialized block size.
-- **`MAX_BLOCK_PQ_SIGOPS = 4,000` units**:
-  - Worst-case single-thread verification time for a completely full adversarial block:
-    - All `ML-DSA-44` (4,000 units): `~440 ms` (1 core) / `~110 ms` (4 cores).
-    - All `SLH-DSA-128s` (1,333 sigs = 3,999 units): `~360 ms` (1 core) / `~90 ms` (4 cores).
-  - Well below 1% of Dogecoin's 60-second block interval, guaranteeing fast block relay and DoS resistance.
-- **Per-Transaction Limits**:
-  - `MAX_STANDARD_TX_WEIGHT = 400,000` WU (~100 KB legacy equivalent).
-  - `MAX_TX_PQ_SIGOPS = 200` units.
-  - Verification memory per thread is strictly bounded to `< 256 KB` with zero dynamic unbounded allocations.
+### 5.2 Capacity experiment
 
----
+The candidate limits are 8,000,000 weight units, 1,000,000 base bytes and
+4,000 PQ verification units per block. Charge four units per stripped byte and
+one per remaining serialized byte, including the marker and flag. Candidate
+transaction limits are 400,000 weight units for relay and 200 PQ verification
+units. All limits require calibration.
+
+The Go benchmark approximates a one-input, two-output transaction with 120
+base bytes and nine bytes of witness framing. For ML-DSA-44 the estimate is
+4 × 120 + 9 + 1,312 + 2,420 = 4,221 WU. That gives at most 1,895 model
+transactions per 60 seconds before block overhead. This calculation omits
+exact framing, coinbase, AuxPoW, network, storage and validation overhead.
+It cannot establish propagation time, worst-case CPU or peak memory.
 
 ## 6. Regtest Prototype & Coordinated Activation Plan
 
@@ -193,6 +188,7 @@ PQSigHash(tx, i, sighash_type) = SHA256(
    - Activate `nVersion = 3` at block height `1` on regtest.
    - Integrate NIST reference C implementations (`pqclean` / `liboqs` / audited standalone C99 ML-DSA & SLH-DSA) + existing `secp256k1` library for `0x11` Hybrid.
    - Validate cross-compatibility against [`vectors/`](../vectors/) JSON test vectors generated by this repository.
-2. **Testnet & Mainnet Activation**:
-   - Coordinated hard fork via version-bits signaling (`bit 4`, 2-week / `20,160`-block retarget window, 90% miner threshold) + mandatory minimum lock-in grace period of `43,200` blocks (~30 days) for node and exchange upgrades.
-   - Enable `DIP-PQ-0002` Commit-Reveal enforcement simultaneously so dormant `P2PKH` holders can migrate safely with zero mempool front-running risk.
+2. **Deployment decision deferred**
+   - Compare the opcode and typed witness experiments under the [same node workloads](upstream-interop.md).
+   - Resolve AuxPoW signalling, old-node behavior and wallet recovery before proposing deployment. No public activation bit, threshold or date is assigned.
+   - Evaluate migration separately. The offline DPQ1 proof does not authorize a legacy spend.
