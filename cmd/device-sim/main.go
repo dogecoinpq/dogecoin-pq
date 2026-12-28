@@ -1,5 +1,5 @@
 // Command device-sim exercises one disposable Regtest hardware signer and
-// host in memory. It accepts no wallet files, user keys or transaction data.
+// host in memory or separate processes. It accepts no wallet files, user keys or transaction data.
 package main
 
 import (
@@ -22,8 +22,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 2 {
+		if err := control(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: device-sim approve|decline|wrong-pin")
+		fmt.Fprintln(os.Stderr, "usage: device-sim approve|decline|wrong-pin or device-sim process approve|decline|revoke or device-sim revoke <directory> <fingerprint>")
 		os.Exit(2)
 	}
 	if err := simulate(os.Args[1], os.Stdout); err != nil {
@@ -130,6 +137,9 @@ func fixture() (*recovery.MultiWallet, map[psbtpq.OutpointID]txv3.TxOut, []byte,
 
 func display(w io.Writer, r psbtpq.DeviceReview) bool {
 	s := r.Summary
+	if len(s.Inputs) != len(r.Paths) {
+		return false
+	}
 	if _, err := fmt.Fprintf(w, "Simulated display network=%s fee_koinu=%d\n", s.Network, s.FeeKoinu); err != nil {
 		return false
 	}
