@@ -86,6 +86,12 @@ Dogecoin draft contributors. The [draft](https://github.com/xanimo/dips/blob/3ca
 declares BSD-2-Clause. The extractor is independent. No upstream executable is
 downloaded or run by the tests.
 
+## Input verification experiment
+
+The separate Go API now reconstructs the draft digest for selected bare and
+P2SH inputs. See [L1 scope, Bitcoin design choices and corpus results](l1-upgrade-path.md).
+The CLI and local transaction v3 proposal retain their original boundaries.
+
 ## Evidence required before extending scope
 
 1. **Transaction parity.** Pin a Core reference commit. Compare full serialized
