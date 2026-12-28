@@ -6,10 +6,12 @@ package migration
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
@@ -23,6 +25,8 @@ const (
 )
 
 var (
+	ErrInvalidLegacyAddr   = errors.New("migration: invalid legacy Dogecoin Base58Check address")
+	ErrNetworkMismatch     = errors.New("migration: legacy address network does not match destination P2PQH network")
 	ErrInvalidUTXO         = errors.New("migration: invalid legacy UTXO reference")
 	ErrInvalidSalt         = errors.New("migration: salt must be 32 bytes")
 	ErrCommitMismatch      = errors.New("migration: reveal does not match on-chain commitment")
@@ -40,7 +44,7 @@ type UTXORef struct {
 // Intent is the private migration preimage committed in Phase 1 (before revealing
 // the legacy secp256k1 public key) and revealed in Phase 2 once confirmed.
 type Intent struct {
-	LegacyAddress string  `json:"legacy_address"` // e.g. D... P2PKH address
+	LegacyAddress string  `json:"legacy_address"`  // e.g. D... P2PKH address
 	DestPQAddress string  `json:"dest_pq_address"` // e.g. dq1... P2PQH address
 	UTXO          UTXORef `json:"utxo"`
 	SaltHex       string  `json:"salt_hex"` // 32-byte random blinding salt
@@ -49,7 +53,7 @@ type Intent struct {
 // Commitment is the compact 32-byte hash published in Phase 1 (e.g. OP_RETURN).
 // It hides the legacy public key and destination linkability until Phase 2.
 type Commitment struct {
-	HashHex string `json:"commit_hash_hex"`
+	HashHex     string `json:"commit_hash_hex"`
 	OpReturnHex string `json:"op_return_payload_hex"` // "DPQ1" || commitHash(32B) = 36 bytes
 }
 
@@ -94,6 +98,9 @@ func BuildReveal(intent Intent, kp *pqc.KeyPair, commitHeight, revealHeight int6
 	if kp == nil {
 		return nil, pqc.ErrInvalidKeySize
 	}
+	if commitHeight <= 0 {
+		return nil, fmt.Errorf("%w: commit height must be positive", ErrCommitNotMature)
+	}
 	dec, err := address.DecodeP2PQH(intent.DestPQAddress)
 	if err != nil {
 		return nil, err
@@ -120,20 +127,26 @@ func BuildReveal(intent Intent, kp *pqc.KeyPair, commitHeight, revealHeight int6
 	}, nil
 }
 
-// VerifyReveal validates a Phase 2 reveal against the confirmed Phase 1 commitHashHex.
+// VerifyReveal checks an offline proof against a caller-supplied commitment.
+// Heights are inputs, not evidence of block inclusion or legacy spend authority.
 func VerifyReveal(commitHashHex string, proof *RevealProof) error {
 	if proof == nil {
 		return ErrCommitMismatch
 	}
-	if proof.CommitHeight <= 0 || proof.RevealHeight < proof.CommitHeight+MinCommitConfirmations {
-		return fmt.Errorf("%w: commit=%d reveal=%d need>=%d",
-			ErrCommitNotMature, proof.CommitHeight, proof.RevealHeight, proof.CommitHeight+MinCommitConfirmations)
+	if proof.CommitHeight <= 0 || proof.RevealHeight < proof.CommitHeight ||
+		proof.RevealHeight-proof.CommitHeight < MinCommitConfirmations {
+		return fmt.Errorf("%w: commit=%d reveal=%d minimum depth=%d",
+			ErrCommitNotMature, proof.CommitHeight, proof.RevealHeight, MinCommitConfirmations)
+	}
+	expectedHash, err := hex.DecodeString(commitHashHex)
+	if err != nil || len(expectedHash) != 32 {
+		return ErrCommitMismatch
 	}
 	gotHash, err := computeCommitHash(proof.Intent)
 	if err != nil {
 		return err
 	}
-	if hex.EncodeToString(gotHash[:]) != commitHashHex {
+	if subtle.ConstantTimeCompare(gotHash[:], expectedHash) != 1 {
 		return ErrCommitMismatch
 	}
 	dec, err := address.DecodeP2PQH(proof.Intent.DestPQAddress)
@@ -152,10 +165,11 @@ func VerifyReveal(commitHashHex string, proof *RevealProof) error {
 }
 
 func computeCommitHash(intent Intent) ([32]byte, error) {
-	if len(intent.LegacyAddress) < 26 || len(intent.LegacyAddress) > 40 {
-		return [32]byte{}, errors.New("migration: invalid legacy Dogecoin address length")
+	dec, err := address.DecodeP2PQH(intent.DestPQAddress)
+	if err != nil {
+		return [32]byte{}, err
 	}
-	if _, err := address.DecodeP2PQH(intent.DestPQAddress); err != nil {
+	if err := validateLegacyDogecoinAddress(intent.LegacyAddress, dec.Network); err != nil {
 		return [32]byte{}, err
 	}
 	txidBytes, err := hex.DecodeString(intent.UTXO.TxID)
@@ -193,4 +207,72 @@ func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, b []byte) {
 	binary.LittleEndian.PutUint32(lb[:], uint32(len(b)))
 	_, _ = h.Write(lb[:])
 	_, _ = h.Write(b)
+}
+
+// --- Self-contained Dogecoin Base58Check validator ---
+
+const b58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+func validateLegacyDogecoinAddress(addr string, targetNet address.Network) error {
+	if len(addr) < 26 || len(addr) > 36 {
+		return ErrInvalidLegacyAddr
+	}
+	raw, err := base58Decode(addr)
+	if err != nil || len(raw) != 25 {
+		return ErrInvalidLegacyAddr
+	}
+	first := sha256.Sum256(raw[:21])
+	second := sha256.Sum256(first[:])
+	if subtle.ConstantTimeCompare(second[:4], raw[21:25]) != 1 {
+		return ErrInvalidLegacyAddr
+	}
+	ver := raw[0]
+	switch targetNet {
+	case address.Mainnet:
+		// Dogecoin Mainnet: 0x1e (30, D... P2PKH), 0x16 (22, 9.../A... P2SH)
+		if ver != 0x1e && ver != 0x16 {
+			return fmt.Errorf("%w: legacy version 0x%02x incompatible with mainnet (%s)", ErrNetworkMismatch, ver, targetNet)
+		}
+	case address.Testnet:
+		// Dogecoin Testnet: 0x71 (113, n... P2PKH), 0xc4 (196, 2... P2SH)
+		if ver != 0x71 && ver != 0xc4 {
+			return fmt.Errorf("%w: legacy version 0x%02x incompatible with testnet (%s)", ErrNetworkMismatch, ver, targetNet)
+		}
+	case address.Regtest:
+		// Dogecoin Regtest: 0x6f (111, m.../n... P2PKH), 0x71 (testnet compat), 0xc4 (196, 2... P2SH)
+		if ver != 0x6f && ver != 0x71 && ver != 0xc4 {
+			return fmt.Errorf("%w: legacy version 0x%02x incompatible with regtest (%s)", ErrNetworkMismatch, ver, targetNet)
+		}
+	default:
+		return ErrNetworkMismatch
+	}
+	return nil
+}
+
+func base58Decode(s string) ([]byte, error) {
+	num := big.NewInt(0)
+	base := big.NewInt(58)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		idx := -1
+		for j := 0; j < len(b58Alphabet); j++ {
+			if b58Alphabet[j] == c {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, ErrInvalidLegacyAddr
+		}
+		num.Mul(num, base)
+		num.Add(num, big.NewInt(int64(idx)))
+	}
+	decoded := num.Bytes()
+	leadingZeros := 0
+	for leadingZeros < len(s) && s[leadingZeros] == '1' {
+		leadingZeros++
+	}
+	out := make([]byte, leadingZeros+len(decoded))
+	copy(out[leadingZeros:], decoded)
+	return out, nil
 }

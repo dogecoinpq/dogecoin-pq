@@ -1,0 +1,104 @@
+{
+  "schema": "dogecoin-pq/migration-vectors/v1",
+  "commit_domain": "dogecoin-pq:migrate-commit:v1",
+  "op_return_prefix": "DPQ1",
+  "min_confirmations": 6,
+  "valid": [
+    {
+      "name": "mainnet_p2pkh_to_hybrid_0x11",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr",
+        "dest_pq_address": "dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0",
+        "utxo": {
+          "txid": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "vout": 0
+        },
+        "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "commit_hash_hex": "427d623bf639682f8d45e5e3aac96eeecc4657dcbe4a311b9b93f20b35da39e3",
+      "op_return_payload_hex": "44505131427d623bf639682f8d45e5e3aac96eeecc4657dcbe4a311b9b93f20b35da39e3"
+    },
+    {
+      "name": "mainnet_p2pkh_to_mldsa44_vout7",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr",
+        "dest_pq_address": "dq1qqq4cx4ekwccpuetz6c5v6ctlj28rlq9rs0swjpjkn77vrn5zmm3e4glzgyjw",
+        "utxo": {
+          "txid": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "vout": 7
+        },
+        "salt_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "commit_hash_hex": "4aaf3bbff19b5a69159c2eef11960e94ad7ba0f9f726ca8692e34c381f71f470",
+      "op_return_payload_hex": "445051314aaf3bbff19b5a69159c2eef11960e94ad7ba0f9f726ca8692e34c381f71f470"
+    },
+    {
+      "name": "testnet_p2pkh_to_hybrid_0x11",
+      "intent": {
+        "legacy_address": "nVkQCLyB9Q4U15JGAhjAmBF22hjPYUwj3w",
+        "dest_pq_address": "tdq1qqg6xjfmag073rdjdy49d3naf4ggaq7tc8clnw358dy5wjx83z2lyyg8zrdzk",
+        "utxo": {
+          "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+          "vout": 2
+        },
+        "salt_hex": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "commit_hash_hex": "21a0a50875c00d6399ba17cf7eaaa740dd765ffe6775d59ae07e7f5b45c65ce0",
+      "op_return_payload_hex": "4450513121a0a50875c00d6399ba17cf7eaaa740dd765ffe6775d59ae07e7f5b45c65ce0"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "bad_legacy_checksum",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzs",
+        "dest_pq_address": "dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0",
+        "utxo": {
+          "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+          "vout": 0
+        },
+        "salt_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+      },
+      "reason": "invalid Base58Check checksum"
+    },
+    {
+      "name": "mainnet_legacy_to_testnet_dest",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr",
+        "dest_pq_address": "tdq1qqg6xjfmag073rdjdy49d3naf4ggaq7tc8clnw358dy5wjx83z2lyyg8zrdzk",
+        "utxo": {
+          "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+          "vout": 0
+        },
+        "salt_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+      },
+      "reason": "network mismatch"
+    },
+    {
+      "name": "short_salt_16B",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr",
+        "dest_pq_address": "dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0",
+        "utxo": {
+          "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+          "vout": 0
+        },
+        "salt_hex": "02020202020202020202020202020202"
+      },
+      "reason": "salt must be 32 bytes"
+    },
+    {
+      "name": "short_txid",
+      "intent": {
+        "legacy_address": "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr",
+        "dest_pq_address": "dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0",
+        "utxo": {
+          "txid": "abcd",
+          "vout": 0
+        },
+        "salt_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+      },
+      "reason": "txid must be 32 bytes"
+    }
+  ]
+}

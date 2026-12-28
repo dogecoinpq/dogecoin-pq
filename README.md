@@ -1,8 +1,8 @@
 # dogecoin-pq
 
-> Open-source Post-Quantum Cryptography (PQC) specifications, migration protocols, and Go reference implementation for the **Dogecoin** ecosystem.
+> Open-source Post-Quantum Cryptography (PQC) specifications, migration protocols, cross-language test vectors, and Go reference implementation for the **Dogecoin** ecosystem.
 >
-> 面向 **Dogecoin** 生态的开源抗量子密码（PQC）技术规范、平滑迁移协议与 Go 参考实现。欢迎全球开发者提交 DIP 提案与 PR。
+> 面向 **Dogecoin** 生态的开源抗量子密码（PQC）最优解架构规范、平滑迁移协议、跨语言测试向量与 Go 参考实现。欢迎全球开发者提交 DIP 提案与 PR。
 
 [![CI](https://github.com/dogecoinpq/dogecoin-pq/actions/workflows/ci.yml/badge.svg)](https://github.com/dogecoinpq/dogecoin-pq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -21,33 +21,38 @@ go run ./cmd/dogepq verify-draft < pkg/checksigpq/testdata/ml44.json
 
 ## Why `dogecoin-pq`?
 
-Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's elliptic-curve signatures (`secp256k1`) via **Shor's algorithm**, while hash-based primitives (Scrypt PoW, SHA-256, BLAKE3) only face a quadratic speedup from **Grover's algorithm**.
+Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's elliptic-curve signatures (`secp256k1`) via **Shor's algorithm**, while hash-based primitives (Scrypt AuxPoW, SHA-256, BLAKE3) only face a quadratic speedup from **Grover's algorithm**.
 
-Because Dogecoin Core (`1.14.x`) currently has **no SegWit, no Taproot, a `520`-byte script push limit (`MAX_SCRIPT_ELEMENT_SIZE`), and a `1 MB` legacy block size limit**, post-quantum upgrades on Dogecoin have distinct architectural constraints compared to Bitcoin.
+The research baseline is Dogecoin Core v1.14.9. Mainnet SegWit is disabled. The 520-byte stack element limit and 1 MB base block limit constrain transaction design.
 
-This repository is an **open, neutral, community-driven R&D workspace** to design, benchmark, and prototype Dogecoin's post-quantum transition well before "Q-Day".
+## Candidate Research Architecture (4 Pillars)
 
-## Soft Fork vs. Hard Fork for Dogecoin (TL;DR)
+1. **Cryptographic Agility with Hybrid Transition Profile**:
+   - `0x11` **`Hybrid secp256k1 + ML-DSA-44`** *(Candidate Transition Profile)* — classical compressed ECDSA (RFC 6979 low-S) **AND** NIST FIPS 204 `ML-DSA-44`; requires both checks to pass so security never falls below legacy ECDSA while adding quantum resistance.
+   - `0x01` `ML-DSA-44` (FIPS 204), `0x02` `ML-DSA-65` (FIPS 204), `0x03` `SLH-DSA-SHA2-128s` (FIPS 205 hash-only vault), `0x04` reserved for `FN-DSA-512` (FIPS 206).
+2. **Zero-Exposure Outputs (`P2PQH` + Reserved `P2PQMR`)**:
+   - 256-bit SHA-256 Bech32m `P2PQH` (`dq1...` / `tdq1...` / `rdq1...`) providing 128-bit Grover-resistant commitments with zero raw pubkeys on-chain before spend (absorbing Bitcoin BIP-360's zero key-path principle).
+3. **Structured Anti-Bloat Tx v3 PQ Witness Experiment (`DIP-PQ-0003`)**:
+   - Explore typed authentication data and separately account for its weight. The model estimates capacity. Full-block validation time and propagation remain unmeasured.
+4. **Offline Commit-Reveal Migration Prototype (`DIP-PQ-0002`)**:
+   - Two-phase `DPQ1` commitment + reveal proof format designed to study anti-front-running migration during Dogecoin's ~60s block interval. **Current Go code is an offline proof verifier only**: it checks caller-supplied heights, commitment hashes, and destination PQC signatures, and does **not** inspect chain state, verify legacy spends, or enforce consensus rules.
 
-| Layer / Phase | Fork Type | What It Solves | Why |
-|---|---|---|---|
-| **Phase 0 (Today)** | **Zero Fork** | Wallet zero-reuse hygiene, exposed-pubkey auditing, off-chain / L2 / protocol-layer PQC auth, Commit-Reveal migration tooling | Works immediately on today's Dogecoin mainnet without waiting for L1 consensus changes |
-| **Phase 1 (Preparation)** | **Testnet / Regtest Prototype** | Reference `P2PQH` (`dq1...`) Bech32m addresses, NIST FIPS 204/205 benchmarks, script & witness sizing | Validates real verification CPU cost and block capacity trade-offs |
-| **Phase 2 (L1 Native PQ)** | **Coordinated Hard Fork** *(Recommended for L1)* | Native `P2PQH` output type (`OP_CHECKPQSIG`), lifting the `520 B` stack-element limit, segregated witness / block capacity adjustment, and Commit-Reveal safe migration window | Every NIST PQC signature (`ML-DSA-44`: `2,420 B`, `FN-DSA-512`: `~666 B`, `SLH-DSA-128s`: `7,856 B`) exceeds Dogecoin's `520 B` script element limit and would cut `1 MB` block TPS by 10×–35× without a clean witness/block-size upgrade |
+### Technical Specifications (DIPs)
+- [DIP-PQ-0001](docs/DIP-PQ-0001-architecture.md) — Local architecture candidates and Hybrid 0x11 binary encoding.
+- [DIP-PQ-0002](docs/DIP-PQ-0002-commit-reveal-migration.md) — Offline migration proof and proposed chain requirements.
+- [DIP-PQ-0003](docs/DIP-PQ-0003-op-checkpqsig.md) — Proposed Tx v3 laboratory format and resource model. The opcode names in this local draft do not imply compatibility with upstream PR 12.
 
-Read the full technical analysis in:
-- [`docs/DIP-PQ-0001-architecture.md`](docs/DIP-PQ-0001-architecture.md) — Threat model, Soft Fork vs. Hard Fork trade-offs, and phased L1/L2 roadmap.
-- [`docs/DIP-PQ-0002-commit-reveal-migration.md`](docs/DIP-PQ-0002-commit-reveal-migration.md) — Two-phase Commit-Reveal migration protocol to stop quantum mempool front-running during Dogecoin's ~60s block interval.
+## What's Included
 
-## What's Included in the Reference Implementation
+Signature adapters use [CIRCL](https://github.com/cloudflare/circl) and [Decred secp256k1](https://github.com/decred/dcrd). The composition remains experimental.
 
-All cryptography in this repo uses real audited NIST standards via [`cloudflare/circl`](https://github.com/cloudflare/circl) (zero mocks):
-
-- **`pkg/pqc`** — Domain-separated **NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`)** and **NIST FIPS 205 (`SLH-DSA-SHA2-128s`)** signing & verification.
-- **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` mainnet / `tdq1...` testnet / `rdq1...` regtest) using 256-bit SHA-256 commitments (128-bit Grover-resistant security vs. legacy 160-bit `HASH160`).
-- **`pkg/migration`** — Two-phase **Commit-Reveal** anti-front-running migration proof generator & verifier (`DPQ1` 36-byte `OP_RETURN` commitment + 6-block maturity + PQC destination ownership proof).
-- **`pkg/bench`** — Live keygen/sign/verify benchmark and Dogecoin `1 MB / 60s` block throughput simulator.
-- **`cmd/dogepq`** — Runnable CLI for key generation, migration commitments, and live benchmarks.
+- **`pkg/pqc`** — Domain-separated `Hybrid secp256k1 + ML-DSA-44` (`0x11`), NIST FIPS 204 (`ML-DSA-44`, `ML-DSA-65`), and NIST FIPS 205 (`SLH-DSA-SHA2-128s`).
+- **`pkg/checksigpq`** — Offline public-data verifier for pinned upstream `dogecoin/dips#12` fixtures (strictly isolated from local `pkg/pqc` algorithm IDs).
+- **`pkg/address`** — Self-contained BIP-350 **Bech32m `P2PQH`** addresses (`dq1...` / `tdq1...` / `rdq1...`).
+- **`pkg/migration`** — Two-phase **Commit-Reveal** proof generator/verifier with strict Dogecoin Base58Check + network-match validation and constant-time digest checks.
+- **`pkg/bench`** — Live keygen/sign/verify benchmark comparing legacy `1 MB` vs. `DIP-PQ-0003` `8 MB` PQ-weight blocks.
+- **`vectors/`** — Deterministic, language-neutral JSON test vectors (`p2pqh_v1.json`, `migration_v1.json`) for C++ (`Dogecoin Core` / `libdogecoin`), Rust, TypeScript, and Python implementers.
+- **`cmd/dogepq`** — Runnable CLI (`keygen`, `decode-addr`, `migrate-commit`, `migrate-verify`, `verify-draft`, `bench`).
 
 ## Quick Start
 
@@ -57,32 +62,37 @@ Requires **Go 1.25+**:
 git clone https://github.com/dogecoinpq/dogecoin-pq.git
 cd dogecoin-pq
 
-# Run full race-checked test suite
-go test -race ./...
+# Run full race-checked test suite (including cross-language JSON vector checks)
+go vet ./...
+go test -race -count=1 ./...
 
-# Benchmark ML-DSA-44, ML-DSA-65, and SLH-DSA-SHA2-128s vs legacy secp256k1 on Dogecoin 1MB blocks
+# Benchmark Hybrid-0x11, ML-DSA-44/65, and SLH-DSA-128s on legacy 1MB vs. DIP-PQ-0003 8MB PQ-weight blocks
 go run ./cmd/dogepq bench
 
-# Generate a Post-Quantum Dogecoin P2PQH address (dq1...)
-go run ./cmd/dogepq keygen -alg mldsa44 -net dq
+# Generate a Hybrid secp256k1 + ML-DSA-44 P2PQH address (recommended default)
+go run ./cmd/dogepq keygen -alg hybrid-mldsa44 -net dq
 
-# Build a Phase-1 anti-mempool-hijack Commit-Reveal migration commitment
+# Decode and inspect any P2PQH address
+go run ./cmd/dogepq decode-addr -addr dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0
+
+# Build an offline migration commitment with example data
 go run ./cmd/dogepq migrate-commit \
   -legacy DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr \
-  -dest <your_dq1_address> \
+  -dest dq1qqgjadkh7h6nvk963we33u93f8sv4y59alwr9v349vx0fgt7zqkxdusx4epk0 \
   -txid 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   -vout 0
 ```
 
-## Contributing
+## Cross-Language Test Vectors
 
-**Everyone is welcome to contribute!** Open a PR for:
-- New PQC algorithm adapters (e.g., NIST FIPS 206 `FN-DSA-512` / Falcon, hybrid `secp256k1 + ML-DSA-44`)
-- Dogecoin Core C++ regtest prototypes & script opcode specs (`OP_CHECKPQSIG`)
-- Legacy Dogecoin UTXO exposed-pubkey exposure scanners
-- Wallet / hardware-wallet integration specs & test vectors
+Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte compatibility against:
+- [Hybrid verification vector](vectors/hybrid_v1.json) — Public synthetic regtest example for local 0x11, including the ECDSA digest.
+- [`vectors/p2pqh_v1.json`](vectors/p2pqh_v1.json) — Positive & negative Bech32m `P2PQH` vectors across `dq`/`tdq`/`rdq` and `0x01`/`0x02`/`0x03`/`0x11`.
+- [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
 
-Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request. All PRs to `main` are reviewed and merged by maintainers.
+## Contributing & Multi-Agent Collaboration
+
+Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) before opening a PR. All PRs to `main` require passing CI (`go vet`, `go test -race -count=1 ./...`, `go build ./cmd/dogepq`) and maintainer review.
 
 ## Disclaimer
 
