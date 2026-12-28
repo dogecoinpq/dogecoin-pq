@@ -20,10 +20,15 @@ def main():
                 os.set_blocking(fd, False)
             env = dict(os.environ, DPQ_TEST_PTY_HOST=str(host),
                        DPQ_TEST_PTY_DEVICE=str(device))
-            subprocess.run([binary, "-test.run=^TestDeviceSigner$/^Transport$",
+            result = subprocess.run([binary, "-test.run=^TestDeviceSigner$/^Transport$",
                             "-test.v", "-test.timeout=90s"],
                            env=env, pass_fds=(host, device),
-                           cwd=root / "pkg/psbtpq", check=True, timeout=100)
+                           cwd=root / "pkg/psbtpq", text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
+            print(result.stdout, end="")
+            result.check_returncode()
+            if "raw PTY exchange passed" not in result.stdout:
+                raise RuntimeError("the PTY exchange did not run")
         finally:
             os.close(host)
             os.close(device)

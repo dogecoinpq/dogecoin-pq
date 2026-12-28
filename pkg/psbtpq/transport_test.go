@@ -53,6 +53,15 @@ func TestDeviceReports(t *testing.T) {
 			t.Fatal("accepted corrupt reports")
 		}
 	}
+	for _, code := range []byte{refused, invalid, 0xff} {
+		var status bytes.Buffer
+		if err := sendReports(&status, code, id, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := receiveReports(&status, id); !errors.Is(err, ErrTransport) {
+			t.Fatal("bad status accepted")
+		}
+	}
 	all := buf.Bytes()
 	for i := 0; i < len(all); i++ {
 		reject(all[:i])
@@ -137,6 +146,28 @@ func testDeviceExchange(t *testing.T, wire []byte, wallets *recovery.MultiWallet
 		h.Close()
 		d.Close()
 	}
+	// No responding device, and no implicit retries.
+	h, d := net.Pipe()
+	defer h.Close()
+	defer d.Close()
+	if raw, err := ExchangeDevice(h, time.Now().Add(50*time.Millisecond), wire); raw != nil || (!errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, ErrTransport)) {
+		t.Fatal("host timeout", err)
+	}
+
+	// A buffered link that ignores deadlines must never receive even an
+	// error report after the local display returns too late.
+	link := new(bufferedLink)
+	if err := sendReports(link, request, sessionID{1}, wire); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	if err := ServeDevice(link, deadline, wallets, trusted, func(DeviceReview) bool {
+		time.Sleep(time.Until(deadline))
+		return true
+	}); !errors.Is(err, ErrTransport) || link.Len() != 0 {
+		t.Fatal("late approval produced a response", err)
+	}
+
 	// Optional raw PTY pair inherited from tools/check_device_link.py.
 	if os.Getenv("DPQ_TEST_PTY_HOST") != "" {
 		endpoint := func(name string) *os.File {
@@ -155,3 +186,7 @@ func testDeviceExchange(t *testing.T, wire []byte, wallets *recovery.MultiWallet
 		t.Log("raw PTY exchange passed")
 	}
 }
+
+type bufferedLink struct{ bytes.Buffer }
+
+func (*bufferedLink) SetDeadline(time.Time) error { return nil }

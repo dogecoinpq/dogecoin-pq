@@ -136,6 +136,9 @@ func ServeDevice(link DeviceLink, deadline time.Time, wallets *recovery.MultiWal
 	result, err := SignOnDevice(bytes.NewReader(raw), address.Regtest, wallets, trusted, func(r DeviceReview) bool {
 		return confirm != nil && time.Now().Before(deadline) && confirm(r) && time.Now().Before(deadline)
 	})
+	if !time.Now().Before(deadline) {
+		return ErrTransport
+	}
 	if err != nil {
 		code := invalid
 		if errors.Is(err, ErrDeclined) {
@@ -145,9 +148,6 @@ func ServeDevice(link DeviceLink, deadline time.Time, wallets *recovery.MultiWal
 			return writeErr
 		}
 		return err
-	}
-	if !time.Now().Before(deadline) {
-		return ErrTransport
 	}
 	return sendReports(link, signed, id, result)
 }
@@ -175,8 +175,10 @@ func ExchangeDevice(link DeviceLink, deadline time.Time, unsigned []byte) ([]byt
 		return nil, err
 	}
 	var id sessionID
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil, err
+	for id == (sessionID{}) {
+		if _, err := rand.Read(id[:]); err != nil {
+			return nil, err
+		}
 	}
 	if err := sendReports(link, request, id, original); err != nil {
 		return nil, err
