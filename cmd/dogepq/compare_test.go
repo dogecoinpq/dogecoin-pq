@@ -26,8 +26,8 @@ func TestCompareL1CLIMarkdownAndJSON(t *testing.T) {
 	if err := json.Unmarshal(js.Bytes(), &rep); err != nil {
 		t.Fatalf("unmarshal compare report: %v", err)
 	}
-	if len(rep.Rows) != 8 || rep.AlgIDHex != "0x11" {
-		t.Fatalf("unexpected json report: rows=%d alg=%s", len(rep.Rows), rep.AlgIDHex)
+	if len(rep.Rows) != 8 || rep.LocalAlgIDHex != "0x11" || rep.DraftAlgIDHex != "none" || rep.DraftProfileSupported {
+		t.Fatalf("unexpected json report: rows=%d local=%s draft=%s supported=%v", len(rep.Rows), rep.LocalAlgIDHex, rep.DraftAlgIDHex, rep.DraftProfileSupported)
 	}
 
 	for _, bad := range [][]string{
