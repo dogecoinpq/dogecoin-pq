@@ -12,7 +12,7 @@
 Post-quantum Dogecoin transactions carry multi-kilobyte public keys and signatures (`ML-DSA-44`: 3,732 B pubkey+sig; `Hybrid 0x11`: 3,837 B; `SLH-DSA-SHA2-128s`: 7,888 B). Constrained hardware signers, cold-storage devices, and multi-party watch-only coordinators need a deterministic, strictly bounded interchange format that closes three real-world wallet failure modes:
 
 1. **Fee-Overpayment Attacks**: A compromised watch-only host could omit or falsify prevout values so a hardware display under-reports the miner fee. `PSBT-PQ v1` **mandates** the exact `Prevout` (`ValueKoinu` + `ScriptPubKey`) for **every** input in the envelope, and every `DIP-PQ-0003` `PQSigHash` commits to `hashAmounts` and `hashScriptPubKeys` across all inputs.
-2. **Fake Change-Label Attacks**: A compromised host could label an attacker-controlled address as "change". `PSBT-PQ v1` carries optional `ChangeOrigin` derivation metadata (`MasterFingerprint`, `AlgID`, hardened path) that the signer treats as **unverified hint data** (`DeclaredChangeKoinu`) until the device independently derives its own public key for that path and verifies `SHA256("dogecoin-pq:p2pqh:v1\x00" || alg || pubkey) == scriptPubKey[4:36]` in constant time (`VerifyOutputChange`).
+2. **Fake Change-Label Attacks**: A compromised host could label an attacker-controlled address as "change". `PSBT-PQ v1` carries optional `ChangeOrigin` derivation metadata (`MasterFingerprint`, `AlgID`, hardened path) that the signer treats strictly as **unverified hint data** (`UnverifiedDeclaredChangeKoinu`). `Inspect()` **never** subtracts unverified change from `ExternalOutputKoinu` (so `ExternalOutputKoinu == TotalOutputKoinu` conservatively). Only after the signer independently derives its own public key for that path and passes constant-time `VerifyOutputChange` via `InspectVerified()` is that output counted in `VerifiedChangeKoinu` and excluded from `ExternalOutputKoinu`.
 3. **Silent Legacy-Rule Fallback**: During opt-in migration ([`docs/legacy-wallet-migration.md`](legacy-wallet-migration.md)), a transaction may mix P2PQH outputs with legacy change or `OP_RETURN` outputs. `Inspect()` explicitly decodes every native `P2PQH` output to its network-bound Bech32m address (`dq`/`tdq`/`rdq`) and flags every non-P2PQH output (`IsLegacyOrOther = true`) so wallet UIs warn users clearly.
 
 `PSBT-PQ v1` **never** carries private keys, seeds, or secret key material.
@@ -26,6 +26,7 @@ Post-quantum Dogecoin transactions carry multi-kilobyte public keys and signatur
 | Magic | `0x44 0x50 0x51 0x50` (`"DPQP"`) | Unambiguously distinct from Bitcoin BIP-174 (`"psbt\xff"`) |
 | Format Version | `0x01` | Initial `PSBT-PQ v1` binary schema |
 | `EnvelopeID` Domain | `"dogecoin-pq:psbt-pq:v1"` | Domain-separated SHA-256 invariant commitment |
+| Account Fingerprint Domain | `"dogecoin-pq:psbt-pq-fingerprint:v1"` | 4-byte public account fingerprint from slot-0 external receive key |
 | Network IDs | `0x00` = `dq` (mainnet), `0x01` = `tdq` (testnet), `0x02` = `rdq` (regtest) | Prevents cross-network signing / combining |
 | `MaxEnvelopeBytes` | `524,288` (512 KiB) | Bounded RAM/buffer ceiling for SD/USB/animated-QR transfer |
 | `MaxInputs` | `128` | Bounded per-envelope input table |
@@ -33,6 +34,7 @@ Post-quantum Dogecoin transactions carry multi-kilobyte public keys and signatur
 | `MaxPathDepth` | `8` | Hardened-only BIP-32/DIP-PQ-0005 path depth ceiling |
 | `MaxScriptLen` | `10,000` bytes | Matches `pkg/txv3` script decoding bound |
 | Hardened Threshold | `0x80000000` | All derivation path indices MUST be hardened (`>= 0x80000000`) |
+| `MaxRepresentableHDIndex` | `0x7fffffff` (`2^31 - 1`) | Maximum `DIP-PQ-0005` `account` / `index` representable in hardened path elements |
 
 ---
 
@@ -78,6 +80,24 @@ PartialPQWitness :=
     sig                   = byte[sig_len]
 ```
 
+### 3.1 Canonical `DIP-PQ-0005` Origin Mapping & Account Fingerprint
+
+Because `DIP-PQ-0005` (`pkg/hd.Path`) stores `Account`, `Change`, and `Index` as raw `uint32` values while `DIP-PQ-0006` `KeyOrigin` reserves the high bit (`0x80000000`) to enforce hardened-only path elements:
+
+- **Canonical 5-level path**: `[44', 3', account', change', index']` where `44'` = `0x8000002c` (`DIP0005Purpose`), `3'` = `0x80000003` (`DogecoinCoinType`, SLIP-0044 Dogecoin), and each component is encoded as `0x80000000 | value`.
+- **Representable range**: `account ∈ [0, 0x7fffffff]`, `change ∈ [0, 2]` (`0` external, `1` internal change, `2` emergency), `index ∈ [0, 0x7fffffff]`. Any `DIP-PQ-0005` `account` or `index` `>= 0x80000000` is **non-representable** and MUST be rejected (`ErrNonRepresentablePath`) by `OriginFromHDPath`; `KeyOrigin.ToHDPath(net)` validates the exact `[44', 3', ...]` prefix, strips `0x80000000`, and validates the resulting `hd.Path`.
+- **4-byte public account fingerprint (`AccountFingerprint`)**:
+  ```text
+  fingerprint = SHA256(
+      "dogecoin-pq:psbt-pq-fingerprint:v1" || 0x00 ||
+      uint8(len(network)) || network ||
+      uint8(algID) ||
+      uint32_BE(account) ||
+      pubkey(network, algID, account, ChangeExternal=0, Index=0)
+  )[0:4]
+  ```
+  Because this fingerprint depends only on the public slot-0 receive key of the account, watch-only coordinators and air-gapped signers (including `pkg/recovery` single-account snapshots) compute the exact same 4-byte identifier without exposing any private key material.
+
 ### Mandatory Decode-Time Verification
 An implementation decoding a `PSBT-PQ v1` envelope MUST verify:
 1. `total_inputs_koinu >= total_outputs_koinu` using overflow-checked unsigned 64-bit math.
@@ -110,9 +130,9 @@ EnvelopeID = SHA256(
 ## 5. Air-Gapped Role Pipeline
 
 1. **Creator (`New`)**: Builds an unsigned envelope from a `Tx v3` and full `prevouts`, validates fee non-negativity, deep-copies all slices, and optionally attaches `KeyOrigin` / `ChangeOrigin` hints.
-2. **Inspector / Hardware Display (`Inspect`, `VerifyOutputChange`)**:
-   - Displays `EnvelopeID`, `Network`, exact `TotalInputKoinu`, `TotalOutputKoinu`, `FeeKoinu`, per-output Bech32m addresses, and explicit warnings for non-P2PQH outputs.
-   - Independently verifies any declared change output via `VerifyOutputChange(outputIdx, derivedPubKey)` before displaying it as "self change".
+2. **Inspector / Hardware Display (`Inspect`, `InspectVerified`, `VerifyOutputChange`)**:
+   - `Inspect()` displays `EnvelopeID`, `Network`, exact `TotalInputKoinu`, `TotalOutputKoinu`, `FeeKoinu`, conservative `ExternalOutputKoinu == TotalOutputKoinu`, `UnverifiedDeclaredChangeKoinu`, per-output Bech32m addresses, and explicit warnings for non-P2PQH outputs (`IsLegacyOrOther`) and outstanding legacy input verification (`LegacyVerificationOutstanding`).
+   - `InspectVerified(derivedChangePubKeys)` runs constant-time `VerifyOutputChange` on every supplied change output; only cryptographically verified change outputs are counted in `VerifiedChangeKoinu` and subtracted from `ExternalOutputKoinu`.
 3. **Air-Gapped Signer (`SignInput`, `SignMatching`)**:
    - Verifies `KeyPair` algorithm and constant-time `PubKeyHash` match against the input's `prevout_spk`.
    - Computes `PQSigHash` via a single `txv3.PrecomputeHashes` pass and attaches the verified `PartialSig`.
@@ -121,8 +141,8 @@ EnvelopeID = SHA256(
    - Merges envelopes that share the exact same `Network`, `EnvelopeID`, and per-input `SigHashType`.
    - Verifies every partial signature cryptographically; rejects conflicting partial signatures or conflicting key origins on the same index.
 5. **Finalizer (`Finalize`)**:
-   - Ensures every P2PQH input carries a valid `PartialSig` and every non-P2PQH input carries `WitnessEmpty (0x00)`.
-   - Produces a ready-to-broadcast `*txv3.Tx` after passing full `txv3.VerifyAllP2PQHInputs`.
+   - Scoped strictly to **native P2PQH inputs**: ensures every P2PQH input carries a valid `PartialSig` (`AllP2PQHInputsSigned == true`) and passes `txv3.VerifyAllP2PQHInputs`, while non-P2PQH inputs receive `WitnessEmpty (0x00)`.
+   - Produces an **offline `DIP-PQ-0003` extended `*txv3.Tx` prototype artifact**. Legacy Script validation on mixed inputs remains outstanding (not performed by `txv3.VerifyAllP2PQHInputs`), and stock Dogecoin Core 1.14.9 does not decode this extended `Tx v3` wire format.
 
 ---
 
@@ -143,6 +163,6 @@ Because unsigned envelopes stay well under 1 KiB even for multi-input transactio
 ## 7. Scope & Non-Goals
 
 - This specification and Go reference package (`pkg/psbtpq`) define an **offline, standalone `Tx v3` interchange prototype**.
-- It does **not** implement legacy ECDSA scriptSig signing for non-P2PQH inputs (mixed transactions preserve non-P2PQH `scriptSig` bytes and emit `WitnessEmpty` `0x00`).
-- It does **not** activate any consensus rule on Dogecoin mainnet, testnet, or regtest.
+- `AllP2PQHInputsSigned` and `Finalize()` verify **native P2PQH witnesses only**. Mixed transactions preserve non-P2PQH `scriptSig` bytes and emit `WitnessEmpty (0x00)`, leaving legacy Script verification **outstanding** (`LegacyVerificationOutstanding == true`).
+- Stock Dogecoin Core 1.14.9 does **not** decode this extended `Tx v3` wire format, and this package does **not** produce a broadcastable public-network transaction or activate any consensus rule on Dogecoin mainnet, testnet, or regtest.
 - Hardware wallet firmware integration (NFC/QR transport framing, secure element storage, display UX) requires separate device-specific security audits.

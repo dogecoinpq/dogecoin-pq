@@ -58,7 +58,7 @@
     "total_input_koinu": 150000000000,
     "total_output_koinu": 149900000000,
     "fee_koinu": 100000000,
-    "declared_change_koinu": 59900000000,
-    "external_output_koinu": 90000000000
+    "unverified_declared_change_koinu": 59900000000,
+    "conservative_external_output_koinu": 149900000000
   }
 }

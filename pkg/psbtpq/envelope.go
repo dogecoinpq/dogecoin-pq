@@ -24,6 +24,7 @@ import (
 	"math"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/hd"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
 )
@@ -35,6 +36,8 @@ const (
 	FormatVersion byte = 0x01
 	// EnvelopeIDDomain domain-separates the invariant EnvelopeID digest.
 	EnvelopeIDDomain = "dogecoin-pq:psbt-pq:v1"
+	// FingerprintDomain domain-separates the 4-byte public account fingerprint.
+	FingerprintDomain = "dogecoin-pq:psbt-pq-fingerprint:v1"
 
 	// Wire network identifiers.
 	netIDMainnet byte = 0x00
@@ -48,8 +51,15 @@ const (
 	MaxPathDepth     = 8
 	MaxScriptLen     = 10_000
 
-	// HardenedOffset is the BIP-32 / DIP-PQ-0005 hardened index bit (2^31).
+	// HardenedOffset is the BIP-32 / DIP-PQ-0006 hardened index bit (2^31).
 	HardenedOffset uint32 = 0x80000000
+	// MaxRepresentableHDIndex is the maximum DIP-PQ-0005 account/index value (2^31 - 1)
+	// that fits in a hardened 32-bit KeyOrigin path element without colliding with HardenedOffset.
+	MaxRepresentableHDIndex uint32 = HardenedOffset - 1
+	// DIP0005Purpose and DogecoinCoinType are the fixed hardened prefixes [44', 3']
+	// for canonical 5-level DIP-PQ-0005 <-> DIP-PQ-0006 origin paths.
+	DIP0005Purpose   uint32 = 44
+	DogecoinCoinType uint32 = 3
 )
 
 var (
@@ -61,6 +71,8 @@ var (
 	ErrNonMinimalCompact    = errors.New("psbtpq: non-minimal CompactSize encoding")
 	ErrInvalidOrigin        = errors.New("psbtpq: invalid key origin metadata")
 	ErrNonHardenedPath      = errors.New("psbtpq: derivation path must be hardened-only")
+	ErrNonRepresentablePath = errors.New("psbtpq: DIP-PQ-0005 path value exceeds hardened 31-bit range [0, 0x7fffffff]")
+	ErrInvalidHDMapping     = errors.New("psbtpq: key origin does not match canonical DIP-PQ-0005 path [44', 3', account', change', index']")
 	ErrValueOverflow        = errors.New("psbtpq: koinu value overflow")
 	ErrNegativeFee          = errors.New("psbtpq: total output value exceeds total input value")
 	ErrOutOfRange           = errors.New("psbtpq: input or output index out of range")
@@ -128,6 +140,89 @@ func cloneOrigin(o *KeyOrigin) *KeyOrigin {
 	return &cp
 }
 
+// AccountFingerprint computes the 4-byte public fingerprint identifying a
+// DIP-PQ-0005 account from its public slot-0 external receive key
+// (network, algID, account, ChangeExternal=0, Index=0) without touching any
+// private key material.
+func AccountFingerprint(net address.Network, alg pqc.AlgorithmID, account uint32, external0PubKey []byte) ([4]byte, error) {
+	var fp [4]byte
+	if _, err := encodeNetwork(net); err != nil {
+		return fp, err
+	}
+	spec, err := pqc.SpecOf(alg)
+	if err != nil {
+		return fp, err
+	}
+	if len(external0PubKey) != spec.PubKeyBytes {
+		return fp, fmt.Errorf("%w: got %d bytes, want %d", pqc.ErrInvalidKeySize, len(external0PubKey), spec.PubKeyBytes)
+	}
+	if account > MaxRepresentableHDIndex {
+		return fp, fmt.Errorf("%w: account=%d", ErrNonRepresentablePath, account)
+	}
+	h := sha256.New()
+	h.Write([]byte(FingerprintDomain))
+	h.Write([]byte{0x00, byte(len(net))})
+	h.Write([]byte(net))
+	h.Write([]byte{byte(alg)})
+	var acctBuf [4]byte
+	binary.BigEndian.PutUint32(acctBuf[:], account)
+	h.Write(acctBuf[:])
+	h.Write(external0PubKey)
+	copy(fp[:], h.Sum(nil)[:4])
+	return fp, nil
+}
+
+// OriginFromHDPath encodes a DIP-PQ-0005 hd.Path into the canonical 5-element
+// hardened DIP-PQ-0006 KeyOrigin path [44', 3', account', change', index'].
+// Rejects account or index values > MaxRepresentableHDIndex (0x7fffffff).
+func OriginFromHDPath(masterFingerprint [4]byte, p hd.Path) (KeyOrigin, error) {
+	if err := p.Validate(); err != nil {
+		return KeyOrigin{}, fmt.Errorf("%w: %v", ErrInvalidHDMapping, err)
+	}
+	if p.Account > MaxRepresentableHDIndex {
+		return KeyOrigin{}, fmt.Errorf("%w: account=%d", ErrNonRepresentablePath, p.Account)
+	}
+	if p.Index > MaxRepresentableHDIndex {
+		return KeyOrigin{}, fmt.Errorf("%w: index=%d", ErrNonRepresentablePath, p.Index)
+	}
+	return KeyOrigin{
+		MasterFingerprint: masterFingerprint,
+		Algorithm:         p.Algorithm,
+		Path: []uint32{
+			HardenedOffset | DIP0005Purpose,
+			HardenedOffset | DogecoinCoinType,
+			HardenedOffset | p.Account,
+			HardenedOffset | p.Change,
+			HardenedOffset | p.Index,
+		},
+	}, nil
+}
+
+// ToHDPath decodes a canonical 5-element hardened KeyOrigin path
+// [44', 3', account', change', index'] back into a validated DIP-PQ-0005 hd.Path
+// for network net.
+func (o KeyOrigin) ToHDPath(net address.Network) (hd.Path, error) {
+	if err := o.Validate(); err != nil {
+		return hd.Path{}, err
+	}
+	if len(o.Path) != 5 ||
+		o.Path[0] != (HardenedOffset|DIP0005Purpose) ||
+		o.Path[1] != (HardenedOffset|DogecoinCoinType) {
+		return hd.Path{}, ErrInvalidHDMapping
+	}
+	p := hd.Path{
+		Network:   net,
+		Algorithm: o.Algorithm,
+		Account:   o.Path[2] &^ HardenedOffset,
+		Change:    o.Path[3] &^ HardenedOffset,
+		Index:     o.Path[4] &^ HardenedOffset,
+	}
+	if err := p.Validate(); err != nil {
+		return hd.Path{}, fmt.Errorf("%w: %v", ErrInvalidHDMapping, err)
+	}
+	return p, nil
+}
+
 // InputRecord stores the prevout commitment, sighash configuration, optional
 // key origin, and optional partial PQ signature for one transaction input.
 type InputRecord struct {
@@ -172,27 +267,41 @@ type OutputSummary struct {
 	IsP2PQH         bool
 	Algorithm       pqc.AlgorithmID
 	Address         string
-	HasChangeOrigin bool // Unverified host hint until VerifyOutputChange succeeds
+	HasChangeOrigin bool // Unverified host hint unless ChangeVerified == true
+	ChangeVerified  bool // True only when VerifyOutputChange succeeded in InspectVerified
 	IsLegacyOrOther bool
 }
 
 // Summary provides exact, overflow-checked fee/value accounting and display rows.
+//
+// Security invariant: ExternalOutputKoinu is conservative and equals
+// TotalOutputKoinu - VerifiedChangeKoinu. Calling Inspect() leaves
+// VerifiedChangeKoinu == 0 so unverified host-declared change outputs are NEVER
+// subtracted from ExternalOutputKoinu; only outputs independently verified via
+// InspectVerified() reduce ExternalOutputKoinu.
+//
+// Scope invariant: AllP2PQHInputsSigned covers native P2PQH inputs only. When
+// LegacyInputCount > 0, LegacyVerificationOutstanding is true because legacy
+// Script validation is not performed by this package or pkg/txv3.
 type Summary struct {
-	EnvelopeID          [32]byte
-	Network             address.Network
-	TotalInputKoinu     uint64
-	TotalOutputKoinu    uint64
-	FeeKoinu            uint64
-	DeclaredChangeKoinu uint64
-	ExternalOutputKoinu uint64
-	P2PQHInputCount     int
-	SignedCount         int
-	UnsignedCount       int
-	IsComplete          bool
-	EstimatedWireBytes  int
-	EstimatedVBytes     int
-	Inputs              []InputSummary
-	Outputs             []OutputSummary
+	EnvelopeID                    [32]byte
+	Network                       address.Network
+	TotalInputKoinu               uint64
+	TotalOutputKoinu              uint64
+	FeeKoinu                      uint64
+	VerifiedChangeKoinu           uint64
+	UnverifiedDeclaredChangeKoinu uint64
+	ExternalOutputKoinu           uint64 // Conservative: TotalOutputKoinu - VerifiedChangeKoinu
+	P2PQHInputCount               int
+	LegacyInputCount              int
+	SignedCount                   int
+	UnsignedCount                 int
+	AllP2PQHInputsSigned          bool
+	LegacyVerificationOutstanding bool
+	EstimatedWireBytes            int
+	EstimatedVBytes               int
+	Inputs                        []InputSummary
+	Outputs                       []OutputSummary
 }
 
 // New creates a new unsigned PSBT-PQ v1 envelope from a DIP-PQ-0003 Tx v3 and
@@ -442,9 +551,28 @@ func (e *Envelope) VerifyOutputChange(outputIdx int, derivedPubKey []byte) error
 	return nil
 }
 
-// Inspect computes exact fee/value accounting and human-display summaries
-// without mutating the envelope.
+// Inspect computes exact conservative fee/value accounting and human-display
+// summaries without mutating the envelope. Host-declared change outputs are
+// reported in UnverifiedDeclaredChangeKoinu and are NOT subtracted from
+// ExternalOutputKoinu. To subtract independently verified self-change, call
+// InspectVerified with the signer's own derived change public keys.
 func (e *Envelope) Inspect() (*Summary, error) {
+	return e.InspectVerified(nil)
+}
+
+// InspectVerified computes exact fee/value accounting after cryptographically
+// verifying every (outputIdx -> derivedPubKey) entry via VerifyOutputChange.
+// Any verification failure aborts and returns an error. Only verified change
+// outputs are counted in VerifiedChangeKoinu and excluded from ExternalOutputKoinu.
+func (e *Envelope) InspectVerified(derivedChangePubKeys map[int][]byte) (*Summary, error) {
+	verified := make(map[int]bool, len(derivedChangePubKeys))
+	for outIdx, pubKey := range derivedChangePubKeys {
+		if err := e.VerifyOutputChange(outIdx, pubKey); err != nil {
+			return nil, err
+		}
+		verified[outIdx] = true
+	}
+
 	id, err := e.EnvelopeID()
 	if err != nil {
 		return nil, err
@@ -506,6 +634,7 @@ func (e *Envelope) Inspect() (*Summary, error) {
 			estWitnessBytes += 3 + compactSizeLen(uint64(spec.PubKeyBytes)) + spec.PubKeyBytes +
 				compactSizeLen(uint64(spec.SigBytes)) + spec.SigBytes
 		} else {
+			s.LegacyInputCount++
 			estWitnessBytes += 1 // WitnessEmpty
 		}
 		s.Inputs[i] = row
@@ -524,11 +653,13 @@ func (e *Envelope) Inspect() (*Summary, error) {
 
 		alg, pkHash, isP2PQH := txv3.ParseP2PQHScriptPubKey(out.ScriptPubKey)
 		hasChange := e.Outputs[i].ChangeOrigin != nil
+		isVerifiedChange := hasChange && verified[i]
 		row := OutputSummary{
 			Index:           i,
 			ValueKoinu:      val,
 			IsP2PQH:         isP2PQH,
 			HasChangeOrigin: hasChange,
+			ChangeVerified:  isVerifiedChange,
 			IsLegacyOrOther: !isP2PQH,
 		}
 		if isP2PQH {
@@ -539,12 +670,18 @@ func (e *Envelope) Inspect() (*Summary, error) {
 			}
 			row.Address = addr
 		}
-		if hasChange {
-			s.DeclaredChangeKoinu, err = addUint64(s.DeclaredChangeKoinu, val)
+		if isVerifiedChange {
+			s.VerifiedChangeKoinu, err = addUint64(s.VerifiedChangeKoinu, val)
 			if err != nil {
 				return nil, err
 			}
 		} else {
+			if hasChange {
+				s.UnverifiedDeclaredChangeKoinu, err = addUint64(s.UnverifiedDeclaredChangeKoinu, val)
+				if err != nil {
+					return nil, err
+				}
+			}
 			s.ExternalOutputKoinu, err = addUint64(s.ExternalOutputKoinu, val)
 			if err != nil {
 				return nil, err
@@ -557,7 +694,8 @@ func (e *Envelope) Inspect() (*Summary, error) {
 		return nil, fmt.Errorf("%w: outputs=%d > inputs=%d", ErrNegativeFee, s.TotalOutputKoinu, s.TotalInputKoinu)
 	}
 	s.FeeKoinu = s.TotalInputKoinu - s.TotalOutputKoinu
-	s.IsComplete = s.UnsignedCount == 0
+	s.AllP2PQHInputsSigned = s.UnsignedCount == 0
+	s.LegacyVerificationOutstanding = s.LegacyInputCount > 0
 	baseBytes := len(stripped)
 	s.EstimatedWireBytes = baseBytes + estWitnessBytes
 	weight := 4*baseBytes + estWitnessBytes
@@ -758,8 +896,15 @@ func Combine(envelopes ...*Envelope) (*Envelope, error) {
 	return base, nil
 }
 
-// Finalize builds and verifies the complete, ready-to-broadcast DIP-PQ-0003 Tx v3.
-// All P2PQH inputs must be signed and pass txv3.VerifyAllP2PQHInputs.
+// Finalize assembles an offline DIP-PQ-0003 extended Tx v3 from the envelope
+// and verifies all native P2PQH inputs via txv3.VerifyAllP2PQHInputs.
+//
+// Scope limits:
+//   - Only native P2PQH inputs are verified; non-P2PQH (legacy) inputs receive
+//     WitnessEmpty (0x00) and their legacy Script evaluation remains outstanding.
+//   - Stock Dogecoin Core 1.14.9 does not decode this extended Tx v3 wire format;
+//     the returned Tx is an offline prototype artifact, not broadcastable on any
+//     public Dogecoin network.
 func (e *Envelope) Finalize() (*txv3.Tx, error) {
 	finalTx := cloneUnsignedTx(e.tx)
 	finalTx.Witnesses = make([]txv3.PQWitnessEntry, len(e.Inputs))

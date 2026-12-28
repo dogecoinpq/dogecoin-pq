@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/hd"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/recovery"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
 )
 
@@ -107,16 +109,19 @@ func TestAirGappedLifecycleAllAlgorithms(t *testing.T) {
 				t.Fatalf("UnmarshalBase64: %v", err)
 			}
 
-			// Hardware signer inspects exact fee & verifies change output against derived pubkey.
+			// Hardware signer inspects exact fee conservatively before change verification.
 			sum, err := signerEnv.Inspect()
 			if err != nil {
 				t.Fatalf("Inspect: %v", err)
 			}
 			if sum.EnvelopeID != unsignedID || sum.TotalInputKoinu != 100_000_000_000 ||
 				sum.TotalOutputKoinu != 99_900_000_000 || sum.FeeKoinu != 100_000_000 ||
-				sum.DeclaredChangeKoinu != 29_900_000_000 || sum.ExternalOutputKoinu != 70_000_000_000 ||
-				sum.IsComplete || sum.UnsignedCount != 1 {
-				t.Fatalf("unexpected unsigned summary: %+v", sum)
+				sum.VerifiedChangeKoinu != 0 ||
+				sum.UnverifiedDeclaredChangeKoinu != 29_900_000_000 ||
+				sum.ExternalOutputKoinu != 99_900_000_000 ||
+				sum.AllP2PQHInputsSigned || sum.UnsignedCount != 1 ||
+				sum.LegacyVerificationOutstanding || sum.Outputs[1].ChangeVerified {
+				t.Fatalf("unexpected conservative unsigned summary: %+v", sum)
 			}
 			wantDestAddr, _ := address.EncodeP2PQH(address.Regtest, alg, destKey.PublicKey)
 			wantChangeAddr, _ := address.EncodeP2PQH(address.Regtest, alg, changeKey.PublicKey)
@@ -129,6 +134,19 @@ func TestAirGappedLifecycleAllAlgorithms(t *testing.T) {
 			}
 			if err := signerEnv.VerifyOutputChange(1, destKey.PublicKey); !errors.Is(err, ErrChangeMismatch) {
 				t.Fatalf("expected ErrChangeMismatch for wrong pubkey, got %v", err)
+			}
+			verifiedSum, err := signerEnv.InspectVerified(map[int][]byte{1: changeKey.PublicKey})
+			if err != nil {
+				t.Fatalf("InspectVerified: %v", err)
+			}
+			if verifiedSum.VerifiedChangeKoinu != 29_900_000_000 ||
+				verifiedSum.UnverifiedDeclaredChangeKoinu != 0 ||
+				verifiedSum.ExternalOutputKoinu != 70_000_000_000 ||
+				!verifiedSum.Outputs[1].ChangeVerified {
+				t.Fatalf("unexpected verified summary: %+v", verifiedSum)
+			}
+			if _, err := signerEnv.InspectVerified(map[int][]byte{1: destKey.PublicKey}); !errors.Is(err, ErrChangeMismatch) {
+				t.Fatalf("expected ErrChangeMismatch from InspectVerified(wrong key), got %v", err)
 			}
 
 			// Air-gapped signer signs input 0.
@@ -150,7 +168,7 @@ func TestAirGappedLifecycleAllAlgorithms(t *testing.T) {
 				t.Fatalf("UnmarshalBinary(signed): %v", err)
 			}
 			hostSum, err := hostEnv.Inspect()
-			if err != nil || !hostSum.IsComplete || hostSum.SignedCount != 1 || hostSum.UnsignedCount != 0 {
+			if err != nil || !hostSum.AllP2PQHInputsSigned || hostSum.SignedCount != 1 || hostSum.UnsignedCount != 0 || hostSum.LegacyVerificationOutstanding {
 				t.Fatalf("unexpected signed summary: %+v (%v)", hostSum, err)
 			}
 
@@ -288,7 +306,8 @@ func TestMultiPartyCombineAndMixedLegacyInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sum.IsComplete || sum.P2PQHInputCount != 2 || sum.SignedCount != 2 || sum.FeeKoinu != 500_000_000 {
+	if !sum.AllP2PQHInputsSigned || sum.P2PQHInputCount != 2 || sum.LegacyInputCount != 1 ||
+		!sum.LegacyVerificationOutstanding || sum.SignedCount != 2 || sum.FeeKoinu != 500_000_000 {
 		t.Fatalf("unexpected combined summary: %+v", sum)
 	}
 	if !sum.Inputs[2].IsLegacyOrOther || !sum.Outputs[1].IsLegacyOrOther {
@@ -559,11 +578,11 @@ func TestDeterministicVectors(t *testing.T) {
 			UnsignedWireBytes   int    `json:"unsigned_wire_bytes"`
 			UnsignedWireHex     string `json:"unsigned_wire_hex"`
 			UnsignedBase64      string `json:"unsigned_base64"`
-			TotalInputKoinu     uint64 `json:"total_input_koinu"`
-			TotalOutputKoinu    uint64 `json:"total_output_koinu"`
-			FeeKoinu            uint64 `json:"fee_koinu"`
-			DeclaredChangeKoinu uint64 `json:"declared_change_koinu"`
-			ExternalOutputKoinu uint64 `json:"external_output_koinu"`
+			TotalInputKoinu                 uint64 `json:"total_input_koinu"`
+			TotalOutputKoinu                uint64 `json:"total_output_koinu"`
+			FeeKoinu                        uint64 `json:"fee_koinu"`
+			UnverifiedDeclaredChangeKoinu   uint64 `json:"unverified_declared_change_koinu"`
+			ConservativeExternalOutputKoinu uint64 `json:"conservative_external_output_koinu"`
 		} `json:"expected"`
 	}
 
@@ -674,8 +693,215 @@ func TestDeterministicVectors(t *testing.T) {
 	if sum.TotalInputKoinu != vf.Expected.TotalInputKoinu ||
 		sum.TotalOutputKoinu != vf.Expected.TotalOutputKoinu ||
 		sum.FeeKoinu != vf.Expected.FeeKoinu ||
-		sum.DeclaredChangeKoinu != vf.Expected.DeclaredChangeKoinu ||
-		sum.ExternalOutputKoinu != vf.Expected.ExternalOutputKoinu {
+		sum.VerifiedChangeKoinu != 0 ||
+		sum.UnverifiedDeclaredChangeKoinu != vf.Expected.UnverifiedDeclaredChangeKoinu ||
+		sum.ExternalOutputKoinu != vf.Expected.ConservativeExternalOutputKoinu {
 		t.Fatalf("summary mismatch: %+v", sum)
+	}
+}
+
+func TestDIP0005OriginMappingAndRecoveryInterop(t *testing.T) {
+	// 1. Boundary & negative checks for DIP-PQ-0005 <-> DIP-PQ-0006 origin mapping.
+	fp := [4]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	maxPath := hd.Path{
+		Network:   address.Regtest,
+		Algorithm: pqc.AlgHybridSecp256k1MLDSA44,
+		Account:   MaxRepresentableHDIndex,
+		Change:    hd.ChangeEmergency,
+		Index:     MaxRepresentableHDIndex,
+	}
+	origMax, err := OriginFromHDPath(fp, maxPath)
+	if err != nil {
+		t.Fatalf("OriginFromHDPath(max representable): %v", err)
+	}
+	gotMax, err := origMax.ToHDPath(address.Regtest)
+	if err != nil || gotMax != maxPath {
+		t.Fatalf("ToHDPath(max) = (%+v, %v), want %+v", gotMax, err, maxPath)
+	}
+
+	// Non-representable values (>= 0x80000000) MUST be rejected.
+	for _, bad := range []hd.Path{
+		{Network: address.Regtest, Algorithm: pqc.AlgMLDSA44, Account: HardenedOffset, Change: 0, Index: 0},
+		{Network: address.Regtest, Algorithm: pqc.AlgMLDSA44, Account: 0, Change: 0, Index: HardenedOffset},
+		{Network: address.Regtest, Algorithm: pqc.AlgMLDSA44, Account: math.MaxUint32, Change: 0, Index: 0},
+	} {
+		if _, err := OriginFromHDPath(fp, bad); !errors.Is(err, ErrNonRepresentablePath) {
+			t.Fatalf("OriginFromHDPath(%+v) err = %v, want ErrNonRepresentablePath", bad, err)
+		}
+	}
+	// Non-canonical prefix / depth / change role MUST be rejected by ToHDPath.
+	for _, badOrig := range []KeyOrigin{
+		{MasterFingerprint: fp, Algorithm: pqc.AlgMLDSA44, Path: []uint32{HardenedOffset | 49, HardenedOffset | 3, HardenedOffset | 0, HardenedOffset | 0, HardenedOffset | 0}},
+		{MasterFingerprint: fp, Algorithm: pqc.AlgMLDSA44, Path: []uint32{HardenedOffset | 44, HardenedOffset | 3, HardenedOffset | 0, HardenedOffset | 0}},
+		{MasterFingerprint: fp, Algorithm: pqc.AlgMLDSA44, Path: []uint32{HardenedOffset | 44, HardenedOffset | 3, HardenedOffset | 0, HardenedOffset | 3, HardenedOffset | 0}},
+	} {
+		if _, err := badOrig.ToHDPath(address.Regtest); !errors.Is(err, ErrInvalidHDMapping) {
+			t.Fatalf("ToHDPath(%+v) err = %v, want ErrInvalidHDMapping", badOrig, err)
+		}
+	}
+
+	// 2. End-to-end interoperability with pkg/recovery encrypted snapshot restore:
+	//    generate account -> compute public AccountFingerprint -> retire original wallet ->
+	//    watch-only host constructs PSBT-PQ with OriginFromHDPath ->
+	//    air-gapped signer restores wallet, decodes origins via ToHDPath, verifies change,
+	//    signs, and finalizes offline.
+	plan := recovery.Plan{
+		Network:   address.Regtest,
+		Profile:   recovery.P2PQH,
+		Algorithm: pqc.AlgHybridSecp256k1MLDSA44,
+		Account:   7,
+		Counts:    [3]uint32{3, 2, 0},
+	}
+	w, snapshot, recKey, err := recovery.Generate(plan)
+	if err != nil {
+		t.Fatalf("recovery.Generate: %v", err)
+	}
+	defer clear(recKey)
+
+	_, slot0KP, err := w.P2PQHKey(hd.ChangeExternal, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctFP, err := AccountFingerprint(plan.Network, plan.Algorithm, plan.Account, slot0KP.PublicKey)
+	clear(slot0KP.PrivateKey)
+	if err != nil {
+		t.Fatalf("AccountFingerprint: %v", err)
+	}
+
+	inAddr, inKP0, err := w.P2PQHKey(hd.ChangeExternal, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(inKP0.PrivateKey)
+	chgAddr, chgKP0, err := w.P2PQHKey(hd.ChangeInternal, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(chgKP0.PrivateKey)
+	w.Close() // Retire original wallet completely before watch-only construction.
+
+	destKP, err := pqc.GenerateKey(pqc.AlgHybridSecp256k1MLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(destKP.PrivateKey)
+
+	inSpk, _, err := txv3.ScriptPubKeyFromAddress(inAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chgSpk, _, err := txv3.ScriptPubKeyFromAddress(chgAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destSpk := mustP2PQHScript(t, destKP)
+
+	tx := &txv3.Tx{
+		Version: txv3.Version3,
+		Inputs:  []txv3.TxIn{{PrevTxID: [32]byte{0x77}, PrevVout: 0, Sequence: 0xffffffff}},
+		Outputs: []txv3.TxOut{
+			{ValueKoinu: 120_000_000_000, ScriptPubKey: destSpk},
+			{ValueKoinu: 79_900_000_000, ScriptPubKey: chgSpk},
+		},
+	}
+	prevouts := []txv3.TxOut{{ValueKoinu: 200_000_000_000, ScriptPubKey: inSpk}}
+
+	env, err := New(address.Regtest, tx, prevouts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inOrigin, err := OriginFromHDPath(acctFP, hd.Path{Network: address.Regtest, Algorithm: plan.Algorithm, Account: 7, Change: hd.ChangeExternal, Index: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chgOrigin, err := OriginFromHDPath(acctFP, hd.Path{Network: address.Regtest, Algorithm: plan.Algorithm, Account: 7, Change: hd.ChangeInternal, Index: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.SetInputOrigin(0, inOrigin); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.SetOutputChangeOrigin(1, chgOrigin); err != nil {
+		t.Fatal(err)
+	}
+
+	wire, err := env.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Air-gapped signer restores wallet independently and derives solely from decoded KeyOrigin paths.
+	restored, err := recovery.Restore(snapshot, recKey, address.Regtest)
+	if err != nil {
+		t.Fatalf("recovery.Restore: %v", err)
+	}
+	defer restored.Close()
+
+	_, rSlot0, err := restored.P2PQHKey(hd.ChangeExternal, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredFP, err := AccountFingerprint(restored.Plan().Network, restored.Plan().Algorithm, restored.Plan().Account, rSlot0.PublicKey)
+	clear(rSlot0.PrivateKey)
+	if err != nil || restoredFP != acctFP {
+		t.Fatalf("restored AccountFingerprint=%x != %x (%v)", restoredFP, acctFP, err)
+	}
+
+	signerEnv, err := UnmarshalBinary(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Conservative display before verifying change output:
+	unverifiedSum, err := signerEnv.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unverifiedSum.ExternalOutputKoinu != 199_900_000_000 || unverifiedSum.VerifiedChangeKoinu != 0 || unverifiedSum.UnverifiedDeclaredChangeKoinu != 79_900_000_000 {
+		t.Fatalf("unverified display was not conservative: %+v", unverifiedSum)
+	}
+
+	// Decode origin paths back into DIP-PQ-0005 hd.Path without any external hint.
+	decInPath, err := signerEnv.Inputs[0].Origin.ToHDPath(signerEnv.Network)
+	if err != nil {
+		t.Fatalf("ToHDPath(input): %v", err)
+	}
+	decChgPath, err := signerEnv.Outputs[1].ChangeOrigin.ToHDPath(signerEnv.Network)
+	if err != nil {
+		t.Fatalf("ToHDPath(change): %v", err)
+	}
+	if decInPath.Account != 7 || decInPath.Change != hd.ChangeExternal || decInPath.Index != 2 ||
+		decChgPath.Account != 7 || decChgPath.Change != hd.ChangeInternal || decChgPath.Index != 1 {
+		t.Fatalf("unexpected decoded HD paths: in=%+v chg=%+v", decInPath, decChgPath)
+	}
+
+	_, derivedChgKP, err := restored.P2PQHKey(decChgPath.Change, decChgPath.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(derivedChgKP.PrivateKey)
+
+	verifiedSum, err := signerEnv.InspectVerified(map[int][]byte{1: derivedChgKP.PublicKey})
+	if err != nil {
+		t.Fatalf("InspectVerified: %v", err)
+	}
+	if verifiedSum.ExternalOutputKoinu != 120_000_000_000 || verifiedSum.VerifiedChangeKoinu != 79_900_000_000 ||
+		verifiedSum.UnverifiedDeclaredChangeKoinu != 0 || verifiedSum.FeeKoinu != 100_000_000 {
+		t.Fatalf("unexpected verified display summary: %+v", verifiedSum)
+	}
+
+	_, derivedInKP, err := restored.P2PQHKey(decInPath.Change, decInPath.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(derivedInKP.PrivateKey)
+	if err := signerEnv.SignInput(0, derivedInKP); err != nil {
+		t.Fatalf("SignInput(restored): %v", err)
+	}
+	finalTx, err := signerEnv.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if err := txv3.VerifyAllP2PQHInputs(finalTx, prevouts, address.Regtest); err != nil {
+		t.Fatalf("VerifyAllP2PQHInputs: %v", err)
 	}
 }
