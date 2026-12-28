@@ -107,3 +107,26 @@ process receives a wallet passphrase, node credentials or wallet path.
 The test harness alone drives signing and broadcast on isolated Regtest.
 Without Core, `TestWalletCLIRecovery` still runs a two-entry unsigned
 recovery exercise using the same subprocess path.
+
+### Native wallet preview on Regtest
+
+The disposable Linux overlay is built with wallet support (Berkeley DB
+5.3, Debian package `libdb5.3++-dev`). Nodes without a test wallet still
+start with `-disablewallet`. The experimental wallet method requires a
+wallet-enabled Regtest node with `-pqregtest=1 -pqdual=1 -pqwalletpreview=1`.
+It has no registration on stock Core or on public networks.
+
+`previewdualmigration txid vout dual_script change_address keep_koinu fee_koinu`
+takes one selected confirmed spendable P2PKH coin, a local dual script
+and a wallet-owned P2PKH change address. Amounts are positive integer
+koinu. The result contains unsigned transaction bytes, transfer amount,
+change and fee. The preview checks available coins, wallet fee and discard limits,
+and relevant outputs in local wallet history. It cannot establish global
+address freshness. Independently check destination ownership,
+freshness and the new wallet backup before use. No input reservation,
+key allocation, signing, unlocking or broadcast occurs during preview.
+
+`TestNativeWalletMigration` compares bytes with the Go planner and an
+independent template. The test then explicitly invokes stock signing
+and broadcast RPCs and verifies a spend by the restored dual signer.
+Dual keys remain outside CWallet. Only temporary test wallets are used.
