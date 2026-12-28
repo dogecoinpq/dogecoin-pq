@@ -64,12 +64,31 @@ func PubKeyHash(alg pqc.AlgorithmID, pubKey []byte) ([32]byte, error) {
 	return out, nil
 }
 
-// EncodeP2PQH encodes a post-quantum public key into a Bech32m P2PQH address.
-// Payload layout (34 bytes): [version(1B) || algID(1B) || SHA256(pubkey)(32B)].
-func EncodeP2PQH(net Network, alg pqc.AlgorithmID, pubKey []byte) (string, error) {
+// EncodeP2PQHHash encodes a 32-byte P2PQH public-key commitment into a Bech32m
+// address for the given network and algorithm without requiring the full public key.
+// Payload layout (34 bytes): [version(1B) || algID(1B) || pkHash(32B)].
+func EncodeP2PQHHash(net Network, alg pqc.AlgorithmID, pkHash [32]byte) (string, error) {
 	if net != Mainnet && net != Testnet && net != Regtest {
 		return "", fmt.Errorf("%w: unknown network %q", ErrInvalidAddress, net)
 	}
+	if _, err := pqc.SpecOf(alg); err != nil {
+		return "", err
+	}
+	raw := make([]byte, 34)
+	raw[0] = Version0
+	raw[1] = byte(alg)
+	copy(raw[2:], pkHash[:])
+
+	data5, err := convertBits(raw, 8, 5, true)
+	if err != nil {
+		return "", err
+	}
+	return bech32mEncode(string(net), data5)
+}
+
+// EncodeP2PQH encodes a post-quantum public key into a Bech32m P2PQH address.
+// Payload layout (34 bytes): [version(1B) || algID(1B) || SHA256(pubkey)(32B)].
+func EncodeP2PQH(net Network, alg pqc.AlgorithmID, pubKey []byte) (string, error) {
 	spec, err := pqc.SpecOf(alg)
 	if err != nil {
 		return "", err
@@ -81,16 +100,7 @@ func EncodeP2PQH(net Network, alg pqc.AlgorithmID, pubKey []byte) (string, error
 	if err != nil {
 		return "", err
 	}
-	raw := make([]byte, 34)
-	raw[0] = Version0
-	raw[1] = byte(alg)
-	copy(raw[2:], digest[:])
-
-	data5, err := convertBits(raw, 8, 5, true)
-	if err != nil {
-		return "", err
-	}
-	return bech32mEncode(string(net), data5)
+	return EncodeP2PQHHash(net, alg, digest)
 }
 
 // DecodeP2PQH parses and validates a Bech32m P2PQH address.
