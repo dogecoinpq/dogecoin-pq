@@ -173,7 +173,7 @@ func TestSingleWithoutOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, kind := range []byte{3, 0x83, 0, 4, 0xff} {
-		if _, err := tx.digest(1, prev, prev[1].ScriptPubKey, kind); !errors.Is(err, ErrTransaction) {
+		if _, err := tx.digest(1, prev[1].ScriptPubKey, kind); !errors.Is(err, ErrTransaction) {
 			t.Fatalf("hash type %02x: %v", kind, err)
 		}
 	}
