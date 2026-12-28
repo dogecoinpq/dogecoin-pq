@@ -78,9 +78,9 @@ func checkCustodySpend(t *testing.T, raw string, f dualFixture, amount int64) {
 	}
 }
 
-// Use only a second copy of our own two-slot test backup. Change the tags
+// Use only a second copy of our own synthetic test backup. Change the tags
 // without touching the BDB layout or the original copy used for recovery.
-func checkDamagedSlots(t *testing.T, bin string, wallet *node, pass string) {
+func checkDamagedSlots(t *testing.T, bin string, wallet *node, pass string, hdRoot bool) {
 	t.Helper()
 	snapshot, err := os.ReadFile(filepath.Join(wallet.backupDir, backupName))
 	if err != nil {
@@ -88,13 +88,17 @@ func checkDamagedSlots(t *testing.T, bin string, wallet *node, pass string) {
 	}
 	defer clear(snapshot)
 	marker := []byte("DPQ-SLOT-v1\x00")
+	size, minimum := 92, 2
+	if hdRoot {
+		size, minimum = 60, 1
+	}
 	damaged := 0
 	for rest := snapshot; ; {
 		i := bytes.Index(rest, marker)
 		if i < 0 {
 			break
 		}
-		end := i + len(marker) + 92
+		end := i + len(marker) + size
 		if end > len(rest) {
 			t.Fatal("incomplete test record")
 		}
@@ -102,15 +106,21 @@ func checkDamagedSlots(t *testing.T, bin string, wallet *node, pass string) {
 		rest = rest[end:]
 		damaged++
 	}
-	if damaged < 2 {
+	if damaged < minimum {
 		t.Fatal("missing test records")
 	}
 	copyNode := &node{backupDir: t.TempDir(), stopped: true}
 	if err := os.WriteFile(filepath.Join(copyNode.backupDir, backupName), snapshot, 0600); err != nil {
 		t.Fatal(err)
 	}
-	bad := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, restore: copyNode})
+	bad := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: hdRoot, restore: copyNode})
 	bad.must(t, "walletpassphrase", nil, pass, 120)
+	if hdRoot {
+		expectWalletError(t, bad, -4, "getdualrecipient", []int{0, 0, 0})
+		expectWalletError(t, bad, -4, "getdualbalance", []int{0, 0, 0}, 1)
+		expectWalletError(t, bad, -4, "initdualhd")
+		return
+	}
 	for _, i := range []int{0, 255} {
 		expectWalletError(t, bad, -4, "getdualkeyscript", i)
 		expectWalletError(t, bad, -4, "createdualkey", i)
@@ -162,7 +172,7 @@ func TestNativeCustody(t *testing.T) {
 	newPass := rand.Text()
 	n.must(t, "walletpassphrasechange", nil, pass, newPass)
 	n.must(t, "backupwallet", nil, backupName)
-	checkDamagedSlots(t, bin, n, newPass)
+	checkDamagedSlots(t, bin, n, newPass, false)
 	n.must(t, "walletpassphrase", nil, newPass, 120)
 	// Slot 1 is deliberately absent from the pre-funding snapshot.
 	n.must(t, create, nil, 1)
