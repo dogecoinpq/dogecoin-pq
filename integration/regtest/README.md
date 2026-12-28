@@ -130,3 +130,47 @@ key allocation, signing, unlocking or broadcast occurs during preview.
 independent template. The test then explicitly invokes stock signing
 and broadcast RPCs and verifies a spend by the restored dual signer.
 Dual keys remain outside CWallet. Only temporary test wallets are used.
+
+### Encrypted native dual custody on Regtest
+
+The optional custody experiment uses only disposable, encrypted Core
+wallets. Enable `-pqregtest=1 -pqdual=1 -pqwalletcustody=1` on a wallet-enabled
+Regtest overlay. The preview flag is independent. All three methods require
+an unlocked wallet. They never take or return a private key or passphrase.
+
+* `createdualkey slot` creates one independent secp256k1 key and ML-DSA-44
+  seed. Slots are integers 0 through 255. Creation never replaces an entry.
+  It returns the dual locking script only after reading the record back.
+  If the call is interrupted, check the slot before retrying.
+* `getdualkeyscript slot` authenticates the record and reconstructs its script.
+  Check the expected script against a restored backup before funding.
+* `signdualtransfer txid vout slot destination_slot destination_script input_koinu fee_koinu`
+  signs a single confirmed non-coinbase dual output to a different local
+  slot. Supply the exact lowercase destination script, input value and fee.
+  The result is signed transaction hex. Independently inspect it before
+  explicit broadcast. No reservation, automatic relay or fee estimation
+  occurs. Check freshness separately and use a new destination each time.
+
+The Berkeley DB key is the serialized pair (`pqdual1`, uint32 slot). The
+value is the exact marker `DPQ-SLOT-v1` plus NUL, 12-byte random nonce,
+64-byte ciphertext and 16-byte AES-256-GCM tag. The plaintext is a 32-byte
+EC scalar followed by a 32-byte ML-DSA seed. The wrapping key is
+HMAC-SHA256 under the unlocked wallet master key over
+`dogecoin-pq:regtest:wallet-slot:v1`, NUL and the big-endian uint32 slot.
+No new consensus format, address family or network activation is involved.
+
+**Back up wallet.dat after each creation.** Use Core's full `backupwallet`
+and keep a separate list of issued slots and expected public scripts.
+These random slots are outside the HD keypool, legacy text exports and
+Go recovery snapshots. An older snapshot omits later slots. A restored
+wallet can allocate such an index again with different keys. Compare
+issued scripts before resuming. There is no rollback detection, automatic
+dual balance discovery, external-recipient signing or stock-wallet support
+for these records. Never use a live wallet or public network.
+
+`TestNativeCustody` restores a pre-funding backup after a passphrase change,
+replays blocks, checks legacy change, independently verifies both native
+signatures with Go and confirms the explicit spend on two nodes. Negative
+cases include disabled custody, plaintext wallets, corrupt record tags,
+occupied and absent slots, wallet locks, unlock expiry, locked coins,
+incorrect destinations and inputs already spent in the mempool or chain.
