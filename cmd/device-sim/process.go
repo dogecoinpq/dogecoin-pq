@@ -29,6 +29,18 @@ type bootstrap struct {
 }
 
 func control(args []string, out, screen io.Writer) error {
+	if len(args) == 2 && (args[0] == "provision" || args[0] == "export-pin") {
+		return exportPin(args[0], args[1], os.Stdin, out, screen)
+	}
+	if len(args) == 3 && args[0] == "pair" {
+		return pair(args[1], args[2], os.Stdin)
+	}
+	if len(args) == 5 && args[0] == "paired" && args[2] != "" && (args[1] == "approve" || args[1] == "decline") {
+		return runSigner(args[1], out, screen, args[2], args[3], args[4])
+	}
+	if len(args) == 3 && args[0] == "--signer-child" && args[2] != "" && (args[1] == "approve" || args[1] == "decline") {
+		return childSigner(args[1], screen, args[2])
+	}
 	if len(args) == 3 && args[0] == "revoke" {
 		return psbtpq.PairStore(args[1]).Revoke(args[2])
 	}
@@ -39,12 +51,12 @@ func control(args []string, out, screen io.Writer) error {
 	case "process":
 		return isolated(args[1], out, screen)
 	case "--signer-child":
-		return childSigner(args[1], screen)
+		return childSigner(args[1], screen, "")
 	}
 	return errProcess
 }
 
-func childSigner(scenario string, screen io.Writer) error {
+func childSigner(scenario string, screen io.Writer, directory string) error {
 	socket := func(fd uintptr) (net.Conn, error) {
 		f := os.NewFile(fd, "device-link")
 		if f == nil {
@@ -66,7 +78,7 @@ func childSigner(scenario string, screen io.Writer) error {
 		return errProcess
 	}
 	defer link.Close()
-	id, pin, err := psbtpq.NewSimulatorIdentity()
+	id, pin, err := signerIdentity(directory, os.Stdin)
 	if err != nil {
 		return err
 	}
@@ -135,21 +147,40 @@ func socketPair() (net.Conn, *os.File, error) {
 }
 
 func isolated(scenario string, out, screen io.Writer) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return errProcess
-	}
 	dir, err := os.MkdirTemp("", "dpq-sim-")
 	if err != nil {
 		return errProcess
 	}
 	defer os.RemoveAll(dir)
+	return runSigner(scenario, out, screen, "", dir, "")
+}
+
+func runSigner(scenario string, out, screen io.Writer, directory, dir, expected string) error {
+	if dir == "" || (directory != "" && expected == "") {
+		return errProcess
+	}
+	if directory != "" {
+		device, err := os.Stat(directory)
+		registry, e := os.Stat(dir)
+		if err != nil || e != nil || os.SameFile(device, registry) {
+			return errProcess
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return errProcess
+	}
+
 	store := psbtpq.PairStore(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--signer-child", scenario)
 	cmd.Env = []string{"GOMAXPROCS=2"}
 	cmd.Stderr = screen
+	if directory != "" {
+		cmd.Args = append(cmd.Args, directory)
+		cmd.Stdin = os.Stdin
+	}
 	var host []net.Conn
 	for i := 0; i < 2; i++ {
 		if i == 1 && scenario != "revoke" {
@@ -181,11 +212,18 @@ func isolated(scenario string, out, screen io.Writer) error {
 	}()
 	raw, err := io.ReadAll(io.LimitReader(pipe, 65537))
 	var b bootstrap
-	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &b) != nil || store.Enroll(b.Pin, b.Fingerprint) != nil {
+	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &b) != nil {
 		return errProcess
 	}
+	if directory == "" {
+		if store.Enroll(b.Pin, b.Fingerprint) != nil {
+			return errProcess
+		}
+		expected = b.Fingerprint
+	}
+	// A persistent session uses only the pre-enrolled host record.
 	deadline := time.Now().Add(15 * time.Second)
-	result, err := store.Exchange(host[0], deadline, b.Fingerprint, b.Unsigned)
+	result, err := store.Exchange(host[0], deadline, expected, b.Unsigned)
 	if scenario == "decline" {
 		if !errors.Is(err, psbtpq.ErrDeclined) || result != nil {
 			return errProcess
