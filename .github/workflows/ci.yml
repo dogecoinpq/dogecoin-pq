@@ -20,6 +20,8 @@ jobs:
         run: go vet ./...
       - name: Test (race)
         run: go test -race -count=1 -v ./...
+      - name: Test the Regtest signer over a raw pseudo-terminal
+        run: python3 tools/check_device_link.py
       - name: Build CLI
         run: go build ./cmd/dogepq
 

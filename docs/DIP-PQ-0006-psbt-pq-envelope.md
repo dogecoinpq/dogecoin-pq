@@ -207,3 +207,54 @@ and fee. Require explicit user confirmation of the whole request. The
 adapter signs one key at a time, clears returned private bytes, verifies
 the assembled transaction, checks the exact response size and returns
 the signed envelope only after all checks pass. It does not broadcast.
+
+## Experimental device transport (DPQF v1, Regtest only)
+
+One fresh, ordered, full-duplex byte stream carries exactly one unsigned
+DPQP v1 request and one reply. Both endpoints set an absolute I/O deadline
+and close the link after success or failure. Local UI code must implement
+its own timeout and cancellation. An I/O deadline cannot interrupt a blocked
+display callback. Approval arriving after the deadline is discarded.
+Do not retry, resynchronize or reuse a link after a partial transfer.
+
+Each report has 64 bytes, excluding any adapter-specific HID report ID.
+All integers are little-endian.
+
+| Offset | Bytes | Contents |
+|---|---:|---|
+| 0 | 4 | ASCII DPQF |
+| 4 | 1 | Version 1 |
+| 5 | 1 | 1 unsigned request, 2 signed reply, 3 declined, 4 invalid |
+| 6 | 8 | Fresh random nonzero host session ID, echoed in the reply |
+| 14 | 2 | Contiguous report index starting at zero in each direction |
+| 16 | 2 | Total message bytes, 1 to 49152 |
+| 18 | 42 | Next payload bytes, zero pad only the last report |
+| 60 | 4 | CRC-32C (Castagnoli) over bytes 0 through 59 |
+
+Send exactly ceil(total/42) reports per message. Kind, session and total
+must remain constant. Status 3 and 4 carry a single zero byte. Invalid
+framing terminates the exchange without a status reply. For session bytes
+01 through 08, the framing-only example payload aabbcc yields this report
+(the payload itself is not a DPQP envelope).
+
+```text
+445051460101010203040506070800000300aabbcc0000000000000000000000000000000000000000000000000000000000000000000000000000004cf3786c
+```
+
+The device calls SignOnDevice with its own Regtest accounts, trusted UTXO
+table and local approval callback. The host verifies all required signatures
+and byte-compares the reply after stripping signatures with its original
+unsigned envelope, including all origins and sighash modes. An EnvelopeID
+comparison alone would omit metadata. Accept only a complete reply.
+
+CRC detects transmission errors. Session IDs associate reports within an
+exchange. Neither provides authentication, confidentiality, nor persistent
+replay protection. A replayed request still requires fresh device approval.
+Use a trusted local connection. The link carries public transaction data
+and sensitive wallet metadata. It cannot sign the legacy v2 migration or
+talk directly to an existing vendor application.
+
+Run `python3 tools/check_device_link.py` on Unix. This connects the host and
+signer through a fresh raw pseudo-terminal using disposable Regtest accounts.
+It also runs the in-memory approval, rejection and policy checks. Real HID
+adapters, APDUs, device memory, physical displays and firmware remain untested.
