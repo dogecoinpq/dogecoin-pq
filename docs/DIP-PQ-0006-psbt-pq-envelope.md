@@ -168,3 +168,42 @@ Because unsigned envelopes stay well under 1 KiB even for multi-input transactio
 - `AllP2PQHInputsSigned` and `Finalize()` verify **native P2PQH witnesses only**. Mixed transactions preserve non-P2PQH `scriptSig` bytes and emit `WitnessEmpty (0x00)`, leaving legacy Script verification **outstanding** (`LegacyVerificationOutstanding == true`).
 - Stock Dogecoin Core 1.14.9 does **not** decode this extended `Tx v3` wire format, and this package does **not** produce a broadcastable public-network transaction or activate any consensus rule on Dogecoin mainnet, testnet, or regtest.
 - Hardware wallet firmware integration (NFC/QR transport framing, secure element storage, display UX) requires separate device-specific security audits.
+
+## Constrained signer profile
+
+`psbtpq.SignOnDevice` is an optional Go reference adapter over the existing
+binary format. It consumes one request, ending at EOF. An APDU, QR or file
+transport must reassemble in order, enforce its own timeouts, and delimit
+one request. Device firmware and physical transports have not been tested.
+
+| Limit | Reference value |
+|---|---|
+| Binary request / response | 49,152 bytes each |
+| Input count | 1 to 8 |
+| Output count | 1 to 16 |
+| Modes | SIGHASH_ALL, final sequences, zero locktime |
+| Keys | Restored local P2PQH accounts only |
+
+The adapter reads at most the request cap plus one byte. Before display,
+each unsigned input adds one algorithm byte, two CompactSize lengths, the
+public key and the signature to the projected response. The presence flag
+already exists. Eight SLH-DSA-128s inputs exceed the response limit. These
+bounds cover transport bytes. The generic decoder, temporary copies,
+display state, Go runtime and signature library require additional memory.
+Measure peak RAM separately on the target before claiming support.
+
+The device pins the expected network and obtains an independently trusted
+UTXO table keyed by wire-order outpoint. Never derive that table from the
+coordinator envelope. Reject unknown or duplicate outpoints, mismatched
+amounts and scripts, partial signatures, non-native inputs or outputs and
+restricted modes. Derive each key locally from its canonical path. Check
+the account fingerprint and the complete commitment. Only an internal
+slot of a spending account qualifies for automatic change. Undeclared
+outputs stay external. A refused or retired signer returns no envelope.
+
+The callback runs on a trusted display and receives detached rows and
+paths. Show the network, accounts, each address, amount, change status
+and fee. Require explicit user confirmation of the whole request. The
+adapter signs one key at a time, clears returned private bytes, verifies
+the assembled transaction, checks the exact response size and returns
+the signed envelope only after all checks pass. It does not broadcast.
