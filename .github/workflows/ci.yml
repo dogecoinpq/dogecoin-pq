@@ -14,6 +14,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
+      - name: Check public P2PQH and HD address vectors independently
+        run: python3 tools/check_p2pqh_vectors.py
       - name: Vet
         run: go vet ./...
       - name: Test (race)

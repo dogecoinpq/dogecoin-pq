@@ -15,7 +15,9 @@ import (
 	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/audit"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/hd"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/recovery"
 )
 
 const fixtureAmount = int64(500000 * 100000000)
@@ -30,18 +32,12 @@ type dualFixture struct {
 	outputValue int64
 }
 
-func newDual(t *testing.T) dualFixture {
+func dualSlot(t *testing.T, w *recovery.Wallet, branch uint32) dualFixture {
 	t.Helper()
-	ec, err := secp256k1.GeneratePrivateKey()
+	ec, pq, err := w.DualKeys(branch, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(ec.Zero)
-	pq, err := pqc.GenerateKey(pqc.AlgMLDSA44)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { clear(pq.PrivateKey) })
 	hash, err := address.PubKeyHash(pq.Algorithm, pq.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -55,10 +51,54 @@ func newDual(t *testing.T) dualFixture {
 	return dualFixture{ec: ec, pq: pq, program: spk, destination: spk, outputValue: fixtureAmount - 100000000}
 }
 
+func (f dualFixture) retire() {
+	f.ec.Zero()
+	clear(f.pq.PrivateKey)
+}
+
+// Retain only the two public scripts and the two backup artifacts. No original
+// signing key survives until the funding transaction is confirmed.
+func prepareDual(t *testing.T) ([]byte, func() dualFixture) {
+	t.Helper()
+	w, blob, key, err := recovery.Generate(recovery.Plan{
+		Network: address.Regtest, Profile: recovery.DualRegtest,
+		Algorithm: pqc.AlgHybridSecp256k1MLDSA44, Counts: [3]uint32{1, 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { clear(key) })
+	defer w.Close()
+	receive, change := dualSlot(t, w, hd.ChangeExternal), dualSlot(t, w, hd.ChangeInternal)
+	spk, next := receive.program, change.program
+	receive.retire()
+	change.retire()
+	if bytes.Equal(spk, next) {
+		t.Fatal("reused receive script for change")
+	}
+	return spk, func() dualFixture {
+		t.Helper()
+		recovered, err := recovery.Restore(blob, key, address.Regtest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer recovered.Close()
+		f := dualSlot(t, recovered, hd.ChangeExternal)
+		t.Cleanup(f.retire)
+		rotated := dualSlot(t, recovered, hd.ChangeInternal)
+		defer rotated.retire()
+		if !bytes.Equal(f.program, spk) || !bytes.Equal(rotated.program, next) {
+			t.Fatal("restored dual receive or change script mismatch")
+		}
+		f.destination = rotated.program
+		t.Log("restored both dual scripts from the encrypted snapshot after funding")
+		return f
+	}
+}
+
 func fundDual(t *testing.T, n *node) (dualFixture, string) {
 	t.Helper()
-	f := newDual(t)
-	spk := f.program
+	spk, restore := prepareDual(t)
 	var blocks []string
 	n.must(t, "generatedualfixture", &blocks, hex.EncodeToString(spk[6:38])+hex.EncodeToString(spk[46:66]))
 	if len(blocks) != 1 {
@@ -79,6 +119,7 @@ func fundDual(t *testing.T, n *node) (dualFixture, string) {
 		t.Fatal("unexpected locking script")
 	}
 	slices.Reverse(id)
+	f := restore()
 	f.outpoint = [32]byte(id)
 	return f, blocks[0]
 }
@@ -311,7 +352,7 @@ func TestDualAdmissionAndRelay(t *testing.T) {
 			ScriptPubKey  struct{ Hex string }
 		}
 		n.must(t, "gettxout", &coin, txid, 0, false)
-		if coin.Confirmations != 1 || coin.ScriptPubKey.Hex != hex.EncodeToString(f.program) {
+		if coin.Confirmations != 1 || coin.ScriptPubKey.Hex != hex.EncodeToString(f.destination) {
 			t.Fatal("confirmed UTXO mismatch")
 		}
 	}

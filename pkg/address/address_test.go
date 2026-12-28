@@ -54,3 +54,22 @@ func TestEncodeDecodeP2PQH(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchesPublicKeyChecksMetadata(t *testing.T) {
+	short := []byte{1}
+	h, err := PubKeyHash(pqc.AlgMLDSA44, short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Decoded{Network: Regtest, Algorithm: pqc.AlgMLDSA44, PubKeyHash: h}
+	if d.MatchesPublicKey(short) {
+		t.Fatal("accepted invalid public key size")
+	}
+	d.Version = 1
+	if d.MatchesPublicKey(short) {
+		t.Fatal("accepted non-P2PQH version")
+	}
+	if _, err := DecodeP2PQH("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn"); err == nil {
+		t.Fatal("accepted legacy address as P2PQH")
+	}
+}
