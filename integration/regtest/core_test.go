@@ -25,11 +25,13 @@ import (
 
 type node struct {
 	url, auth string
+	peer      string
 	client    *http.Client
 }
 
 type rpcError struct {
-	Code int `json:"code"`
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 func (e *rpcError) Error() string { return fmt.Sprintf("Core RPC error %d", e.Code) }
@@ -92,6 +94,13 @@ func startCore(t *testing.T) *node {
 
 func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 	t.Helper()
+	return startNode(t, bin, options{pq: enablePQ})
+}
+
+type options struct{ pq, dual, listen, standard bool }
+
+func startNode(t *testing.T, bin string, opts options) *node {
+	t.Helper()
 	if !filepath.IsAbs(bin) {
 		t.Fatal("Core daemon must be an absolute executable path")
 	}
@@ -101,10 +110,24 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
+	var peer string
+	if opts.listen {
+		p, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			listener.Close()
+			t.Fatal(err)
+		}
+		peer = p.Addr().String()
+		if err := p.Close(); err != nil {
+			listener.Close()
+			t.Fatal(err)
+		}
+	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
 	n := &node{
+		peer: peer,
 		url:  fmt.Sprintf("http://127.0.0.1:%d", port),
 		auth: rand.Text(),
 		client: &http.Client{
@@ -119,10 +142,21 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 	}
 	cmd := exec.Command(bin,
 		"-datadir="+dir, "-regtest", "-server", "-disablewallet",
-		"-listen=0", "-connect=0", "-dnsseed=0", "-discover=0", "-upnp=0",
+		"-listenonion=0", "-dns=0", "-connect=0", "-dnsseed=0", "-discover=0", "-upnp=0",
 		"-rpcbind=127.0.0.1", fmt.Sprintf("-rpcport=%d", port),
 	)
-	if enablePQ {
+	if opts.listen {
+		cmd.Args = append(cmd.Args, "-listen=1", "-bind="+peer, "-onlynet=ipv4")
+	} else {
+		cmd.Args = append(cmd.Args, "-listen=0")
+	}
+	if opts.standard {
+		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")
+	}
+	if opts.dual {
+		cmd.Args = append(cmd.Args, "-pqdual=1")
+	}
+	if opts.pq {
 		cmd.Args = append(cmd.Args, "-pqregtest=1")
 	}
 	cmd.Env = []string{"HOME=" + dir, "LANG=C"}

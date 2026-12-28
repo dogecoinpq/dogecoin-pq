@@ -57,11 +57,15 @@ func TestPQCoreInterop(t *testing.T) {
 	}
 	stock := startCore(t)
 	disabled := launchCore(t, binary, false)
-	for _, n := range []*node{stock, disabled} {
+	dualOnly := startNode(t, binary, options{dual: true})
+	for _, n := range []*node{stock, disabled, dualOnly} {
 		expectCode(t, n, "generatepqfixture", "00", -32601)
 		expectCode(t, n, "checkpqinput", "00", -32601)
 	}
 	pq := launchCore(t, binary, true)
+	for _, n := range []*node{stock, disabled, dualOnly, pq} {
+		expectCode(t, n, "generatedualfixture", "00", -32601)
+	}
 	expectCode(t, pq, "generatepqfixture", "00", -8)
 	kp, err := pqc.GenerateKey(pqc.AlgMLDSA44)
 	if err != nil {
