@@ -43,13 +43,27 @@ under both signatures to a fresh dual output. Both transactions must confirm
 on both nodes. The separate peer test checks a rule disagreement over P2P
 and convergence on a longer valid branch.
 
+## Encrypted historical backup
+
+The Linux harness also uses the checksum-pinned [Core 1.14.6 release](https://github.com/dogecoin/dogecoin/releases/tag/v1.14.6).
+It creates two disposable addresses, encrypts the wallet with a fresh random
+passphrase and waits for Core to exit before copying the closed database.
+Only then does a separate 1.14.9 node mine to the saved receive address.
+A fresh 1.14.9 wallet restores the copy and replays the blocks. Signing
+while locked must fail. The harness checks rejection of an incorrect
+passphrase and confirms that a legacy message signature verifies only for
+the original message. It signs the migration, locks the wallet again and
+later unlocks it to spend ordinary change. The harness never accepts a
+user wallet or exports a private key. The old binary runs on loopback with
+peer discovery and outbound peer connections disabled.
+
 ## Limits
 
 An external builder supplies the experimental script. Raw signing proves
 neither safe display by the old wallet UI nor a production migration workflow.
-The harness restores the new destination from a separate [encrypted account snapshot](DIP-PQ-0005-wallet-derivation-and-recovery.md). It exercises one unencrypted Core wallet and
-one script type under permissive Regtest policy. Hardware devices, encrypted
-and historical wallet backups, multi-party policies, fee selection and
+The harness restores the new destination from a separate [encrypted account snapshot](DIP-PQ-0005-wallet-derivation-and-recovery.md). It exercises unencrypted 1.14.9 and encrypted 1.14.6 fixtures with one legacy
+script type under permissive Regtest policy. Hardware devices, other wallet
+formats, multi-party policies, fee selection and
 standard network relay require separate tests.
 
 The first spend remains authorized by ordinary ECDSA. It reveals the legacy
