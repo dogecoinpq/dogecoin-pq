@@ -39,3 +39,14 @@ func planRegtest(args []string, src io.Reader, dst io.Writer) error {
 	}
 	return json.NewEncoder(dst).Encode(p)
 }
+
+func reconcileRegtest(args []string, src io.Reader, dst io.Writer) error {
+	if len(args) != 2 || args[0] != "-expect" {
+		return errors.New("reconcile-regtest requires one independently saved plan ID")
+	}
+	report, err := migration.ReconcileRegtest(src, args[1])
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(dst).Encode(report)
+}

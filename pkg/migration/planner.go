@@ -68,27 +68,31 @@ type Preview struct {
 // ReadInventory bounds both the document and parser depth. Reject duplicate
 // and case-aliased keys before decoding to Go's case-insensitive struct fields.
 func ReadInventory(r io.Reader) (Inventory, error) {
-	const limit = 4 << 20
+	var inv Inventory
+	err := readDocument(r, 4<<20, 4, &inv)
+	return inv, err
+}
+
+func readDocument(r io.Reader, limit int64, depth int, dst any) error {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil || len(data) > limit {
-		return Inventory{}, ErrInventory
+	if err != nil || int64(len(data)) > limit {
+		return ErrInventory
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	if !uniqueFields(d, 0) {
-		return Inventory{}, ErrInventory
+	if !uniqueFields(d, depth) {
+		return ErrInventory
 	}
 	d = json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
-	var inv Inventory
-	if d.Decode(&inv) != nil || d.Decode(new(any)) != io.EOF {
-		return Inventory{}, ErrInventory
+	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
+		return ErrInventory
 	}
-	return inv, nil
+	return nil
 }
 
-func uniqueFields(d *json.Decoder, depth int) bool {
-	if depth > 4 {
+func uniqueFields(d *json.Decoder, remaining int) bool {
+	if remaining < 0 {
 		return false
 	}
 	tok, err := d.Token()
@@ -117,7 +121,7 @@ func uniqueFields(d *json.Decoder, depth int) bool {
 			}
 			seen[key] = true
 		}
-		if !uniqueFields(d, depth+1) {
+		if !uniqueFields(d, remaining-1) {
 			return false
 		}
 	}
