@@ -30,7 +30,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: device-sim approve|decline|wrong-pin or device-sim process approve|decline|revoke\n  device-sim provision|export-pin <device-dir> < wrapping-key\n  device-sim pair <registry-dir> <fingerprint> < public-pin\n  device-sim paired approve|decline <device-dir> <registry-dir> <fingerprint> < wrapping-key\n  device-sim rotate <new-device-dir> <registry-dir> <old-fingerprint> <new-fingerprint> < new-wrapping-key\n  device-sim revoke <registry-dir> <fingerprint>")
+		fmt.Fprintln(os.Stderr, "usage: device-sim approve|decline|wrong-pin or device-sim process approve|decline|revoke\n  device-sim provision|export-pin <device-dir> < wrapping-key\n  device-sim pair <registry-dir> <fingerprint> < public-pin\n  device-sim paired approve|decline <device-dir> <registry-dir> <fingerprint> < wrapping-key\n  device-sim report-lost <registry-dir> <old-fingerprint>\n  device-sim rotate|recover-lost <new-device-dir> <registry-dir> <old-fingerprint> <new-fingerprint> < new-wrapping-key\n  device-sim revoke <registry-dir> <fingerprint>")
 		os.Exit(2)
 	}
 	if err := simulate(os.Args[1], os.Stdout); err != nil {

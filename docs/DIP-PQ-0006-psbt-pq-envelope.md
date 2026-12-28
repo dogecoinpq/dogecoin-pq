@@ -424,3 +424,28 @@ or restore an older registry to regain access. A different successor
 cannot resume that operation. Retain the registry independently of
 the device. Review active sessions before rotating, since revocation
 cannot recall a previously delivered signature.
+
+### Lost-device workflow
+
+1. With the independent host registry and recorded fingerprint, immediately
+   run `device-sim report-lost REGISTRY OLD_FINGERPRINT`. No device,
+   wrapping key or replacement is needed. The host denies this identity
+   from now on. Do not wait for a replacement before reporting loss.
+2. Provision a fresh identity separately. Independently check the new
+   full fingerprint. Run `device-sim recover-lost NEW_DEVICE REGISTRY OLD_FINGERPRINT NEW_FINGERPRINT`
+   with only the new wrapping key on stdin. The replacement proves both
+   new keys. Retry only the same target after interruption.
+3. Restore spending accounts separately from their own protected backup.
+   Verify addresses, balances and change before signing. The simulator CLI
+   only demonstrates identity replacement. The multi-account test also
+   restores a synthetic wallet and verifies both signed inputs.
+
+A loss report is a non-replacing denial marker with ASCII
+`dogecoin-pq:lost:regtest:v1`, a zero byte and the original 32-byte
+fingerprint. The separate marker appends `.replacement` to that filename
+and binds one successor via ASCII `dogecoin-pq:loss-replacement:regtest:v1`,
+a zero byte and the new 32-byte fingerprint. A plain revocation or
+rotation cannot be converted to a loss report. Keep both records and
+protect the registry from rollback. The trusted host authorizes recovery.
+Host denial cannot erase the missing device or stop someone who has
+copied spending keys. No funds or on-chain permissions move here.

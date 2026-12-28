@@ -14,7 +14,7 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "--signer-child", "rotate", "revoke", "pair", "paired", "export-pin", "provision":
+		case "--signer-child", "rotate", "report-lost", "recover-lost", "revoke", "pair", "paired", "export-pin", "provision":
 			main()
 			return
 		}
@@ -116,6 +116,18 @@ func TestPersistentSignerProcesses(t *testing.T) {
 	run(false, wrong, "rotate", replacement, reg, fp, newFP)
 	run(false, newPin, "pair", reg, newFP)
 	run(false, wrong, "paired", "approve", replacement, reg, newFP)
+	lossRegistry := t.TempDir()
+	if err := os.Chmod(lossRegistry, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run(true, pin, "pair", lossRegistry, fp)
+	run(false, wrong, "recover-lost", replacement, lossRegistry, fp, newFP)
+	run(true, nil, "report-lost", lossRegistry, fp)
+	run(false, key, "paired", "approve", dev, lossRegistry, fp)
+	run(false, key, "recover-lost", replacement, lossRegistry, fp, newFP)
+	run(true, wrong, "recover-lost", replacement, lossRegistry, fp, newFP)
+	run(true, wrong, "paired", "approve", replacement, lossRegistry, newFP)
+	run(false, key, "paired", "approve", dev, lossRegistry, fp)
 	run(true, nil, "revoke", reg, fp)
 	run(false, key, "paired", "approve", dev, reg, fp)
 	run(false, pin, "pair", reg, fp)
