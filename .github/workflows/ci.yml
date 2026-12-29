@@ -24,6 +24,10 @@ jobs:
         run: go test -race -count=1 -v ./...
       - name: Test the Regtest signer over a raw pseudo-terminal
         run: python3 tools/check_device_link.py
+      - name: Sample verification costs on one logical CPU
+        run: |
+          go version
+          go test -run '^$' -bench '^BenchmarkBlockInputVerification$' -benchtime=300ms -count=3 -cpu=1 ./pkg/txv3
       - name: Build CLI
         run: go build ./cmd/dogepq
 
