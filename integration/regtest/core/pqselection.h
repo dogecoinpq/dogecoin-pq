@@ -26,7 +26,7 @@ struct OwnedCoin
     HDPosition path;
 };
 
-// Two fixed banks retain the first indexed account and one replaceable account. Each key
+// Pin the first indexed account. Rotate the remaining banks on overflow. Each key
 // reveals neither the account number nor a per-address lookup token.
 class IndexDB : public InputDB
 {
@@ -35,7 +35,9 @@ class IndexDB : public InputDB
     {
         return std::make_pair(std::string("pqhdshard1"), shard);
     }
+    const std::string cursor{"pqhdnext1"};
     uint32_t target = 0;
+    bool rotate = false;
 
     static std::pair<std::string, uint32_t> CheckpointKey(uint32_t slot)
     {
@@ -53,6 +55,7 @@ class IndexDB : public InputDB
             ++count;
         }
         WalletCheck(count % INDEX_SHARDS == 0 && !(count && Present(legacy)));
+        WalletCheck(!Present(cursor) || count == INDEX_BANKS*INDEX_SHARDS);
         return count / INDEX_SHARDS;
     }
 
@@ -61,7 +64,7 @@ class IndexDB : public InputDB
         SealedSlot sealed{SHARD_BYTES+28, {}};
         CKeyingMaterial page;
         WalletCheck(Read(Key(i), sealed) &&
-                    pwalletMain->CryptRegtestSlot(false, HD_INDEX+1+i, page, sealed.record));
+                    pwalletMain->CryptRegtestSlot(false, PageSlot(i), page, sealed.record));
         ++reads;
         return page;
     }
@@ -90,7 +93,14 @@ public:
                         pwalletMain->CryptRegtestSlot(false, HD_INDEX, plain, sealed.record));
             return ReadBE32(plain.data()) == account;
         }
-        target = banks ? INDEX_SHARDS : 0;
+        rotate = banks == INDEX_BANKS;
+        uint32_t bankToWrite = banks;
+        if (rotate) {
+            bankToWrite = 1;
+            if (Present(cursor)) WalletCheck(Read(cursor, bankToWrite));
+            WalletCheck(bankToWrite > 0 && bankToWrite < INDEX_BANKS);
+        }
+        target = bankToWrite*INDEX_SHARDS;
         for (uint32_t bank = 0; bank < banks; ++bank) {
             plain.resize(INDEX_BYTES);
             for (uint32_t i = 0; i < INDEX_SHARDS; ++i) {
@@ -107,7 +117,7 @@ public:
     void Save(uint32_t slot, CKeyingMaterial& data)
     {
         SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
-        WalletCheck(slot < CHECKPOINT_SLOTS && data.size() == CHECKPOINT_BYTES &&
+        WalletCheck(slot < CHECKPOINT_TOTAL && data.size() == CHECKPOINT_BYTES &&
                     pwalletMain->CryptRegtestSlot(true, CHECKPOINT_BASE+slot, data, sealed.record));
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
         WalletCheck(activeTxn && Write(CheckpointKey(slot), sealed) && TxnCommit());
@@ -118,7 +128,7 @@ public:
     {
         SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
         CKeyingMaterial data;
-        WalletCheck(slot < CHECKPOINT_SLOTS && Read(CheckpointKey(slot), sealed) &&
+        WalletCheck(slot < CHECKPOINT_TOTAL && Read(CheckpointKey(slot), sealed) &&
                     pwalletMain->CryptRegtestSlot(false, CHECKPOINT_BASE+slot, data, sealed.record));
         return data;
     }
@@ -126,7 +136,7 @@ public:
     void Discard(uint32_t slot)
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        WalletCheck(activeTxn && slot < CHECKPOINT_SLOTS && Erase(CheckpointKey(slot)) && TxnCommit());
+        WalletCheck(activeTxn && slot < CHECKPOINT_TOTAL && Erase(CheckpointKey(slot)) && TxnCommit());
         IncrementUpdateCounter();
     }
 
@@ -139,8 +149,12 @@ public:
             std::copy_n(plain.begin(), 4, page.begin());
             std::copy_n(plain.begin()+4+i*SHARD_PATHS*32, SHARD_PATHS*32, page.begin()+4);
             SealedSlot sealed{SHARD_BYTES+28, {}};
-            WalletCheck(pwalletMain->CryptRegtestSlot(true, HD_INDEX+1+target+i, page, sealed.record) &&
+            WalletCheck(pwalletMain->CryptRegtestSlot(true, PageSlot(target+i), page, sealed.record) &&
                         Write(Key(target+i), sealed));
+        }
+        if (rotate) {
+            const uint32_t next = 1 + (target/INDEX_SHARDS) % (INDEX_BANKS-1);
+            WalletCheck(Write(cursor, next));
         }
         if (Present(legacy)) WalletCheck(Erase(legacy));
         WalletCheck(TxnCommit());
@@ -151,7 +165,8 @@ public:
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
         WalletCheck(activeTxn != nullptr);
-        for (uint32_t slot = 0; slot < CHECKPOINT_SLOTS; ++slot)
+        if (Present(cursor)) WalletCheck(Erase(cursor));
+        for (uint32_t slot = 0; slot < CHECKPOINT_TOTAL; ++slot)
             if (Present(CheckpointKey(slot))) WalletCheck(Erase(CheckpointKey(slot)));
         for (uint32_t i = 0; i < INDEX_SHARDS*INDEX_BANKS; ++i)
             if (Present(Key(i))) WalletCheck(Erase(Key(i)));
@@ -499,7 +514,11 @@ class DiscoveryWorker
     {
         const uint256 id = GetRandHash();
         const uint32_t account, shard, slice;
-        Job(uint32_t a, uint32_t s, uint32_t limit) : account(a), shard(s), slice(limit) {}
+        const uint32_t autoSlot;
+        Job(uint32_t a, uint32_t s, uint32_t limit, uint32_t slot)
+            : account(a), shard(s), slice(limit), autoSlot(slot) {}
+        bool Automatic() const { return autoSlot < CHECKPOINT_TOTAL; }
+        unsigned int writes = 0;
         std::atomic<bool> cancel{false};
         CKeyingMaterial saved;
         uint32_t restored = 0;
@@ -518,6 +537,18 @@ class DiscoveryWorker
     std::vector<std::thread> workers;
     unsigned int busy = 0;
     bool closing = false;
+
+    // Serialize writes with cancellation, index clearing and wallet lock.
+    // A failed write terminates the job before it can publish a result.
+    void Persist(AccountView& view, Job& job)
+    {
+        auto snapshot = view.Checkpoint(job.shard, job.slice);
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        RequireCustody();
+        view.CheckRunning();
+        IndexDB().Save(job.autoSlot, snapshot);
+        ++job.writes;
+    }
 
     void Scan(AccountView& view, Job& job)
     {
@@ -549,6 +580,10 @@ class DiscoveryWorker
                 if (view.history->blocks.empty() || view.history->blocks.size() == size_t(chainActive.Height()) || job.slice == 4096)
                     continue;
             }
+            if (job.Automatic()) {
+                Persist(view, job);
+                continue;
+            }
             CKeyingMaterial snapshot = view.Checkpoint(job.shard, job.slice);
             std::unique_lock<std::mutex> guard(mutex);
             job.saved.swap(snapshot);
@@ -569,6 +604,7 @@ class DiscoveryWorker
                 CKeyingMaterial().swap(job->saved);
             }
             Scan(view, *job);
+            if (job->Automatic() && !view.history->blocks.empty()) Persist(view, *job);
             view.CheckRunning();
             job->tip = view.tip;
             job->reads = view.blocksRead;
@@ -617,13 +653,16 @@ public:
     }
 
     UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice,
-                   CKeyingMaterial saved = {})
+                   CKeyingMaterial saved = {}, uint32_t autoSlot = CHECKPOINT_TOTAL)
     {
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         RequireCustody();
         WatchLock();
         std::lock_guard<std::mutex> guard(mutex);
         PlanCheck(!busy && !closing, "Scan unavailable or already running");
+        const bool automatic = autoSlot != CHECKPOINT_TOTAL;
+        PlanCheck(!automatic || (autoSlot >= CHECKPOINT_SLOTS && autoSlot < CHECKPOINT_TOTAL &&
+                  accounts.size() <= CHECKPOINT_TOTAL-autoSlot && slice >= 16), "Invalid autosave range");
         for (auto& worker : workers) worker.join();
         workers.clear();
         workers.reserve(accounts.size());
@@ -631,7 +670,8 @@ public:
         UniValue ids(UniValue::VARR);
         try {
             for (uint32_t account : accounts) {
-                auto job = std::make_shared<Job>(account, shard, slice);
+                auto job = std::make_shared<Job>(account, shard, slice, autoSlot);
+                if (automatic) ++autoSlot;
                 job->fromDisk = !saved.empty();
                 job->saved.swap(saved);
                 WalletCheck(jobs.emplace(job->id, job).second);
@@ -644,6 +684,15 @@ public:
             throw;
         }
         return ids;
+    }
+
+    void CheckIdle(uint32_t slot)
+    {
+        AssertLockHeld(pwalletMain->cs_wallet);
+        std::lock_guard<std::mutex> guard(mutex);
+        for (const auto& entry : jobs)
+            PlanCheck(entry.second->autoSlot != slot || entry.second->state != "running",
+                      "Cancel active autosave before discarding");
     }
 
     void Save(const uint256& id, uint32_t slot)
@@ -698,6 +747,10 @@ public:
         const uint32_t end = std::min<uint32_t>(offset+256, job->rows.size());
         for (uint32_t i = offset; i < end; ++i) page.push_back(job->rows[i]);
         out.pushKV("account", int64_t(job->account));
+        if (job->Automatic()) {
+            out.pushKV("auto_slot", int64_t(job->autoSlot-CHECKPOINT_SLOTS));
+            out.pushKV("checkpoint_writes", int64_t(job->writes));
+        }
         if (job->shard < INDEX_SHARDS) out.pushKV("shard", int64_t(job->shard));
         out.pushKV("index_source", job->source);
         out.pushKV("shards_read", int64_t(job->pages));
@@ -727,9 +780,10 @@ static UniValue StartScan(const JSONRPCRequest& request)
     return ids[0];
 }
 
-static UniValue StartBatch(const JSONRPCRequest& request)
+static UniValue Batch(const JSONRPCRequest& request, bool automatic)
 {
-    CheckHDRequest(request, 3, "startdualbatch accounts blocks_per_slice shard_or_null");
+    CheckHDRequest(request, 3, automatic ? "startdualautoscan accounts blocks_per_slice shard_or_null" :
+                                        "startdualbatch accounts blocks_per_slice shard_or_null");
     const auto& values = request.params[0];
     PlanCheck(values.isArray() && values.size() && values.size() <= 2, "Expected one or two accounts");
     std::vector<uint32_t> accounts;
@@ -740,8 +794,11 @@ static UniValue StartBatch(const JSONRPCRequest& request)
     const bool full = request.params[2].isNull();
     const uint32_t shard = full ? INDEX_SHARDS : PathNumber(request.params[2]);
     PlanCheck(full || shard < INDEX_SHARDS, "Invalid shard");
-    return Scanner().Start(accounts, shard, slice);
+    return Scanner().Start(accounts, shard, slice, {}, automatic ? CHECKPOINT_SLOTS : CHECKPOINT_TOTAL);
 }
+
+static UniValue StartBatch(const JSONRPCRequest& request) { return Batch(request, false); }
+static UniValue StartAuto(const JSONRPCRequest& request) { return Batch(request, true); }
 
 // A successful signature can leave the process before the transaction is
 // broadcast. Commit all input holds and any change path together.
@@ -1005,29 +1062,39 @@ static UniValue SaveScan(const JSONRPCRequest& request)
     return UniValue(true);
 }
 
-static UniValue RestoreScan(const JSONRPCRequest& request)
+static UniValue RestoreCheckpoint(const JSONRPCRequest& request, bool automatic)
 {
-    CheckHDRequest(request, 1, "restoredualscan slot");
+    CheckHDRequest(request, 1, automatic ? "restoredualautoscan slot" : "restoredualscan slot");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     RequireCustody();
-    CKeyingMaterial data = IndexDB().Restore(CheckpointSlot(request.params[0]));
+    const uint32_t slot = CheckpointSlot(request.params[0]) + (automatic ? CHECKPOINT_SLOTS : 0);
+    CKeyingMaterial data = IndexDB().Restore(slot);
     WalletCheck(data.size() == CHECKPOINT_BYTES);
     const uint32_t account = ReadBE32(data.data());
     const uint32_t shard = ReadBE32(data.data()+4);
     const uint32_t slice = ReadBE32(data.data()+8);
     WalletCheck(shard <= INDEX_SHARDS && slice && slice <= 4096);
-    const UniValue ids = Scanner().Start({account}, shard, slice, std::move(data));
+    const UniValue ids = Scanner().Start({account}, shard, slice, std::move(data),
+                                         automatic ? slot : CHECKPOINT_TOTAL);
     return ids[0];
 }
 
-static UniValue DiscardScan(const JSONRPCRequest& request)
+static UniValue RestoreScan(const JSONRPCRequest& request) { return RestoreCheckpoint(request, false); }
+static UniValue RestoreAuto(const JSONRPCRequest& request) { return RestoreCheckpoint(request, true); }
+
+static UniValue DiscardCheckpoint(const JSONRPCRequest& request, bool automatic)
 {
-    CheckHDRequest(request, 1, "discarddualcheckpoint slot");
+    CheckHDRequest(request, 1, automatic ? "discarddualautoscan slot" : "discarddualcheckpoint slot");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     RequireCustody();
-    IndexDB().Discard(CheckpointSlot(request.params[0]));
+    const uint32_t slot = CheckpointSlot(request.params[0]) + (automatic ? CHECKPOINT_SLOTS : 0);
+    if (automatic) Scanner().CheckIdle(slot);
+    IndexDB().Discard(slot);
     return UniValue(true);
 }
+
+static UniValue DiscardScan(const JSONRPCRequest& request) { return DiscardCheckpoint(request, false); }
+static UniValue DiscardAuto(const JSONRPCRequest& request) { return DiscardCheckpoint(request, true); }
 
 static UniValue ResumeScan(const JSONRPCRequest& request)
 {
@@ -1038,6 +1105,7 @@ static UniValue ResumeScan(const JSONRPCRequest& request)
 static UniValue CancelScan(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 1, "canceldualscan scan_id");
+    LOCK(pwalletMain->cs_wallet);
     return Scanner().Read(ReservationID(request.params[0]), 0, true);
 }
 
@@ -1332,6 +1400,9 @@ static void RegisterSelection(CRPCTable& table)
     if (!HDEnabled() || !MultiEnabled()) return;
     RPCServer::OnStopped([] { Scanner().Shutdown(); });
     static const CRPCCommand commands[] = {
+        {"regtest", "startdualautoscan", &StartAuto, false, {"accounts","blocks_per_slice","shard_or_null"}},
+        {"regtest", "restoredualautoscan", &RestoreAuto, false, {"slot"}},
+        {"regtest", "discarddualautoscan", &DiscardAuto, false, {"slot"}},
         {"regtest", "startdualbatch", &StartBatch, false, {"accounts","blocks_per_slice","shard_or_null"}},
         {"regtest", "savedualscan", &SaveScan, false, {"scan_id","slot"}},
         {"regtest", "restoredualscan", &RestoreScan, false, {"slot"}},
