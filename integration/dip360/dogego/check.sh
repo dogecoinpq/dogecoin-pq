@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only the named adapter test against a fixed, disposable source tree.
+# Run isolated tests against a fixed, disposable source tree.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 pin=b254eba01df70de189f5686a8820f77e1150badf
@@ -15,6 +15,35 @@ git -C "$repo" ls-tree -r -z --name-only "$pin" -- core/{go.mod,go.sum,analytics
   git -C "$repo" checkout-index -z --stdin --prefix="$work/"
 unset GIT_INDEX_FILE
 export DIP360_VECTORS="$(cd "$here/../../../vectors" && pwd)"
-export CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local
-cd "$work/core"
-go test -mod=readonly -count=1 -v "$@" "$here/testdata/interop_test.go"
+cp "$here/testdata/consensus/dip360_regtest.go" "$work/core/consensus/"
+relay=false
+if [[ ${1:-} == --relay ]]; then
+  : "${DOGECOIND_PQ:?requires the Regtest overlay daemon}"
+  relay=true
+  shift
+fi
+(
+  export CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local
+  if [[ -n ${DIP360_GOMODCACHE:-} ]]; then export GOMODCACHE="$DIP360_GOMODCACHE"; fi
+  cd "$work/core"
+  tests=("$here/testdata/interop_test.go" "$here/testdata/native_test.go" "$here/testdata/peer_test.go")
+  go vet -mod=readonly -tags=dip360regtest "${tests[@]}"
+  go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
+  if "$relay"; then
+    go test -mod=readonly -tags=dip360regtest -c -o "$work/peer" "${tests[@]}"
+  fi
+)
+if "$relay"; then
+  cd "$here/../../.."
+  if [[ -n ${DIP360_CORE_BENCH:-} ]]; then
+    for round in 1 2 3 4 5; do
+      echo "DIP360 matched round $round"
+      "$DIP360_CORE_BENCH" vectors/dip360_interop.json vectors/dip360_digest.json --bench | tee "$work/core.log"
+      "$work/peer" -test.run='^$' -test.cpu=1 -test.bench='^BenchmarkDogeGo(RoundTrip|DecodedVerify)$' -test.benchtime=1000x | tee "$work/go.log"
+      grep -Eq '^CoreDecodedVerify +1000 +[0-9]+ ns/op' "$work/core.log"
+      grep -Eq '^BenchmarkDogeGoDecodedVerify[[:space:]]+1000[[:space:]]+' "$work/go.log"
+    done
+  fi
+  DIP360_PEER="$work/peer" go test -race -count=1 -timeout=2m -v -run '^TestDIP360DogeGoRelay$' ./integration/regtest | tee "$work/relay.log"
+  grep -q '^--- PASS: TestDIP360DogeGoRelay ' "$work/relay.log"
+fi

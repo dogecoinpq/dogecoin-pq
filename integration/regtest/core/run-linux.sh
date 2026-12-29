@@ -50,7 +50,11 @@ if [[ ${1:-} == --deep-hour ]]; then
 else
   fixture="$PWD/integration/dip360/core"
   make -C "$work/src/src" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/interop.cpp" dip360-interop
-  "$work/src/src/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
+  if [[ -n ${DIP360_DOGEGO:-} ]]; then
+    DIP360_CORE_BENCH="$work/src/src/dip360-interop" bash integration/dip360/dogego/check.sh "$DIP360_DOGEGO" --relay
+  else
+    "$work/src/src/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
+  fi
   go test -run '^TestInteropTransaction$' -cpu=1 -bench=InteropVerify -benchtime=1s -count=1 ./pkg/dip360
   go test -race -count=1 -timeout=12m -v ./integration/regtest
 fi
