@@ -97,3 +97,40 @@ jobs:
           DOGEPQ_HD_ORACLE="$RUNNER_TEMP/hd-fixture" go test -count=1 -v -run '^TestDIP360HDOracle$' ./pkg/address
       - name: Compare stock Core and the C++ PQ Regtest overlay
         run: bash integration/regtest/core/run-linux.sh
+
+  dogego-interop:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: actions/checkout@v4
+        with:
+          repository: DogeGo-org/dogego
+          ref: b254eba01df70de189f5686a8820f77e1150badf
+          path: .dogego
+          persist-credentials: false
+          sparse-checkout: |
+            core/analytics
+            core/applog
+            core/chain
+            core/clock
+            core/consensus
+            core/mempool
+            core/pow
+            core/pqcrypto
+            core/primitives
+            core/secp256k1
+            core/store
+            core/third_party/go-falcon
+            core/version
+            core/wire
+      - name: Compare pinned DogeGo wire and consensus behavior
+        run: bash integration/dip360/dogego/check.sh .dogego -cpu=1 -bench=RoundTrip -benchtime=1s
