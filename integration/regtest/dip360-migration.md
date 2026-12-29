@@ -205,3 +205,40 @@ from saved progress. A live observation is still necessary after restart.
 The process test also terminates a second child after it persists admission.
 The next monitor polls across confirmation, stops before the unsigned
 suffix and leaves the original two-signature, two-submission total intact.
+
+### Compressed historical archives
+
+`ArchiveDIP360Regtest(request, key, directory)` takes the same two writer
+locks as execution. Use an anchored read request and an empty, private
+0700 directory outside both live stores. Export validates the complete
+journal, transitions and independent receipts before publishing one
+non-replacing 0600 file, `history.dpqz`. Check the returned head against
+the expected source head and keep that pin independently of the file.
+Do not archive with an untrusted writer or expose archive lengths to
+untrusted input providers. Compressed size can reveal similarities.
+
+`InspectDIP360Archive(directory, planID, head, key)` authenticates the
+entire file before decompression, then validates each original snapshot
+and transition in sequence. It reports historical progress and review
+barriers without returning addresses or signed bytes. The head is an
+external binding to the source at export time. Inspection cannot prove
+that the live stores have not advanced since export. An older archive
+requires its own matching pin.
+
+The local v1 payload starts with a big-endian uint32 record count, then
+one zlib stream of big-endian uint32 lengths and exact snapshot bytes.
+Counts, individual sizes and expanded totals retain the journal limits.
+Reject a missing checksum, trailing data or additional streams. The
+sealed file is limited to 129 MiB. Derive a separate 32-byte key with
+HKDF-SHA256 using the journal key, decoded plan ID as salt and
+`dogecoin-pq:dip360-archive-key:v1` followed by a zero byte as info.
+AES-256-GCM with a random nonce authenticates the payload with
+`dogecoin-pq:dip360-archive:v1`, a zero byte, decoded plan ID and
+decoded source head as associated data. The file holds the nonce,
+ciphertext and tag. No live journal format changes.
+
+Keep both original stores and the key. This historical audit copy does
+not include live receipts, restore signing authority, free live storage
+or reset the journal limits. Never delete or prune the originals on
+the strength of an archive. A publication error can leave a complete
+file after linking. Inspect it before any retry in a fresh directory.

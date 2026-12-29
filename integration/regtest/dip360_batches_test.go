@@ -207,6 +207,19 @@ func testDIP360Batches(t *testing.T, mode string) {
 	if err != nil || !s.Report.AllConfirmed || len(fresh()) != 0 {
 		t.Fatal("unfinished migration", err)
 	}
+	archive := t.TempDir()
+	if err := os.Chmod(archive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := migration.ArchiveDIP360Regtest(r, key, archive)
+	if err != nil || exported.ArchiveBytes >= exported.SnapshotBytes {
+		t.Fatal("archive export", err)
+	}
+	audit, err := migration.InspectDIP360Archive(archive, r.PlanID, s.Head, key)
+	if err != nil || !slices.Equal(exported.Entries, audit.Entries) || len(audit.Entries) != 7 || !audit.Entries[3].NeedsReview || audit.Entries[4].Progress.Confirmed != 1 || !audit.Entries[6].Progress.Complete {
+		t.Fatal("archive lost reorg evidence", err)
+	}
+	t.Logf("DIP360 archive: %d snapshots, %d bytes to %d sealed bytes, reorg and completion retained", s.Count, exported.SnapshotBytes, exported.ArchiveBytes)
 	const total = 3*fixtureAmount/testCoin - 22
 	hdNativeBalance(t, n, 4, total, total)
 	t.Logf("DIP360 batches historical_1_14_6=%t: 3 inputs, 2 groups, %d encrypted checkpoints, reorg pause and recovery, both change outputs retained", historical, s.Count)
