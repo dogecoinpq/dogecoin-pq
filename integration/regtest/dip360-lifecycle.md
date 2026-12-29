@@ -57,7 +57,25 @@ For n inputs and m outputs including change, stripped size is
 for the fixed native ML-DSA-44 witnesses and marker/flag. Round the fee
 up to integer koinu. Recalculate for change, reject dust and never exceed
 the caller cap or wallet maximum. Explicit fees report a zero quote rate.
-Core checks the signed virtual size and decides mempool admission.
+Core checks both signed wire size and virtual size before submission.
+
+By default `selection` in the preview is `exact_first`. To prioritize fewer
+signatures, request an automatic quote with
+`{"max_fee_koinu":100000000,"selection":"fewest_inputs"}`. The planner
+checks every single coin and can stop before the subset search when a
+single input works. Otherwise the existing eight-input and 4,096-visit
+bounds apply. The best candidate found can still miss the global optimum.
+For equal input counts it prefers no change, then smaller change. Consider
+the privacy and future spending cost of a new change output. An exact
+match remains usable when no new change path is available. The opt-in
+mode is bound to the plan ID even for identical transaction bytes.
+
+`signature_bytes` counts the 2,420-byte signatures. `witness_bytes`
+counts all stacks and the two shared marker/flag bytes. No signature is
+truncated or shared. In the [same-payment test](dip360_accounts_test.go),
+two exact inputs cost 2,007 vB. One larger input with change costs 1,073
+vB. The test signs and independently verifies both alternatives on separate
+disposable chains. Actual savings depend on the available coins and fee rate.
 
 1. Preview using `plandip360payment account recipients fee_koinu`.
    A preview alone holds nothing. The local v2 plan ID binds the exact
@@ -202,6 +220,14 @@ a transfer.
   One worker per process refreshes the shared public index in slices of
   16 blocks, releasing node locks between slices. The final balance scan
   still takes chain, wallet and mempool locks and can retire expired holds.
+* Alternatively pass an array of one to eight distinct unsigned account
+  numbers, for example `startdip360scan [11,7,9]` over JSON-RPC. The worker
+  shares one history, mempool view and reservation sweep at one tip. It
+  processes accounts sequentially under the final locks. Larger batches
+  can hold those locks longer. Only complete results include an ordered
+  `balances_koinu` array. Keep the request order locally. A scalar request
+  still returns `confirmed_koinu`. Failure or cancellation publishes no
+  partial balances. A completed sweep is not undone.
 * Poll `getdip360scan handle`. Only a completed job exposes a tip hash and
   confirmed balance snapshot. It can become stale immediately. Recheck the
   tip, spendability and payment preview before use. Startup, wallet lock,
@@ -221,7 +247,10 @@ restart, a different branch at the same height, lock invalidation, damaged
 records, explicit rebuild and grouped expiry (including 129 timed holds and one
 indefinite hold across restart). The [three-node test](dip360_soak_test.go)
 rotates the sender, recipient and miner over loopback P2P links and checks
-three asynchronous balances and mempool convergence after every block.
+nine balances across three nodes and mempool convergence after every block.
+It requotes the fee before each transfer, rotates accounts every three
+payments, and clears one node's block cache every 40 rounds. Set
+`DOGEPQ_DIP360_SOAK=extended` and `-timeout=32m` to run for at least 20 minutes.
 The default runs three rounds. With DOGECOIND_NATIVE_WALLET set to the
 wallet-enabled overlay, use the following for at least 15 minutes of
 sustained exercise after funding. Each round has a four-second minimum.
