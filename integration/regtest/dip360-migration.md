@@ -61,3 +61,34 @@ rebroadcast. A copied or rolled-back pair of stores, a dishonest node or a
 concurrent spend cannot be detected by the journal alone. Back up both
 wallets separately. The [node test](dip360_batches_test.go) exercises a
 two-group cycle, reopening the encrypted log at every step.
+
+## Opt-in execution and restart
+
+Use [ExecuteDIP360Regtest](../../pkg/migration/dip360_execute.go) only with
+a separately approved plan, the initial anchored record and a single writer.
+Provide three local callbacks. Observe must read one consistent Regtest view,
+including the active hash at the original inventory height, the current tip,
+the exact selected unspent rows after mempool exclusions, and depth and
+pool membership for every requested transaction in order. Check the backup
+and ownership of every change address independently. Sign must only sign
+the provided bytes in the existing wallet. Submit may send once to the
+native node. Disable retries and do not log callback arguments.
+
+The driver verifies the signature and publishes the signed checkpoint
+against its expected parent. It rereads the journal and receipts, checks
+the tip and inputs again and only then submits. Call again on a tip change
+or restart. A confirmed prefix allows the next group to progress. Waiting
+indicates an observed mempool transaction. Complete is relative to the
+current chain. A lost confirmation stops automatic advancement.
+
+After a timeout, lost reply, cancellation or process exit, check the journal
+and node before doing anything else. A known transaction is reconciled
+without replay. An unseen signed transaction requires independent review.
+There is no atomic commit spanning the node and the filesystem. A crash
+before durable publication can require signing again, so the signer must
+never broadcast. A journal or receipt failure requires separate inspection.
+Stop at the existing 256-record or 128 MiB journal limits. Keep the approved
+plan and receipts independently protected against rollback.
+
+The [executor test](dip360_execute_test.go) exercises three groups, lost
+acknowledgement after admission, a disconnect and cancellation after signing.
