@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -35,7 +36,8 @@ type selectedPayment struct {
 }
 
 type discoveredAccount struct {
-	BlocksRead *int `json:"blocks_read"`
+	Source     string `json:"index_source"`
+	BlocksRead *int   `json:"blocks_read"`
 	Outputs    []struct {
 		Reserved bool
 		Owner    string `json:"reservation_id"`
@@ -146,7 +148,7 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Skip("requires the wallet-enabled Regtest overlay")
 	}
 	old := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true})
-	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs"} {
+	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex"} {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
@@ -188,8 +190,30 @@ func TestAutomaticDualPayment(t *testing.T) {
 			t.Fatalf("expected %d new block reads", want)
 		}
 	}
-	checkReads(d, len(history))
-	checkReads(discover(t, alice, 7, total, total), 0)
+	checkSource := func(d discoveredAccount, source string, reads int) {
+		t.Helper()
+		checkReads(d, reads)
+		if d.Source != source {
+			t.Fatalf("index loaded from %q, expected %q", d.Source, source)
+		}
+	}
+	checkSource(d, "derived", len(history))
+	checkSource(discover(t, alice, 7, total, total), "memory", 0)
+	alice.must(t, "walletlock", nil)
+	expectWalletError(t, alice, -13, "cleardualindex")
+	alice.must(t, "walletpassphrase", nil, pass, 4)
+	checkSource(discover(t, alice, 7, total, total), "wallet", len(history))
+	awaitNode(t, "timed wallet lock", func() bool {
+		var info struct {
+			Until *int64 `json:"unlocked_until"`
+		}
+		alice.must(t, "getwalletinfo", &info)
+		return info.Until != nil && *info.Until == 0
+	})
+	expectWalletError(t, alice, -13, "discoverdualhd", 7)
+	alice.must(t, "walletpassphrase", nil, pass, 300)
+	checkSource(discover(t, alice, 7, total, total), "wallet", len(history))
+	t.Log("manual and timed lock both evicted memory and reloaded the wallet index")
 	if len(d.Seen) != 2 || !slices.Equal(d.Seen[0], []int{0, 257}) || !slices.Equal(d.Seen[1], []int{1, 0}) {
 		t.Fatal("wrong HD discovery")
 	}
@@ -271,6 +295,25 @@ func TestAutomaticDualPayment(t *testing.T) {
 	}
 	raw, pos := checkSelectedWire(t, signed, parent, prev, requests)
 	expectWalletError(t, alice, -8, sign, 7, requests, cap, p.ID)
+	const status, retire = "getdualreservation", "retiredualinputs"
+	type snapshot struct {
+		State  string
+		Tip    string `json:"bestblock"`
+		Depth  int    `json:"confirmations"`
+		Retire bool   `json:"can_retire"`
+		Txid   string
+	}
+	inspect := func(n *node, want string, depth int) snapshot {
+		t.Helper()
+		var st snapshot
+		n.must(t, status, &st, p.ID)
+		if st.State != want || st.Depth != depth || st.Retire != (depth >= 6) || len(st.Txid) != 64 || len(st.Tip) != 64 {
+			t.Fatalf("reservation state %s depth %d, expected %s depth %d", st.State, st.Depth, want, depth)
+		}
+		return st
+	}
+	initial := inspect(alice, "held", 0)
+	expectWalletError(t, alice, -8, retire, p.ID, initial.Tip, true)
 	held = discover(t, alice, 7, total, 0)
 	if len(held.Outputs) != 2 {
 		t.Fatal("missing held inputs")
@@ -289,9 +332,68 @@ func TestAutomaticDualPayment(t *testing.T) {
 	clone := startNode(t, bin, saved)
 	transfer(t, alice, clone, history)
 	expectWalletError(t, clone, -13, release, p.ID, true)
+	expectWalletError(t, clone, -13, status, p.ID)
 	clone.must(t, "walletpassphrase", nil, pass, 300)
-	discover(t, clone, 7, total, 0)
+	checkSource(discover(t, clone, 7, total, 0), "wallet", len(history))
+	if inspect(clone, "held", 0) != initial {
+		t.Fatal("restored reservation differs")
+	}
+	// Corrupt only a second copy of this synthetic encrypted backup.
+	// An invalid index must never be used to infer a zero balance.
+	clone.must(t, "backupwallet", nil, backupName)
+	snapshotBytes, err := os.ReadFile(filepath.Join(clone.backupDir, backupName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := []byte("DPQ-INDX-v1\x00")
+	changed := 0
+	for rest := snapshotBytes; ; {
+		pos := bytes.Index(rest, marker)
+		if pos < 0 {
+			break
+		}
+		rest = rest[pos+len(marker):]
+		if len(rest) < 13 {
+			t.Fatal("truncated wallet record")
+		}
+		rest[12] ^= 1
+		changed++
+	}
+	if changed == 0 {
+		t.Fatal("missing address index")
+	}
+	damaged := &node{backupDir: t.TempDir(), stopped: true}
+	if err := os.WriteFile(filepath.Join(damaged.backupDir, backupName), snapshotBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	clear(snapshotBytes)
+	repairOpts := opts
+	repairOpts.restore = damaged
+	repaired := startNode(t, bin, repairOpts)
+	transfer(t, alice, repaired, history)
+	repaired.must(t, "walletpassphrase", nil, pass, 300)
+	expectWalletError(t, repaired, -4, "discoverdualhd", 7)
+	expectWalletError(t, repaired, -4, plan, 7, requests, cap)
+	repaired.must(t, "cleardualindex", nil)
+	checkSource(discover(t, repaired, 7, total, 0), "derived", len(history))
+	if inspect(repaired, "held", 0) != initial {
+		t.Fatal("index repair affected input holds")
+	}
+	// A different wallet copy spends just one of the reserved inputs.
+	var competing string
+	issuer.must(t, "signdualpayment", &competing, parent, 1, []int{7, 1, 0}, r1.Script, r1.ID, 10*testCoin, testCoin)
+	repaired.must(t, "sendrawtransaction", nil, competing)
+	inspect(repaired, "blocked", 0)
+	expectWalletError(t, repaired, -8, release, p.ID, true)
+	mineBlocks(t, repaired, 1, 1)
+	conflict := inspect(repaired, "conflicted", 0)
+	expectWalletError(t, repaired, -8, retire, p.ID, conflict.Tip, true)
+	discover(t, repaired, 7, migrated, 0)
+	t.Log("damaged index refused, rebuild preserved both holds, competing spend blocked release and retirement")
+	clone.must(t, "cleardualindex", nil)
+	checkSource(discover(t, clone, 7, total, 0), "derived", len(history))
 	clone.must(t, release, nil, p.ID, true)
+	expectWalletError(t, clone, -8, status, p.ID)
 	var replacement selectedPayment
 	clone.must(t, plan, &replacement, 7, requests, cap)
 	if replacement.ChangeIndex == nil || *replacement.ChangeIndex != 2 || replacement.ID == p.ID {
@@ -308,6 +410,9 @@ func TestAutomaticDualPayment(t *testing.T) {
 	}
 	var id string
 	alice.must(t, "sendrawtransaction", &id, signed.Signed)
+	if id != initial.Txid || inspect(alice, "pending", 0).Txid != id {
+		t.Fatal("wrong signed transaction id")
+	}
 	expectWalletError(t, alice, -8, release, p.ID, true)
 	discover(t, alice, 7, total, 0)
 	mined := mineBlocks(t, alice, 1, 1)
@@ -320,6 +425,8 @@ func TestAutomaticDualPayment(t *testing.T) {
 	checkCoin(t, stock, id, secondOutput, r2.checked(t), 2)
 	after := discover(t, alice, 7, p.Change, p.Change)
 	checkReads(after, 1)
+	firstTip := inspect(alice, "confirmed", 1).Tip
+	expectWalletError(t, alice, -8, retire, p.ID, firstTip, true)
 	expectWalletError(t, alice, -8, release, p.ID, true)
 	if len(after.Seen) != 3 {
 		t.Fatal("spent path history lost")
@@ -329,9 +436,23 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Fatal("missed last recipient")
 	}
 	alice.must(t, "invalidateblock", nil, mined[0])
+	inspect(alice, "pending", 0)
 	checkReads(discover(t, alice, 7, total, 0), 0)
 	alice.must(t, "reconsiderblock", nil, mined[0])
 	checkReads(discover(t, alice, 7, p.Change, p.Change), 1)
+	inspect(alice, "confirmed", 1)
+	mineBlocks(t, alice, 4, 1)
+	fifth := inspect(alice, "confirmed", 5)
+	expectWalletError(t, alice, -8, retire, p.ID, fifth.Tip, true)
+	mineBlocks(t, alice, 1, 1)
+	sixth := inspect(alice, "confirmed", 6)
+	expectWalletError(t, alice, -8, retire, p.ID, fifth.Tip, true)
+	expectWalletError(t, alice, -8, retire, p.ID, sixth.Tip, false)
+	alice.must(t, retire, nil, p.ID, sixth.Tip, true)
+	expectWalletError(t, alice, -8, status, p.ID)
+	expectWalletError(t, alice, -8, retire, p.ID, sixth.Tip, true)
+	discover(t, alice, 7, p.Change, p.Change)
+	t.Log("held, pending, confirmed, disconnected and reconfirmed; retirement rejected before depth six, with stale tip or missing acknowledgement")
 	// Switch to a different block at the same height between calls.
 	bob.must(t, "invalidateblock", nil, mined[0])
 	alternate := mineBlocks(t, clone, 1, 1)
