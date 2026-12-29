@@ -1,0 +1,64 @@
+{
+  "schema": "dogecoin-pq/psbt-pq-vectors/v1",
+  "spec": "DIP-PQ-0006",
+  "magic_ascii": "DPQP",
+  "format_version": 1,
+  "envelope_id_domain": "dogecoin-pq:psbt-pq:v1",
+  "network": "dq",
+  "source_tx_vector": "vectors/txv3_v1.json",
+  "inputs": [
+    {
+      "prev_txid_wire_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "prev_vout": 0,
+      "sequence": 4294967295,
+      "prevout_value_koinu": 100000000000,
+      "prevout_script_pubkey_hex": "00220011aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sighash_type": 1,
+      "origin": {
+        "master_fingerprint_hex": "11223344",
+        "alg_id": 17,
+        "path": [2147483692, 2147483651, 2147483648, 2147483648, 2147483648]
+      }
+    },
+    {
+      "prev_txid_wire_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "prev_vout": 1,
+      "sequence": 4294967294,
+      "prevout_value_koinu": 50000000000,
+      "prevout_script_pubkey_hex": "00220001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sighash_type": 131,
+      "origin": {
+        "master_fingerprint_hex": "55667788",
+        "alg_id": 1,
+        "path": [2147483692, 2147483651, 2147483648, 2147483648, 2147483649]
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "value_koinu": 90000000000,
+      "script_pubkey_hex": "00220011cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "value_koinu": 59900000000,
+      "script_pubkey_hex": "00220001dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "change_origin": {
+        "master_fingerprint_hex": "55667788",
+        "alg_id": 1,
+        "path": [2147483692, 2147483651, 2147483648, 2147483649, 2147483648]
+      }
+    }
+  ],
+  "locktime": 500000,
+  "expected": {
+    "envelope_id_hex": "48d9d58af509adc2436929a543498f9d79983839cabd2a2a281d413e8dc9aff9",
+    "unsigned_wire_bytes": 365,
+    "unsigned_wire_hex": "445051500100b6030000000211111111111111111111111111111111111111111111111111111111111111110000000000ffffffff22222222222222222222222222222222222222222222222222222222222222220100000000feffffff0200046bf4140000002400220011cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc007751f20d0000002400220001dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd20a1070000e87648170000002400220011aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01011122334411052c000080030000800000008000000080000000800000743ba40b0000002400220001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb83015566778801052c000080030000800000008000000080010000800000015566778801052c00008003000080000000800100008000000080",
+    "unsigned_base64": "RFBRUAEAtgMAAAACEREREREREREREREREREREREREREREREREREREREREREAAAAAAP////8iIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIgEAAAAA/v///wIABGv0FAAAACQAIgARzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMwAd1HyDQAAACQAIgAB3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d0goQcAAOh2SBcAAAAkACIAEaqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqAQERIjNEEQUsAACAAwAAgAAAAIAAAACAAAAAgAAAdDukCwAAACQAIgABu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7uDAVVmd4gBBSwAAIADAACAAAAAgAAAAIABAACAAAABVWZ3iAEFLAAAgAMAAIAAAACAAQAAgAAAAIA=",
+    "total_input_koinu": 150000000000,
+    "total_output_koinu": 149900000000,
+    "fee_koinu": 100000000,
+    "unverified_declared_change_koinu": 59900000000,
+    "conservative_external_output_koinu": 149900000000
+  }
+}

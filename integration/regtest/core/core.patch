@@ -30,3 +30,21 @@
 +
          if (pvChecks)
              pvChecks->reserve(tx.vin.size());
+--- a/src/wallet/rpcwallet.cpp
++++ b/src/wallet/rpcwallet.cpp
+@@ -3220,4 +3220,6 @@
+ extern UniValue importmulti(const JSONRPCRequest& request);
+-
++
++#include "wallet/pqwallet.h"
++
+ static const CRPCCommand commands[] =
+ { //  category              name                        actor (function)           okSafeMode
+@@ -3279,5 +3281,6 @@
+     if (GetBoolArg("-disablewallet", false))
+         return;
+-
++
++    pqregtest::RegisterWalletPreview(t);
+     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+         t.appendCommand(commands[vcidx].name, &commands[vcidx]);

@@ -115,3 +115,35 @@ func TestCommitDepthBounds(t *testing.T) {
 		}
 	}
 }
+
+// Base58Check vectors use the same synthetic 00..13 payload for every version.
+func TestLegacyNetworkMatrix(t *testing.T) {
+	kp, err := pqc.GenerateKey(pqc.AlgMLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(kp.PrivateKey)
+	for _, net := range []address.Network{address.Mainnet, address.Testnet, address.Regtest} {
+		dest, err := address.EncodeP2PQH(net, kp.Algorithm, kp.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			legacy string
+			want   bool
+		}{
+			{"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z", net == address.Mainnet},
+			{"9rSHsR8xxKEkKW8Tbv3SGBdiwnQGWZ4bdM", net == address.Mainnet},
+			{"nUCBUJGBZjQUjwpLq6MSPbQKDgr7DPLQiL", net == address.Testnet},
+			{"mfWyW5fc9NUj75YAnFgoRLrjxgLDn2MMth", net == address.Regtest},
+			{"2MsFFCK16VhsCcvPXruztdzzcTZEQCbNKjJ", net == address.Testnet || net == address.Regtest},
+		} {
+			intent := Intent{LegacyAddress: tc.legacy, DestPQAddress: dest,
+				UTXO: UTXORef{TxID: strings.Repeat("11", 32)}, SaltHex: strings.Repeat("22", 32)}
+			_, err := BuildCommitment(intent)
+			if (tc.want && err != nil) || (!tc.want && !errors.Is(err, ErrNetworkMismatch)) {
+				t.Fatalf("legacy %s to %s, want compatible=%v, got %v", tc.legacy, net, tc.want, err)
+			}
+		}
+	}
+}

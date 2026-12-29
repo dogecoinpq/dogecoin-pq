@@ -239,8 +239,8 @@ func validateLegacyDogecoinAddress(addr string, targetNet address.Network) error
 			return fmt.Errorf("%w: legacy version 0x%02x incompatible with testnet (%s)", ErrNetworkMismatch, ver, targetNet)
 		}
 	case address.Regtest:
-		// Dogecoin Regtest: 0x6f (111, m.../n... P2PKH), 0x71 (testnet compat), 0xc4 (196, 2... P2SH)
-		if ver != 0x6f && ver != 0x71 && ver != 0xc4 {
+		// Dogecoin Regtest: 0x6f (111, m.../n... P2PKH), 0xc4 (196, 2... P2SH)
+		if ver != 0x6f && ver != 0xc4 {
 			return fmt.Errorf("%w: legacy version 0x%02x incompatible with regtest (%s)", ErrNetworkMismatch, ver, targetNet)
 		}
 	default:

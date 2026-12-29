@@ -98,6 +98,48 @@ Zero-value and retired masters reject derivation. Copies share retirement.
 returned private bytes and recovery keys. Clearing Go buffers cannot
 guarantee erasure of compiler, library or operating system copies.
 
+### 3.1 Multi-account snapshot v2
+
+Use `Generate` for each new account or retain the original v1 artifacts.
+Pass one `AccountSource` per account to `PackMulti(sources, expectedNetwork)`.
+Supply the exact plan and the first unissued index on each branch, including
+all reservations. Compare recovered public scripts with trusted records.
+The input plan alone cannot tell two independently seeded wallets with
+identical plans apart. Packing preserves all original seeds and replaces
+the set of v1 artifacts with one encrypted backup and a fresh separate
+32-byte key for recovery. Keep the old backups until restoration is verified.
+Anyone holding an old backup and its key can still sign.
+
+The five-byte header is ASCII `DPQB` followed by 02. Use the v1 AEAD
+construction with this header as associated data. The plaintext concatenates
+1 to 64 records in the supplied order. Each 63-byte record consists of
+the 51-byte v1 plaintext followed by three big-endian uint32 issuance
+cursors in receive, change, emergency order. Total size is 33 + 63 × N bytes.
+The length reveals the number of accounts. Each record retains its own
+4,096-slot limit. All records must match one explicitly selected network.
+Each (profile, algorithm, account) tuple must be unique. Multiple wallets
+with identical tuples require separate archives. No remapping is performed.
+
+`RestoreMulti` authenticates the entire backup and checks every record
+before returning any wallet. Select accounts with `Lookup` using the full
+tuple. `States` returns a copy. A cursor at the branch limit means exhausted.
+Cursors do not restrict historical signing or bound a rescan. Reconcile
+**all** reserved scripts against a trusted chain view before reuse.
+Close the set after use and clear any returned keys separately.
+
+To checkpoint reservations, pass the complete updated state list to
+`AdvanceMulti` in its original order. Plans stay fixed. Cursors can only
+increase or stay unchanged, up to each count. Store and verify the new
+snapshot and its fresh separate recovery key before handing out addresses.
+Serialize writers and maintain a trusted record of the latest backup.
+An older valid snapshot or a concurrent writer can otherwise restore stale
+cursors. This API does not persist files or prevent external rollback.
+
+The set covers the selected accounts and their issuance metadata. It does
+not contain an old Core wallet, transaction history, external signer keys,
+policy manifests, address book or labels. Keep separate backups for those.
+There is no change to v1 decoding, address derivation or transaction encoding.
+
 ## 4. Separate public recovery manifest
 
 The lower-level `hd.Master` API supports a second workflow for callers that
@@ -147,7 +189,9 @@ Do not publish real descriptors, labels, paths or co-signer keys.
   only the public corpus.
 - `go test -race ./pkg/hd ./pkg/recovery` covers retirement, wrong networks,
   tampering, all four algorithms across three networks and a fresh process
-  that restores a Hybrid account and signs an offline v3 input.
+  that restores a Hybrid account and signs an offline v3 input. A second
+  fresh process recovers six v2 records and signs a five-input v3 fixture
+  spanning all four local algorithms against the original public scripts.
 - The [Core harness](../integration/regtest/README.md) restores the separate
   v2 signing profile after funding and checks a confirmed spend. The old
   P2PKH wallet backup remains necessary for legacy change.
@@ -157,3 +201,15 @@ Do not publish real descriptors, labels, paths or co-signer keys.
 - Hardware memory measurements,
   encrypted historical wallet imports and signer display verification remain
   open. This is a research format without a production wallet interface.
+
+### 5.1 Native Core Regtest recovery experiment
+
+The [opt-in wallet RPCs](../integration/regtest/README.md#deterministic-recovery-and-dual-payments)
+apply the profile 2 pre-derivation to an independent encrypted 32-byte
+root in Core. The root covers account paths with at most 2,048 indices
+on each of two branches. A separate test compares both public components
+derived from a fresh synthetic root by the native header and the Go
+reference. The Core record format is independent of the Go envelopes.
+Recovery requires the full wallet backup containing the root, its wallet
+passphrase, the relevant account and branch ranges, and a trusted chain
+view. This experiment does not import old random slots into the HD tree.

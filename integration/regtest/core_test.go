@@ -19,15 +19,20 @@ import (
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/audit"
+	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/txv3"
 )
 
 type node struct {
-	url, auth string
-	peer      string
-	backupDir string
-	client    *http.Client
+	child      *exec.Cmd
+	url, auth  string
+	peer       string
+	backupDir  string
+	walletFile string
+	done       <-chan error
+	stopped    bool
+	client     *http.Client
 }
 
 type rpcError struct {
@@ -99,9 +104,15 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
-	pq, dual, listen, standard bool
-	wallet                     bool
-	restore                    *node
+	strippedRPC, benchLog              bool
+	dipVersion                         int
+	pq, dual, listen, standard         bool
+	wallet                             bool
+	nativePreview, custody, hdPayments bool
+	multiDual, zeroDust                bool
+	restore                            *node
+	savedBackup                        bool // reuse the pre-signing snapshot without taking another backup
+	historical                         bool
 }
 
 func startNode(t *testing.T, bin string, opts options) *node {
@@ -153,18 +164,20 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	if opts.wallet {
 		// Only brand new test directories. Never accept a user wallet path.
 		n.backupDir = t.TempDir()
+		n.walletFile = filepath.Join(dir, "regtest", "wallet.dat")
 		cmd.Args = append(cmd.Args, "-backupdir="+n.backupDir, "-keypool=10")
 		if opts.restore != nil {
 			if opts.restore.backupDir == "" {
 				t.Fatal("expected a disposable wallet node")
 			}
-			const name = "regtest-copy.dat"
-			opts.restore.must(t, "backupwallet", nil, name)
+			if !opts.restore.stopped && !opts.savedBackup {
+				opts.restore.must(t, "backupwallet", nil, backupName)
+			}
 			chainDir := filepath.Join(dir, "regtest")
 			if err := os.Mkdir(chainDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Rename(filepath.Join(opts.restore.backupDir, name), filepath.Join(chainDir, "wallet.dat")); err != nil {
+			if err := os.Rename(filepath.Join(opts.restore.backupDir, backupName), filepath.Join(chainDir, "wallet.dat")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -176,24 +189,61 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	} else {
 		cmd.Args = append(cmd.Args, "-listen=0")
 	}
+	if opts.benchLog {
+		cmd.Args = append(cmd.Args, "-debug=bench")
+	}
+	if opts.strippedRPC {
+		cmd.Args = append(cmd.Args, "-rpcserialversion=0")
+	}
 	if opts.standard {
 		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")
 	}
+	if opts.zeroDust {
+		cmd.Args = append(cmd.Args, "-harddustlimit=0", "-dustlimit=0", "-discardthreshold=0")
+	}
+	if opts.multiDual {
+		cmd.Args = append(cmd.Args, "-pqmultidual=1")
+	}
+	if opts.hdPayments {
+		cmd.Args = append(cmd.Args, "-pqhdwallet=1")
+	}
+	if opts.custody {
+		cmd.Args = append(cmd.Args, "-pqwalletcustody=1")
+	}
+	if opts.nativePreview {
+		cmd.Args = append(cmd.Args, "-pqwalletpreview=1")
+	}
 	if opts.dual {
 		cmd.Args = append(cmd.Args, "-pqdual=1")
+	}
+	if opts.dipVersion != 0 {
+		cmd.Args = append(cmd.Args, "-pqdip360=1")
+		if opts.dipVersion == 2 {
+			cmd.Args = append(cmd.Args, "-pqdip360v2=1")
+		}
 	}
 	if opts.pq {
 		cmd.Args = append(cmd.Args, "-pqregtest=1")
 	}
 	cmd.Env = []string{"HOME=" + dir, "LANG=C"}
+	return runTestNode(t, n, cmd, opts.historical, 0)
+}
+
+func runTestNode(t *testing.T, n *node, cmd *exec.Cmd, historical bool, height int) *node {
+	t.Helper()
+	n.child = cmd
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
+	n.done = done
 	go func() { done <- cmd.Wait(); close(done) }()
 	ready := false
 	t.Cleanup(func() {
 		defer n.client.CloseIdleConnections()
+		if n.stopped {
+			return
+		}
 		if ready {
 			if err := n.call("stop", nil); err != nil {
 				t.Errorf("stop private test daemon: %v", err)
@@ -224,8 +274,8 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			Blocks int
 		}
 		if n.call("getblockchaininfo", &info) == nil {
-			if info.Chain != "regtest" || info.Blocks != 0 {
-				t.Fatal("expected a fresh regtest chain")
+			if info.Chain != "regtest" || info.Blocks != height {
+				t.Fatal("unexpected regtest chain height")
 			}
 			ready = true
 			var network struct {
@@ -233,8 +283,12 @@ func startNode(t *testing.T, bin string, opts options) *node {
 				Connections int
 			}
 			n.must(t, "getnetworkinfo", &network)
-			if network.Version != 1140900 || network.Connections != 0 {
-				t.Fatalf("expected isolated Core 1.14.9, got version %d with %d peers", network.Version, network.Connections)
+			wantVersion := 1140900
+			if historical {
+				wantVersion = 1140600
+			}
+			if network.Version != wantVersion || network.Connections != 0 {
+				t.Fatalf("expected isolated Core %d, got version %d with %d peers", wantVersion, network.Version, network.Connections)
 			}
 			return n
 		}
@@ -308,6 +362,32 @@ func checkWire(t *testing.T, n *node) {
 			t.Fatal("stock wallet unexpectedly accepts a draft address")
 		}
 	}
+	// Compare against the exact same checksum-valid synthetic legacy destinations.
+	dest, err := address.EncodeP2PQH(address.Regtest, kp.Algorithm, kp.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		legacy   string
+		accepted bool
+	}{
+		{"D597kHXGdkwkryF9oGhz9Bp1ypTpD1u99Z", false},
+		{"9rSHsR8xxKEkKW8Tbv3SGBdiwnQGWZ4bdM", false},
+		{"nUCBUJGBZjQUjwpLq6MSPbQKDgr7DPLQiL", false},
+		{"mfWyW5fc9NUj75YAnFgoRLrjxgLDn2MMth", true},
+		{"2MsFFCK16VhsCcvPXruztdzzcTZEQCbNKjJ", true},
+	} {
+		var info struct{ IsValid bool }
+		n.must(t, "validateaddress", &info, tc.legacy)
+		_, err := migration.BuildCommitment(migration.Intent{
+			LegacyAddress: tc.legacy, DestPQAddress: dest,
+			UTXO: migration.UTXORef{TxID: fmt.Sprintf("%064x", 1)}, SaltHex: fmt.Sprintf("%064x", 2),
+		})
+		if info.IsValid != tc.accepted || (err == nil) != info.IsValid {
+			t.Fatalf("legacy %s, Regtest Core accepts=%v, migration error=%v", tc.legacy, info.IsValid, err)
+		}
+	}
+	t.Log("five legacy P2PKH/P2SH version checks agree with stock Regtest")
 	t.Log("stock Core accepts legacy Regtest P2PKH and rejects dq, tdq and rdq P2PQH")
 	h, err := address.PubKeyHash(kp.Algorithm, kp.PublicKey)
 	if err != nil {
