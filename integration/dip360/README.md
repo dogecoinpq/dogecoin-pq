@@ -4,7 +4,7 @@ The [public transaction](../../vectors/dip360_interop.json) lets two
 implementations start with the same bytes, spent outputs and expected
 results. The fixture has synthetic outpoints and no private material.
 It cannot fund a payment. The fixture checks run offline after fetching sources and dependencies.
-The optional peer test uses a new, funded Regtest transaction on loopback.
+The optional peer and chain tests use fresh Regtest funds on loopback.
 
 ## What can be compared
 
@@ -62,6 +62,60 @@ validation. The test peer has no persistent chain database, independent
 proof-of-work validation or production mempool. It is not a syncing full
 node. Neither a mainnet endpoint nor a pre-existing wallet is used.
 
+## Independent Regtest chain
+
+The second [integration test](../regtest/dip360_chainnode_test.go) builds
+a [headless executable](dogego/testdata/full/main.go) against the pinned
+DogeGo `node` package in the disposable checkout. Its [Regtest entry
+point](dogego/testdata/node/dip360_link.go) uses the upstream message
+reader and writer, wire codec, in-memory UTXO cache, pool, legacy script
+engine and proof-of-work functions. The stock network selector only
+supports public networks. This executable never calls the production
+`node.Run`, starts a wallet, loads user configuration, accepts remote
+addresses or starts discovery. The node package imports UI and catalog
+resources at compile time. The runner omits extension distributions.
+
+The node stays alive across peer changes. Its controller uses stdin for
+commands, loopback ports, a locally originated spend and a pool ID.
+No RPC endpoint, expected tip, funding block, UTXO or work value is sent
+to it. The harness compares observations with Core after each transition.
+
+1. Start at the hard-coded Dogecoin Regtest genesis hash. Download
+   headers and witness blocks over P2P. Independently validate the
+   chain through height 62, including the legacy funding transaction.
+   Compare chainwork, tip, output count and `gettxoutsetinfo` serialized
+   UTXO hash with Core.
+2. Accept an advertised Core spend into the DogeGo pool and relay a
+   different DogeGo pool entry back to Core. Check exact witness bytes
+   both ways. Confirm both in a block with three transactions, then
+   verify the witness root, coinbase commitment and pool eviction.
+3. Present a competing branch with a conflicting spend. Check that the
+   node saw the other tip but retained its current branch at equal
+   work. Extend the competitor by one block. Switch only after validating
+   the whole candidate in a separate coin view. Recheck unconfirmed
+   and detached transactions against that view. The conflict disappears
+   and the surviving spend returns to the pool.
+4. Relay the survivor to the winning Core node. Let the old Core node
+   reorganize over P2P. Confirm again at height 66 and compare both
+   Core UTXO hashes with DogeGo. Separate tests reject a heavier
+   invalid branch without replacing live state and exercise even and
+   odd witness trees, the last matching commitment and the unit cap.
+
+The [chain rules](dogego/testdata/node/dip360_chain.go) deliberately
+cover small generated chains. The limits are 96 blocks after genesis,
+256 KiB per block, 32 transactions per block, 28 native units and
+32 pool entries. The first 19 blocks use direct scrypt proofs. From
+height 20 the accepted AuxPoW layout is Core Regtest's generated
+single-parent coinbase with empty branches. The target is fixed at
+`0x207fffff`. Funding uses P2PKH, 60-block maturity, final sequences
+and zero locktime. Only confirmed parents can be spent. Replaying from
+genesis trades speed for atomic replacement at these sizes.
+
+This profile does not implement arbitrary consensus deployments, general
+merge-mining proofs, relay fee policy, unconfirmed descendants, persistent
+chain storage or autonomous peer discovery. A new process starts from
+genesis. The original DogeGo admission and network defaults are unchanged.
+
 ## Fixture contract
 
 - Transaction version 2, locktime 42, two inputs, two outputs. Both
@@ -102,7 +156,7 @@ from the pinned module's go.mod and go.sum.
 ```sh
 go test -count=1 -run 'TestCPPDigests|TestInteropTransaction' -bench=InteropVerify -cpu=1 ./pkg/dip360
 git clone --filter=blob:none --no-checkout https://github.com/DogeGo-org/dogego.git ../dogego
-git -C ../dogego sparse-checkout set --no-cone '/core/*' '!/core/extensions/' '!/core/ui/' '!/core/assets/'
+git -C ../dogego sparse-checkout set --no-cone '/core/*' '!/core/extensions/catalog/*/dist/' '!/core/assets/'
 git -C ../dogego checkout --detach b254eba01df70de189f5686a8820f77e1150badf
 bash integration/dip360/dogego/check.sh ../dogego -cpu=1 -bench='RoundTrip|DecodedVerify' -benchtime=1000x
 ```
@@ -118,7 +172,7 @@ make -C "$CORE_SRC" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/i
 "$CORE_SRC/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
 ```
 
-With the same Core build and DogeGo checkout, run the peer test and
+With the same Core build and DogeGo checkout, run both network tests and
 five paired benchmark rounds. Omit `DIP360_CORE_BENCH` for relay alone.
 The Linux runner accepts `DIP360_DOGEGO` pointing to the checkout to
 include these checks in a new build.
