@@ -372,3 +372,20 @@ are height 4,096, 4,096 mempool transactions, 64 MiB combined serialized
 blocks and mempool, and 10,000 matched unspent outputs. Incomplete scans
 fail. The scan holds chain locks and is intended for small disposable
 nodes. No mainnet address, fee policy or transaction version is changed.
+
+### Block verification measurements
+
+Run `go test -count=1 -v -run '^TestDualBlockVerificationBudget$' ./integration/regtest`
+with both `DOGECOIND` and `DOGECOIND_NATIVE_WALLET`. A stock miner builds
+blocks with 0, 1, 8, 32 and 64 independent dual spends. Two other nodes
+receive identical blocks without first admitting the spends. The test checks
+exact transaction membership and both tips. The stock node applies only
+legacy rules. The overlay additionally checks the dual signatures.
+
+Reported bytes include block framing. Each elapsed time is one loopback
+`submitblock` sample including RPC, decoding and chain processing. These
+are v2 Regtest observations, with no timing threshold or activation change.
+Run `go test -count=1 -run '^TestBlockV3' ./pkg/txv3` separately for the
+DIP-PQ-0003 candidate limits. The aggregate fixture repeats one signed input
+for size accounting only. Weight binds before verification units there, so
+the independent counter tests also cover exactly 4,000 and 4,001 units.
