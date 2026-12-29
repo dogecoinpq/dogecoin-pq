@@ -99,8 +99,7 @@ acknowledgement after admission, a disconnect and cancellation after signing.
 execution loop in a goroutine. Use a cancellable context, one trusted driver
 per plan and one writer across all machines. The process guard rejects a
 second job or direct executor for the same plan, including while waiting
-for confirmations. It cannot coordinate separate processes or different
-plans spending the same inputs. Callbacks must have deadlines and honor
+for confirmations. Callbacks must have deadlines and honor
 cancellation. Never call a blocking wait on the job from its own callbacks.
 
 The first pass starts immediately. Notify after both nodes have caught up.
@@ -117,5 +116,38 @@ checkpoint may still be committed after cancellation. The worker clears
 its own journal key copy on exit. Protect the caller's copy separately.
 After restart explicitly start a new job with the approved ID, key and
 anchored stores. No restarted job may infer permission to resubmit an
-unseen signed transaction. The [node test](dip360_job_test.go) stops
-at the first confirmation barrier and exercises both polling and tip events.
+unseen signed transaction.
+
+### Recover after a worker exits
+
+Use stable, dedicated private directories (0700) on local filesystems with
+working advisory directory locks. The executor, background job, manual
+append and pinned receipt enrollment take nonblocking exclusive locks on
+both directories. The job keeps both while waiting. A competing writer
+returns `ErrNativeBusy` before observing or signing. Exiting the process
+releases its locks without deleting or trusting any files. An ordinary
+anchored read does not claim ownership and may fail during a publication.
+
+The lock implementation targets Linux, macOS and BSD systems with flock.
+On unsupported systems writer claims fail closed. Never move or replace
+the directories while in use. Advisory locks cannot coordinate unmodified
+older clients, independent copies of both stores, remote signers, or
+different plans spending the same inputs.
+
+1. Stop the previous writer. Independently reconcile the approved plan,
+   signer, wallet backups, receipts and chain before restarting. Keep the
+   key outside both stores. Do not copy, truncate or repair files merely
+   to make a job start.
+2. Reopen with `ResumeDIP360Regtest` and the original approved ID and
+   key. Stop on missing or divergent records. Resolve any unknown signed
+   transaction before proceeding.
+3. Explicitly start a fresh job with the same anchored stores and a live
+   driver. It revalidates the checkpoint under both locks and observes
+   the current node. An admitted transaction waits for confirmation.
+   Only the remaining unsigned groups may be signed.
+
+The [process test](dip360_process_test.go) terminates a child after real
+Core admission but before acknowledgement. The [parent](dip360_job_test.go)
+reopens the signed checkpoint and finishes the two groups with exactly two
+signatures and two submissions. No wallet passphrase or RPC access goes to
+the child.

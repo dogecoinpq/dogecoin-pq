@@ -254,6 +254,18 @@ func NextDIP360Regtest(c NativeCheckpoint, approved, activeOrigin string, fresh 
 // with an unsigned snapshot. A new signature may extend only the confirmed
 // prefix of both the previous and the current authenticated observations.
 func JournalDIP360Regtest(req JournalRequest, key []byte) (*JournalStatus, error) {
+	// Unlike the generic journal, native checkpoints always require
+	// receipts. A pinned read can enroll missing receipts as well.
+	if req.Anchor == "" || req.Head == "inspect" || req.Restore != "" {
+		return nil, ErrAnchor
+	}
+	if req.Append != nil || len(req.Head) == 64 {
+		release, err := claimNative(req)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	return nativeJournal(req, key, nil, "")
 }
 
