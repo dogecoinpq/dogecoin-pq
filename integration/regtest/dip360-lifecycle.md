@@ -387,3 +387,11 @@ back 12 blocks and reuses the exact common prefix. The hour run paces
 batches at least ten seconds apart to bound fee consumption and extends
 the unlock window for the temporary wallets. These tests simulate
 network partitions and process loss on one host, not physical power loss.
+
+The separate [stability workflow](../../.github/workflows/dip360-soak.yml)
+runs on same-repository pull requests changing the soak test or that
+workflow, and supports manual dispatch once on the default branch.
+It builds disposable nodes with the same pinned inputs as the normal
+Linux integration suite. Run `bash integration/regtest/core/run-linux.sh --deep-hour`
+in the same build environment to reproduce it. A missing, skipped or
+short run fails the job. The default integration command stays unchanged.

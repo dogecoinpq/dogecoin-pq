@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build a disposable Core overlay and compare it with the official Linux binary.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --deep-hour ]]; then
+  echo "Usage: run-linux.sh [--deep-hour]" >&2
+  exit 2
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../.."
 [[ "$(uname -sm)" == 'Linux x86_64' ]] || { echo 'Requires Linux x86_64' >&2; exit 1; }
@@ -38,4 +42,11 @@ export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
 export DOGECOIND_NATIVE_WALLET="$DOGECOIND_PQ"
-go test -race -count=1 -timeout=12m -v ./integration/regtest
+if [[ ${1:-} == --deep-hour ]]; then
+  DOGEPQ_DIP360_SOAK=deep-hour go test -race -count=1 -timeout=78m -v -run '^TestDIP360Soak$' ./integration/regtest | tee "$work/soak.log"
+  # Reject a skipped test, an empty selection or the short default run.
+  grep -Fq 'DIP360 soak: nodes=3 duration=1h' "$work/soak.log"
+  grep -q '^--- PASS: TestDIP360Soak ' "$work/soak.log"
+else
+  go test -race -count=1 -timeout=12m -v ./integration/regtest
+fi
