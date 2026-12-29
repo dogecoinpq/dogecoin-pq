@@ -4,11 +4,24 @@
 
 #include "crypto/common.h"
 #include "pqdual.h"
+#include "pqdip360.h"
 #include "random.h"
 #include "txmempool.h"
 
 // Internal records are outside the 0..255 random-slot RPC namespace.
 namespace pqregtest {
+// Distinct wrapping-key ranges for each experimental native version.
+constexpr uint32_t NATIVE_BASE = 0x01000000;
+static uint32_t NativeBase()
+{
+    return NATIVE_BASE + (GetBoolArg("-pqdip360v2", false) ? 0U : 256U);
+}
+
+static bool NativeWalletEnabled()
+{
+    return dip360::Enabled() && !DualEnabled() && GetBoolArg("-pqwalletcustody", false);
+}
+
 constexpr uint32_t HD_ROOT = 256;
 constexpr uint32_t HD_INDEX = 257;
 constexpr uint32_t INDEX_SHARDS = 16;
@@ -50,17 +63,22 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                                       std::vector<unsigned char>& record) const
 {
     LOCK(cs_KeyStore);
+    const bool native = slot >= pqregtest::NativeBase() && slot < pqregtest::NativeBase()+256;
     const bool index = slot >= pqregtest::HD_INDEX;
     const bool checkpoint = (slot >= pqregtest::CHECKPOINT_BASE &&
                              slot < pqregtest::CHECKPOINT_BASE+pqregtest::ORIGINAL_CHECKPOINTS) ||
                             slot >= pqregtest::CheckpointSlotID(pqregtest::ORIGINAL_CHECKPOINTS);
-    const int size = checkpoint ? int(pqregtest::CHECKPOINT_BYTES) :
+    const int size = native ? 32 : checkpoint ? int(pqregtest::CHECKPOINT_BYTES) :
                      slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
                      index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
-    if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
-        (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
-        (index && !pqregtest::MultiEnabled()) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot >= pqregtest::SLOT_END ||
+    if (native) {
+        if (!pqregtest::NativeWalletEnabled()) return false;
+    } else if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
+               (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
+               (index && !pqregtest::MultiEnabled()) || slot >= pqregtest::SLOT_END) {
+        return false;
+    }
+    if (!IsCrypted() || vMasterKey.size() != 32 ||
         (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";
@@ -165,6 +183,11 @@ struct SealedSlot
 class SlotDB : public CWalletDB
 {
 public:
+    static size_t RecordSize(uint32_t slot)
+    {
+        return slot == HD_ROOT || slot >= NATIVE_BASE ? 60U : 92U;
+    }
+
     SlotDB() : CWalletDB(pwalletMain->strWalletFile) {}
 
     void Store(uint32_t slot, const Bytes& record)
@@ -172,7 +195,7 @@ public:
         // Do not acknowledge a key until the non-overwriting insert commits
         // synchronously. The DB destructor aborts any unfinished transaction.
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        const SealedSlot sealed{slot == HD_ROOT ? 60U : 92U, record};
+        const SealedSlot sealed{RecordSize(slot), record};
         WalletCheck(activeTxn && Write(std::make_pair(std::string("pqdual1"), slot), sealed, false));
         WalletCheck(TxnCommit());
         IncrementUpdateCounter();
@@ -180,7 +203,7 @@ public:
 
     void Load(uint32_t slot, Bytes& record)
     {
-        SealedSlot sealed{slot == HD_ROOT ? 60U : 92U, {}};
+        SealedSlot sealed{RecordSize(slot), {}};
         WalletCheck(Read(std::make_pair(std::string("pqdual1"), slot), sealed));
         record.swap(sealed.record);
     }
@@ -384,11 +407,13 @@ static UniValue SignDualTransfer(const JSONRPCRequest& request)
 } // namespace pqregtest
 
 #include "wallet/pqhdwallet.h"
+#include "wallet/pqnative.h"
 
 namespace pqregtest {
 
 static void RegisterCustody(CRPCTable& table)
 {
+    RegisterNativeWallet(table);
     if (!CustodyEnabled()) return;
     RegisterHDWallet(table);
     static const CRPCCommand commands[] = {
