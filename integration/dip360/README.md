@@ -129,12 +129,23 @@ Both Core nodes and DogeGo must agree again at height 192.
 
 The [database](dogego/testdata/node/dip360_db.go) uses DogeGo's existing
 Pebble dependency in a fresh locked directory. A single synced batch
-updates the changed block suffix, changed ordered pool slots and generation
-metadata. The generation receipt binds the Regtest domain and genesis,
-canonical witness-bearing bodies, serialized UTXO digest and pool order.
-Unchanged block rows are neither serialized nor written again. Receipt
-calculation still walks cached body hashes and the live UTXO set. Startup
-revalidates the local history and pool to rebuild coins and undo records.
+updates the changed block suffix, ordered pool slots, live coins, spent
+coin undo records and generation metadata. The [store overlay](dogego/testdata/store/dip360_coins.go)
+uses the pinned native coin key and value codecs in the same database.
+The active cache stays in memory. A commit compares the bounded view
+against the previous rows and writes only the delta. Computing the
+receipt still visits cached body hashes and sorts coin and undo keys.
+
+Version 2 binds the previous receipt fields (genesis, generation,
+canonical witness-bearing bodies, serialized UTXO digest and pool order)
+and length-framed coin and undo rows in key order. With a matching
+independent receipt, startup reads and checks all body bytes, rebuilds
+linkage, work and active transaction IDs, loads coins and undo directly
+and rechecks the pool. It skips historical script, proof and spend
+execution. This is a linear scan. Data is never served before the full
+receipt and local floor checks succeed. Without the independent receipt,
+the node replays history and compares the derived rows. A v1 database
+always replays and upgrades on its next successful mutation.
 A valid [v1 checkpoint](dogego/testdata/node/dip360_state.go) can seed a
 fresh database once. It is never used to repair a damaged database.
 
@@ -155,24 +166,33 @@ on Linux or macOS.
 
 ### Automatic polling and 1,024-block fork
 
-The scale test registers two distinct loopback ports. A single owner
-polls one peer per tick while the controller observes status. Up to
-four ports may be specified. The node checks peer services and validates
-the candidate itself. It skips shorter branches under the fixed target
-and keeps one validated equal-work suffix in memory. No worker performs
-network discovery. A failed poll closes that connection and the next
-poll moves to the next port. A slow peer can delay the serial loop.
+The [scheduler](dogego/testdata/node/dip360_sync.go) opens two to
+four distinct loopback peers concurrently per tick. Each continuation
+requests headers after the last linked ID. A full 2,000-header page
+requires a further request, even at the tip. Fixed-target length orders
+candidate attempts. At equal height a competing suffix is checked before
+a peer with no new headers. A validated tie is cached without changing
+the active tip. Only peers reporting the same fork and complete
+suffix share body requests. Workers fetch up to 16 bodies each per
+round. A failed range can be retried on a surviving peer. Only the
+owner stages validation and commits the winning branch. It waits for
+each round, so a slow link can delay progress until its deadline.
+No worker performs network discovery.
 
 An [orphan queue](dogego/testdata/node/dip360_orphan.go) holds up to 16
 unverified spends in memory only. Unknown parents can enter this path
 through a peer announcement or the test controller's offer command.
 The queue checks shape and conflicts, deduplicates by transaction ID
-and uses DogeGo's expiry policy. Reconsideration after admission or
-a chain change repeats until no more parents are available. Only fully
+and uses DogeGo's expiry policy. Active transaction counts distinguish
+spent parents from unknown ones without scanning history. Reorgs
+subtract detached IDs. After an initial queue check, promotion follows
+DogeGo's parent-to-child index in deterministic waves. Each wave also
+rechecks siblings sharing a spent parent. Only fully
 validated transactions reach the pool, relay path and database.
 
-The test queues two descendants in reverse order, a duplicate and a
-spend with an invalid signature. It checks promotion of valid descendants
+The test queues two descendants in reverse order, a duplicate, a
+multi-input sibling with another missing parent and an invalid signature
+on a separate spend. It checks promotion of valid descendants
 and exclusion of the invalid spend. It then follows 1,023 new blocks to
 height 1,086 and validates an equal-work competing suffix of 1,024 blocks.
 The switch downloads one additional body, detaches 1,024 blocks and
@@ -181,10 +201,21 @@ confirmed, both Core nodes and DogeGo must agree at height 1,088.
 Forced restarts check offline recovery at heights 62, 1,086, 1,087 and
 1,088 with no block downloads on reconnect.
 
+### Five full pages and peer loss
+
+After reconfirmation, Core generates 10,000 more blocks. Once the two
+Core tips agree, the test requires five nonempty pages, two concurrent
+body sources, 10,000 accepted downloads and 10,000 new block rows.
+It checks both Core UTXO digests, kills and restarts DogeGo at 11,088,
+stops one disposable Core peer and requires one new block from the
+survivor. Another restart at 11,089 checks the spent and detached parent
+index and duplicate behavior at orphan capacity. Separate stream tests
+interrupt a body batch and repeat a page across a continuation boundary.
+
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
-1,536 blocks after genesis, 16 MiB of active canonical blocks, 256 KiB
+12,288 blocks after genesis, 16 MiB of active canonical blocks, 256 KiB
 and 32 transactions per block, 28 native units per block and 32 pool
-entries. A single headers response covers this range. The first 19
+entries. The database allows up to 262,144 combined coin and undo rows. The first 19
 blocks use direct scrypt proofs. From height 20 the only AuxPoW layout
 is Core Regtest's generated single-parent coinbase with empty branches.
 The target is fixed at `0x207fffff`. Rewards halve at 150-block intervals

@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 
@@ -23,6 +24,7 @@ func (s *regSession) missing(raw []byte) []string {
 	if _, err := regUnits([]*wire.Tx{tx}); err != nil {
 		return nil
 	}
+	self := tx.TxHash()
 	base := *tx
 	base.Vin = slices.Clone(tx.Vin)
 	var parents []string
@@ -53,6 +55,9 @@ func (s *regSession) missing(raw []byte) []string {
 			}
 			continue
 		}
+		if s.known[in.PrevHash] > 0 || in.PrevHash == self {
+			return nil
+		}
 		if !unknown[in.PrevHash] {
 			parents = append(parents, parent)
 			unknown[in.PrevHash] = true
@@ -60,13 +65,6 @@ func (s *regSession) missing(raw []byte) []string {
 	}
 	if len(parents) == 0 || consensus.CheckTransaction(&base, true) != nil {
 		return nil
-	}
-	for _, block := range s.blocks {
-		for _, known := range block.Txs {
-			if unknown[known.TxHash()] {
-				return nil
-			}
-		}
 	}
 	return parents
 }
@@ -81,8 +79,21 @@ func (s *regSession) offer(raw []byte) error {
 	if len(parents) == 0 {
 		return err
 	}
+	tx, _ := wire.DeserializeTx(raw) // missing already validated the envelope
+	if prior, ok := s.orphans.GetRaw(mempool.TxIDDisplayHex(tx.TxHash())); ok {
+		if !bytes.Equal(prior, raw) {
+			return errors.New("orphan witness conflict")
+		}
+		return nil
+	}
 	if s.orphans.Count() >= s.orphans.MaxEntries() {
 		return errors.New("orphan limit")
+	}
+	// Index all parents. A reorg can make a previously known input
+	// missing while this transaction is still waiting for another one.
+	parents = parents[:0]
+	for _, in := range tx.Vin {
+		parents = append(parents, mempool.TxIDDisplayHex(in.PrevHash))
 	}
 	_, err = s.orphans.Add(raw, parents, "loopback")
 	return err
@@ -92,11 +103,13 @@ func (s *regSession) offer(raw []byte) error {
 // The queue is volatile: only fully revalidated transactions reach disk.
 func (s *regSession) promote() {
 	s.orphans.PruneExpired()
-	for {
-		ids := s.orphans.SnapshotIDs(0)
+	// Recheck conflicts once after each mutation. Subsequent waves
+	// revisit descendants and siblings sharing a newly spent parent.
+	ids := s.orphans.SnapshotIDs(0)
+	for len(ids) > 0 {
 		slices.Sort(ids)
-		advanced := false
-		for _, id := range ids {
+		var next []string
+		for _, id := range slices.Compact(ids) {
 			raw, ok := s.orphans.GetRaw(id)
 			if !ok {
 				continue
@@ -107,11 +120,22 @@ func (s *regSession) promote() {
 			}
 			s.orphans.Remove(id)
 			if err == nil {
-				advanced = true
+				// A multi-input sibling may still lack a different parent.
+				// Recheck it now so that a newly spent input evicts it.
+				tx, _ := wire.DeserializeTx(raw) // successfully admitted above
+				affected := []string{id}
+				for _, in := range tx.Vin {
+					affected = append(affected, mempool.TxIDDisplayHex(in.PrevHash))
+				}
+				for _, parent := range affected {
+					for _, child := range s.orphans.ChildrenOf(parent) {
+						if tx, err := wire.DeserializeTx(child); err == nil {
+							next = append(next, mempool.TxIDDisplayHex(tx.TxHash()))
+						}
+					}
+				}
 			}
 		}
-		if !advanced {
-			return
-		}
+		ids = next
 	}
 }

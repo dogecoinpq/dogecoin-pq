@@ -4,7 +4,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,6 +32,8 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Fast                                                                     bool
+	Replayed, Pages, Parallel                                                int
 	Epoch                                                                    uint64
 	Receipt                                                                  string
 	Written, Orphans, Polls, Failures, AutoBlocks, AutoDetached, AutoWritten int
@@ -44,6 +45,7 @@ type regReply struct {
 }
 
 type regSession struct {
+	pages, parallel                                        int
 	orphans                                                *mempool.OrphanPool
 	peers                                                  []uint16
 	polls, failures, autoBlocks, autoDetached, autoWritten int
@@ -93,7 +95,7 @@ func (s *regSession) open(port uint16) error {
 		return err
 	}
 	s.link = NewMsgWriter(conn, regMagic)
-	if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
 		return err
 	}
 	const profile = 1<<25 | 8
@@ -140,106 +142,6 @@ func regLocator(ids [][32]byte) [][32]byte {
 			step *= 2
 		}
 	}
-}
-
-func (s *regSession) download() (int, error) {
-	locator := regLocator(s.ids)
-	data, err := wire.EncodeGetHeaders(70015, locator, [32]byte{})
-	if err != nil {
-		return 0, err
-	}
-	if err = s.link.Write("getheaders", data); err != nil {
-		return 0, err
-	}
-	raw, err := s.read("headers")
-	if err != nil {
-		return 0, err
-	}
-	headers, err := wire.DecodeHeadersPayload(raw)
-	if err != nil {
-		return 0, err
-	}
-	s.candidate = s.ids[len(s.ids)-1]
-	if len(headers) == 0 {
-		return 0, nil
-	}
-	prev := [32]byte(headers[0].Header80[4:36])
-	fork := slices.Index(s.ids, prev)
-	if fork < 0 || fork+len(headers) > regMaxHeight {
-		return 0, errors.New("unknown or excessive branch")
-	}
-	// The fixed-target profile fits in one header response. A shorter
-	// suffix cannot win. Never download the old tip again on the next poll.
-	if fork+len(headers) < len(s.blocks) {
-		return 0, nil
-	}
-	branch := make([]*wire.ParsedBlock, 0, len(headers))
-	size := s.sizes[fork]
-	for _, h := range headers {
-		if prev != [32]byte(h.Header80[4:36]) {
-			return 0, errors.New("disconnected headers")
-		}
-		id := pow.BlockHashLE(h.Header80)
-		// Sparse locators can start below the actual fork. Do not request
-		// any block we already validated along the common prefix.
-		if len(branch) == 0 && fork+1 < len(s.ids) && id == s.ids[fork+1] {
-			prev = id
-			fork++
-			size = s.sizes[fork]
-			continue
-		}
-		// Reuse matching bodies if the peer extends the last tie. They
-		// pass through the same staged validation as fresh downloads.
-		j := fork + len(branch) - s.sideFork
-		if j >= 0 && j < len(s.side) && wire.VerifyBlockHeaderHash(s.side[j], id) == nil {
-			body, err := wire.SerializeBlock(s.side[j])
-			if err != nil || size+len(body) > regStateMax {
-				return 0, errors.New("branch limit")
-			}
-			size += len(body)
-			branch = append(branch, s.side[j])
-			prev = id
-			continue
-		}
-		if err := s.inv("getdata", wire.InvTypeWitnessBlock, id); err != nil {
-			return 0, err
-		}
-		raw, err := s.read("block")
-		if err != nil {
-			return 0, err
-		}
-		size += len(raw)
-		if size > regStateMax || len(raw) > regMaxBlock {
-			return 0, errors.New("oversized block")
-		}
-		pb, err := wire.ParseBlock(raw)
-		if err != nil {
-			return 0, err
-		}
-		if err = wire.ValidateParsedBlock(pb, id); err != nil {
-			return 0, err
-		}
-		enc, err := wire.SerializeBlock(pb)
-		if err != nil || !bytes.Equal(enc, raw) {
-			return 0, errors.New("block framing")
-		}
-		s.downloaded++
-		branch = append(branch, pb)
-		prev = id
-	}
-	s.candidate = prev
-	if len(branch) == 0 {
-		return 0, nil
-	}
-	tie := fork+len(branch) == len(s.blocks)
-	detached, err := s.activate(fork, branch)
-	if err == nil {
-		s.side = nil
-		if tie {
-			s.sideFork, s.side = fork, branch
-		}
-	}
-	return detached, err
 }
 
 func (s *regSession) receive() ([]byte, error) {
@@ -340,6 +242,7 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 		}
 		s.close()
 		s.peers = slices.Clone(q.Ports)
+		s.pages, s.parallel = 0, 0
 		s.polls, s.failures, s.autoBlocks, s.autoDetached, s.autoWritten = 0, 0, 0, 0, 0
 		return nil
 	}
@@ -445,21 +348,15 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 				continue
 			}
 			auto = true
-			q = regCommand{Op: "sync", Port: s.peers[s.polls%len(s.peers)]}
-			s.polls++
 		}
 		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
 		if auto {
-			err = s.syncPort(q.Port, &r)
-			s.close()
+			r.Detached, err = s.poll()
 		} else {
 			err = s.do(q, &r)
 		}
 		if err != nil {
 			r.Error = err.Error()
-			if auto {
-				s.failures++
-			}
 		} else if priorTip != s.ids[len(s.ids)-1] || count != len(s.ordered) {
 			s.promote()
 			if err = db.commit(s.regChain); err != nil {
@@ -474,6 +371,7 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			continue
 		}
 		r.Epoch, r.Receipt = db.epoch, hex.EncodeToString(db.seal[:])
+		r.Fast, r.Replayed, r.Pages, r.Parallel = db.fast, db.replayed, s.pages, s.parallel
 		r.Orphans = s.orphans.Count()
 		r.AutoWritten = s.autoWritten
 		r.Polls, r.Failures, r.AutoBlocks, r.AutoDetached = s.polls, s.failures, s.autoBlocks, s.autoDetached

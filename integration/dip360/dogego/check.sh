@@ -24,6 +24,7 @@ if [[ ${1:-} == --relay ]]; then
     core/{DIPs,autostart,blockstats,bloom,childproc,config,diskspace,docs,extensions,founder,httptls,ibdconvergence,launch,mempressure,mining,netfw,node,offlinegate,operational,p2p,pools,rpc,runner,signer,ui,wallet,walletmigration,zmqnotify} \
     ':!core/extensions/catalog/*/dist/*' ':!core/node/*_test.go' |
     git -C "$repo" checkout-index -z --stdin --prefix="$work/"
+  cp "$here/testdata/store/"dip360_*.go "$work/core/store/"
   cp "$here/testdata/node/"dip360_*.go "$work/core/node/"
   relay=true
   shift
@@ -37,10 +38,10 @@ unset GIT_INDEX_FILE
   go vet -mod=readonly -tags=dip360regtest "${tests[@]}"
   go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
   if "$relay"; then
-    go vet -mod=readonly -tags=dip360regtest ./node
+    go vet -mod=readonly -tags=dip360regtest ./node ./store
     go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
-    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|LongChainLimits)$' ./node | tee "$work/state.log"
-    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database LongChainLimits; do
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery EqualHeightOrder PageBoundary LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
@@ -59,7 +60,7 @@ if "$relay"; then
     done
   fi
   DIP360_PEER="$work/peer" DIP360_CHAIN_NODE="$work/chain-node" \
-    go test -race -count=1 -timeout=10m -v -run '^TestDIP360DogeGo(Relay|Chain|Recovery|Thousand)$' ./integration/regtest | tee "$work/relay.log"
+    go test -race -count=1 -timeout=20m -v -run '^TestDIP360DogeGo(Relay|Chain|Recovery|Thousand)$' ./integration/regtest | tee "$work/relay.log"
   grep -q '^--- PASS: TestDIP360DogeGoChain ' "$work/relay.log"
   grep -q '^--- PASS: TestDIP360DogeGoRecovery ' "$work/relay.log"
   grep -q '^--- PASS: TestDIP360DogeGoThousand ' "$work/relay.log"

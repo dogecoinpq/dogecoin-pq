@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"time"
@@ -24,7 +25,7 @@ import (
 
 const (
 	regBits      = 0x207fffff
-	regMaxHeight = 1536 // bounded below one 2,000-header response
+	regMaxHeight = 12288
 	regMaxBlock  = 256 << 10
 )
 
@@ -33,6 +34,7 @@ var errRegInput = errors.New("missing, immature or nonfinal input")
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
+	known   map[[32]byte]int    // active transaction occurrences, including fully spent parents
 	ids     [][32]byte          // genesis first
 	sizes   []int               // cumulative canonical bytes, including a zero for genesis
 	blocks  []*wire.ParsedBlock // genesis excluded
@@ -48,7 +50,7 @@ func newRegChain() *regChain {
 	b, _ := hex.DecodeString("3d2160a3b5dc4a9d62e7e66a295f70313ac808440ef7400d6c0772171ce973a5")
 	slices.Reverse(b)
 	proof, _ := pow.BlockProofFromBits(regBits)
-	return &regChain{sizes: []int{0}, ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
+	return &regChain{known: make(map[[32]byte]int), sizes: []int{0}, ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
 }
 
 // Core's generate RPC uses CAuxPow::initAuxPow with empty branches and
@@ -306,9 +308,22 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 			}
 		}
 	}
+	return c.attach(b, len(encoded), undo)
+}
+
+// Index an already validated body. Receipt-bound restore rebuilds only
+// this metadata, without running historical scripts or applying spends.
+func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store.UtxoEntry) error {
+	height := len(c.ids)
+	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regStateMax {
+		return errState
+	}
+	for _, tx := range b.Txs {
+		c.known[tx.TxHash()]++
+	}
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))
-	c.sizes = append(c.sizes, c.sizes[height-1]+len(encoded))
+	c.sizes = append(c.sizes, c.sizes[height-1]+size)
 	c.blocks = append(c.blocks, b)
 	c.undo = append(c.undo, undo)
 	proof, err := pow.BlockProofFromBits(b.Header.Bits)
@@ -371,6 +386,7 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 // Restore only pre-block coins, never a same-block parent spent by its child.
 func (c *regChain) stage(fork int) (*regChain, error) {
 	next := newRegChain()
+	next.known = maps.Clone(c.known)
 	next.ids = slices.Clone(c.ids[:fork+1])
 	next.sizes = slices.Clone(c.sizes[:fork+1])
 	next.blocks = slices.Clone(c.blocks[:fork])
@@ -390,6 +406,10 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 	for i := len(c.blocks) - 1; i >= fork; i-- {
 		for _, tx := range c.blocks[i].Txs {
 			id := tx.TxHash()
+			next.known[id]--
+			if next.known[id] == 0 {
+				delete(next.known, id)
+			}
 			for j := range tx.Vout {
 				next.coins.RemoveSpentOutpoint(id, uint32(j))
 			}

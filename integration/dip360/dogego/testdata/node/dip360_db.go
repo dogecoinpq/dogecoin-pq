@@ -14,8 +14,10 @@ import (
 	"slices"
 	"syscall"
 
+	"dogego/store"
 	"dogego/wire"
 	"github.com/cockroachdb/pebble"
+	"maps"
 )
 
 const regDBPath = "dip360.pebble"
@@ -23,17 +25,20 @@ const regFloor = "dip360.floor"
 
 var errRollback = errors.New("Regtest checkpoint does not match independent receipt")
 
-// Keep only immutable references and per-row digests from the last commit.
+// Keep immutable references and native coin rows from the last commit.
 // Per-height block bodies and ordered pool rows are updated in one sync batch.
 type regDB struct {
-	db      *pebble.DB
-	dir     *os.File
-	blocks  []*wire.ParsedBlock
-	hashes  [][32]byte
-	pool    [][]byte
-	epoch   uint64
-	seal    [32]byte
-	written int
+	db       *pebble.DB
+	rows     regRows
+	fast     bool
+	replayed int
+	dir      *os.File
+	blocks   []*wire.ParsedBlock
+	hashes   [][32]byte
+	pool     [][]byte
+	epoch    uint64
+	seal     [32]byte
+	written  int
 }
 
 func regKey(kind byte, index int) []byte {
@@ -136,18 +141,49 @@ func regOpen(dir *os.File, expected string) (*regDB, *regChain, error) {
 }
 
 func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
+	value, closer, err := d.db.Get([]byte("M"))
+	if err != nil {
+		return nil, errState
+	}
+	v2 := len(value) == 41 && value[0] == 2
+	if v2 {
+		value = value[1:]
+	}
+	if len(value) != 40 {
+		closer.Close()
+		return nil, errState
+	}
+	meta := [40]byte(value)
+	if err = closer.Close(); err != nil {
+		return nil, err
+	}
+	if expected != "" {
+		var want [32]byte
+		if len(expected) != 64 {
+			return nil, errRollback
+		}
+		n, err := hex.Decode(want[:], []byte(expected))
+		if err != nil || n != 32 || subtle.ConstantTimeCompare(want[:], meta[8:]) != 1 {
+			return nil, errRollback
+		}
+	}
+	d.fast = v2 && expected != ""
+	d.rows = make(regRows)
 	it, err := d.db.NewIter(nil)
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
 	c := newRegChain()
-	var meta []byte
+	var pool [][]byte
 	total := 0
 	for valid := it.First(); valid; valid = it.Next() {
 		k, v := it.Key(), it.Value()
-		total += len(v)
-		if len(v) == 0 || len(v) > regMaxBlock || total > regStateMax+32*regMaxBlock+40 {
+		if len(k) > 41 || len(v) == 0 || len(v) > regMaxBlock {
+			return nil, errState
+		}
+		total += len(k) + len(v)
+		if total > 4*regStateMax {
 			return nil, errState
 		}
 		switch {
@@ -157,37 +193,60 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 				return nil, errState
 			}
 			raw, err := wire.SerializeBlock(b)
-			if err != nil || !bytes.Equal(raw, v) || c.connect(b) != nil {
+			if err != nil || !bytes.Equal(raw, v) {
+				return nil, errState
+			}
+			if d.fast {
+				err = c.attach(b, len(v), make(map[[36]byte]store.UtxoEntry))
+			} else {
+				err = c.connect(b)
+				d.replayed++
+			}
+			if err != nil {
 				return nil, errState
 			}
 			d.hashes = append(d.hashes, regBodyHash(v))
-		case bytes.Equal(k, []byte("M")) && len(v) == 40:
-			meta = bytes.Clone(v)
-		case bytes.Equal(k, regKey('P', len(c.ordered))):
-			if c.admit(bytes.Clone(v)) != nil {
+		case bytes.Equal(k, []byte("M")):
+		// Already read above, with the database exclusively locked.
+		case bytes.Equal(k, regKey('P', len(pool))) && len(pool) < 32:
+			pool = append(pool, bytes.Clone(v))
+		case v2 && (len(k) == 37 && k[0] == 'c' || len(k) == 41 && k[0] == 'u'):
+			if len(d.rows) >= regMaxRows || len(v) > 10013 {
 				return nil, errState
 			}
+			row := bytes.Clone(v)
+			if d.fast && c.loadCoin(k, row) != nil {
+				return nil, errState
+			}
+			d.rows[string(k)] = row
 		default:
 			return nil, errState
 		}
 	}
-	if it.Error() != nil || len(meta) != 40 {
+	if it.Error() != nil {
 		return nil, errState
 	}
-	d.epoch = binary.LittleEndian.Uint64(meta)
+	if d.fast && len(c.blocks) > 0 {
+		c.coins.DIP360RestoredHeight(int64(len(c.blocks)))
+	}
+	if v2 {
+		rebuilt, err := c.rows()
+		if err != nil || !maps.EqualFunc(rebuilt, d.rows, bytes.Equal) {
+			return nil, errState
+		}
+	}
+	for _, raw := range pool {
+		if c.admit(raw) != nil {
+			return nil, errState
+		}
+	}
+	d.epoch = binary.LittleEndian.Uint64(meta[:])
 	d.seal = regSeal(c, d.hashes, d.epoch)
+	if v2 {
+		d.seal = d.rows.seal(d.seal)
+	}
 	if d.epoch == 0 || subtle.ConstantTimeCompare(meta[8:], d.seal[:]) != 1 {
 		return nil, errState
-	}
-	if expected != "" {
-		if len(expected) != 64 {
-			return nil, errRollback
-		}
-		var want [32]byte
-		n, err := hex.Decode(want[:], []byte(expected))
-		if err != nil || n != 32 || subtle.ConstantTimeCompare(want[:], d.seal[:]) != 1 {
-			return nil, errRollback
-		}
 	}
 	if len(floor) != 32 && len(floor) != 64 {
 		return nil, errRollback
@@ -250,8 +309,15 @@ func (d *regDB) commit(c *regChain) error {
 			return err
 		}
 	}
-	seal := regSeal(c, hashes, d.epoch+1)
-	meta := binary.LittleEndian.AppendUint64(nil, d.epoch+1)
+	rows, err := c.rows()
+	if err != nil {
+		return err
+	}
+	if err = rows.delta(batch, d.rows); err != nil {
+		return err
+	}
+	seal := rows.seal(regSeal(c, hashes, d.epoch+1))
+	meta := binary.LittleEndian.AppendUint64([]byte{2}, d.epoch+1)
 	if err := batch.Set([]byte("M"), append(meta, seal[:]...), nil); err != nil {
 		return err
 	}
@@ -264,6 +330,7 @@ func (d *regDB) commit(c *regChain) error {
 	if err := writeFloor(d.dir, seal[:]); err != nil {
 		return err
 	}
+	d.rows = rows
 	d.epoch++
 	d.seal = seal
 	d.written = len(c.blocks) - same
