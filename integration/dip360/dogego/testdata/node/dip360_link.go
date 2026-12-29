@@ -5,6 +5,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,21 +25,28 @@ import (
 // Only the stdin controller can choose a port. No host, RPC, data path,
 // coins, block hashes, network selector or peer discovery in the interface.
 type regCommand struct {
-	Op   string
-	Port uint16
-	Raw  []byte
-	ID   string
+	Op    string
+	Port  uint16
+	Ports []uint16
+	Raw   []byte
+	ID    string
 }
 
 type regReply struct {
-	Height, Outputs, Detached, LastTxs, Downloaded int
-	Tip, Work, UTXO, Candidate                     string
-	Pool                                           []string
-	Received                                       []byte
-	Error                                          string
+	Epoch                                                                    uint64
+	Receipt                                                                  string
+	Written, Orphans, Polls, Failures, AutoBlocks, AutoDetached, AutoWritten int
+	Height, Outputs, Detached, LastTxs, Downloaded                           int
+	Tip, Work, UTXO, Candidate                                               string
+	Pool                                                                     []string
+	Received                                                                 []byte
+	Error                                                                    string
 }
 
 type regSession struct {
+	orphans                                                *mempool.OrphanPool
+	peers                                                  []uint16
+	polls, failures, autoBlocks, autoDetached, autoWritten int
 	*regChain
 	link       *MsgWriter
 	candidate  [32]byte
@@ -85,7 +93,7 @@ func (s *regSession) open(port uint16) error {
 		return err
 	}
 	s.link = NewMsgWriter(conn, regMagic)
-	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {
 		return err
 	}
 	const profile = 1<<25 | 8
@@ -160,7 +168,13 @@ func (s *regSession) download() (int, error) {
 	if fork < 0 || fork+len(headers) > regMaxHeight {
 		return 0, errors.New("unknown or excessive branch")
 	}
+	// The fixed-target profile fits in one header response. A shorter
+	// suffix cannot win. Never download the old tip again on the next poll.
+	if fork+len(headers) < len(s.blocks) {
+		return 0, nil
+	}
 	branch := make([]*wire.ParsedBlock, 0, len(headers))
+	size := s.sizes[fork]
 	for _, h := range headers {
 		if prev != [32]byte(h.Header80[4:36]) {
 			return 0, errors.New("disconnected headers")
@@ -171,12 +185,18 @@ func (s *regSession) download() (int, error) {
 		if len(branch) == 0 && fork+1 < len(s.ids) && id == s.ids[fork+1] {
 			prev = id
 			fork++
+			size = s.sizes[fork]
 			continue
 		}
 		// Reuse matching bodies if the peer extends the last tie. They
 		// pass through the same staged validation as fresh downloads.
 		j := fork + len(branch) - s.sideFork
 		if j >= 0 && j < len(s.side) && wire.VerifyBlockHeaderHash(s.side[j], id) == nil {
+			body, err := wire.SerializeBlock(s.side[j])
+			if err != nil || size+len(body) > regStateMax {
+				return 0, errors.New("branch limit")
+			}
+			size += len(body)
 			branch = append(branch, s.side[j])
 			prev = id
 			continue
@@ -188,7 +208,8 @@ func (s *regSession) download() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(raw) > regMaxBlock {
+		size += len(raw)
+		if size > regStateMax || len(raw) > regMaxBlock {
 			return 0, errors.New("oversized block")
 		}
 		pb, err := wire.ParseBlock(raw)
@@ -249,7 +270,7 @@ func (s *regSession) receive() ([]byte, error) {
 			if err != nil || tx.TxHash() != e.Hash {
 				return nil, errors.New("unexpected transaction")
 			}
-			if err = s.admit(raw); err != nil {
+			if err = s.offer(raw); err != nil {
 				return nil, err
 			}
 			return raw, nil
@@ -281,22 +302,50 @@ func (s *regSession) announce(id string) error {
 	return s.link.Write("tx", raw)
 }
 
+func (s *regSession) syncPort(port uint16, r *regReply) error {
+	s.downloaded = 0
+	if err := s.open(port); err != nil {
+		s.close()
+		return err
+	}
+	var err error
+	r.Detached, err = s.download()
+	if err != nil {
+		s.close()
+	}
+	return err
+}
+
 func (s *regSession) do(q regCommand, r *regReply) error {
 	s.downloaded = 0
 	if q.Op == "status" {
 		return nil
 	}
+	if q.Op == "unfollow" {
+		s.peers = nil
+		s.close()
+		return nil
+	}
+	if len(s.peers) > 0 {
+		return errors.New("stop automatic sync first")
+	}
+	if q.Op == "follow" {
+		if len(q.Ports) < 2 || len(q.Ports) > 4 {
+			return errors.New("peer count")
+		}
+		for i, p := range q.Ports {
+			if p == 0 || slices.Contains(q.Ports[:i], p) {
+				return errors.New("peer ports")
+			}
+		}
+		s.close()
+		s.peers = slices.Clone(q.Ports)
+		s.polls, s.failures, s.autoBlocks, s.autoDetached, s.autoWritten = 0, 0, 0, 0, 0
+		return nil
+	}
 	var err error
 	if q.Op == "sync" {
-		if err = s.open(q.Port); err != nil {
-			s.close()
-			return err
-		}
-		r.Detached, err = s.download()
-		if err != nil {
-			s.close()
-		}
-		return err
+		return s.syncPort(q.Port, r)
 	}
 	if s.link == nil {
 		return errors.New("not connected")
@@ -309,6 +358,8 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 	switch q.Op {
 	case "receive":
 		r.Received, err = s.receive()
+	case "offer":
+		err = s.offer(q.Raw)
 	case "admit":
 		err = s.admit(q.Raw)
 	case "announce":
@@ -334,29 +385,98 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return err
 	}
-	chain, err := regLoad()
+	db, chain, err := regOpen(dir, os.Getenv("DIP360_RECEIPT"))
 	if err != nil {
 		return err
 	}
-	s := regSession{regChain: chain}
+	defer db.db.Close()
+	s := regSession{regChain: chain, orphans: mempool.NewOrphanPool(16)}
 	defer s.close()
-	scan := bufio.NewScanner(in)
-	scan.Buffer(nil, 512<<10)
-	enc := json.NewEncoder(out)
-	for scan.Scan() {
-		var q regCommand
-		if err := json.Unmarshal(scan.Bytes(), &q); err != nil {
-			return err
-		}
-		var r regReply
-		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
-		if err := s.do(q, &r); err != nil {
-			r.Error = err.Error()
-		} else if priorTip != s.ids[len(s.ids)-1] || count != len(s.ordered) {
-			if err = s.persist(dir); err != nil {
-				return err
+	// Only the reader goroutine handles the pipe. The owner serializes
+	// every peer, pool, database and status transition.
+	type request struct {
+		q   regCommand
+		err error
+	}
+	requests := make(chan request)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer close(requests)
+		scan := bufio.NewScanner(in)
+		scan.Buffer(nil, 512<<10)
+		for scan.Scan() {
+			var req request
+			req.err = json.Unmarshal(scan.Bytes(), &req.q)
+			select {
+			case requests <- req:
+			case <-done:
+				return
+			}
+			if req.err != nil {
+				return
 			}
 		}
+		if err := scan.Err(); err != nil {
+			select {
+			case requests <- request{err: err}:
+			case <-done:
+			}
+		}
+	}()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	enc := json.NewEncoder(out)
+	for {
+		var q regCommand
+		var r regReply
+		auto := false
+		select {
+		case req, ok := <-requests:
+			if !ok {
+				return nil
+			}
+			if req.err != nil {
+				return req.err
+			}
+			q = req.q
+		case <-tick.C:
+			if len(s.peers) == 0 {
+				continue
+			}
+			auto = true
+			q = regCommand{Op: "sync", Port: s.peers[s.polls%len(s.peers)]}
+			s.polls++
+		}
+		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
+		if auto {
+			err = s.syncPort(q.Port, &r)
+			s.close()
+		} else {
+			err = s.do(q, &r)
+		}
+		if err != nil {
+			r.Error = err.Error()
+			if auto {
+				s.failures++
+			}
+		} else if priorTip != s.ids[len(s.ids)-1] || count != len(s.ordered) {
+			s.promote()
+			if err = db.commit(s.regChain); err != nil {
+				return err
+			}
+			r.Written = db.written
+		}
+		if auto {
+			s.autoWritten += r.Written
+			s.autoBlocks += s.downloaded
+			s.autoDetached += r.Detached
+			continue
+		}
+		r.Epoch, r.Receipt = db.epoch, hex.EncodeToString(db.seal[:])
+		r.Orphans = s.orphans.Count()
+		r.AutoWritten = s.autoWritten
+		r.Polls, r.Failures, r.AutoBlocks, r.AutoDetached = s.polls, s.failures, s.autoBlocks, s.autoDetached
 		r.Downloaded = s.downloaded
 		r.Height = len(s.blocks)
 		if r.Height > 0 {
@@ -376,5 +496,4 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			return err
 		}
 	}
-	return scan.Err()
 }

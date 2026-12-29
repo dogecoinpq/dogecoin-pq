@@ -17,17 +17,21 @@ import (
 )
 
 type chainCommand struct {
-	Op   string
-	Port uint16
-	Raw  []byte
-	ID   string
+	Op    string
+	Port  uint16
+	Ports []uint16
+	Raw   []byte
+	ID    string
 }
 type chainReply struct {
-	Height, Outputs, Detached, LastTxs, Downloaded int
-	Tip, Work, UTXO, Candidate                     string
-	Pool                                           []string
-	Received                                       []byte
-	Error                                          string
+	Epoch                                                                    uint64
+	Receipt                                                                  string
+	Written, Orphans, Polls, Failures, AutoBlocks, AutoDetached, AutoWritten int
+	Height, Outputs, Detached, LastTxs, Downloaded                           int
+	Tip, Work, UTXO, Candidate                                               string
+	Pool                                                                     []string
+	Received                                                                 []byte
+	Error                                                                    string
 }
 
 func chainDigestEqual(a, b string) bool {
@@ -44,6 +48,8 @@ func chainDigestEqual(a, b string) bool {
 // and mempool commands cross the controller pipe to the DogeGo node.
 func TestDIP360DogeGoChain(t *testing.T)    { runDogeGoChain(t, 2) }
 func TestDIP360DogeGoRecovery(t *testing.T) { runDogeGoChain(t, 128) }
+
+func TestDIP360DogeGoThousand(t *testing.T) { runDogeGoChain(t, 1024) }
 
 func chainTxID(tx nativeTx) string {
 	h := hash256(tx.stripped)
@@ -75,6 +81,17 @@ func chainPool(ids, want []string) bool {
 
 func runDogeGoChain(t *testing.T, depth int) {
 	deep := depth > 100
+	scale := depth >= 1000
+	mine := func(n *node, count int) []string {
+		t.Helper()
+		var ids []string
+		for count > 0 {
+			batch := min(count, 64)
+			ids = append(ids, mineBlocks(t, n, batch, 1)...)
+			count -= batch
+		}
+		return ids
+	}
 	path := os.Getenv("DIP360_CHAIN_NODE")
 	if path == "" {
 		t.Skip("requires DogeGo Regtest node")
@@ -87,12 +104,14 @@ func runDogeGoChain(t *testing.T, depth int) {
 	a, b := startNode(t, bin, opts), startNode(t, bin, opts)
 	history, coins := fundNativeSchemes(t, a, 3, []byte{1, 2, 1})
 	transfer(t, a, b, history)
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	var receipt string
+	var epoch uint64
 	var cmd *exec.Cmd
 	var stdin io.WriteCloser
 	var send *json.Encoder
@@ -101,7 +120,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 		t.Helper()
 		child := exec.CommandContext(ctx, path)
 		child.Dir = dir
-		child.Env = []string{"GOMAXPROCS=2"}
+		child.Env = []string{"GOMAXPROCS=2", "DIP360_RECEIPT=" + receipt}
 		in, err := child.StdinPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -138,6 +157,10 @@ func runDogeGoChain(t *testing.T, depth int) {
 		if r.Error != want {
 			t.Fatalf("%s: got %q want %q", q.Op, r.Error, want)
 		}
+		if len(r.Receipt) != 64 || r.Epoch == 0 || r.Epoch < epoch || r.Epoch == epoch && !chainDigestEqual(r.Receipt, receipt) {
+			t.Fatal("receipt regression")
+		}
+		receipt, epoch = r.Receipt, r.Epoch
 		return r
 	}
 	syncFrom := func(n *node) chainReply {
@@ -147,6 +170,25 @@ func runDogeGoChain(t *testing.T, depth int) {
 			t.Fatal("loopback only")
 		}
 		return ask(chainCommand{Op: "sync", Port: addr.Port()}, "")
+	}
+	// The controller registers candidates once. It never tells the node
+	// which peer has the winning tip, or when to poll it.
+	follow := func(height int, afterStart func()) chainReply {
+		t.Helper()
+		ports := []uint16{netip.MustParseAddrPort(a.peer).Port(), netip.MustParseAddrPort(b.peer).Port()}
+		ask(chainCommand{Op: "follow", Ports: []uint16{ports[0], ports[0]}}, "peer ports")
+		ask(chainCommand{Op: "follow", Ports: ports}, "")
+		afterStart()
+		awaitNode(t, "automatic two-peer sync", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			return r.Polls >= 3 && r.Height == height
+		})
+		r := ask(chainCommand{Op: "unfollow"}, "")
+		if r.Failures != 0 || r.Polls < 3 || r.Height != height {
+			t.Fatalf("automatic sync height=%d polls=%d failures=%d", r.Height, r.Polls, r.Failures)
+		}
+		t.Logf("automatic sync: two peers, height %d, %d bodies downloaded, %d detached, %d block rows written", height, r.AutoBlocks, r.AutoDetached, r.AutoWritten)
+		return r
 	}
 	match := func(n *node, r chainReply) {
 		t.Helper()
@@ -194,7 +236,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	initial := syncFrom(a)
 	match(a, initial)
-	if initial.Downloaded != 62 || initial.Height != 62 || initial.Detached != 0 || len(initial.Pool) != 0 {
+	if initial.Written != 62 || initial.Downloaded != 62 || initial.Height != 62 || initial.Detached != 0 || len(initial.Pool) != 0 {
 		t.Fatal("initial sync")
 	}
 	t.Log("DogeGo from genesis: 62 blocks, work, UTXO count and hash agree")
@@ -219,8 +261,23 @@ func runDogeGoChain(t *testing.T, depth int) {
 		invalidated = append(invalidated, chainChild(t, coins[0], first, 9*testCoin))
 		ask(chainCommand{Op: "admit", Raw: child.wire}, "missing, immature or nonfinal input")
 	}
+	if scale {
+		// Neither invalid signatures nor queued orphans may enter a durable pool.
+		bad := bytes.Clone(invalidated[0].wire)
+		bad[invalidated[0].sigStart] ^= 1
+		prior := epoch
+		for i, raw := range [][]byte{bad, survivors[2].wire, survivors[1].wire, survivors[1].wire} {
+			r := ask(chainCommand{Op: "offer", Raw: raw}, "")
+			if r.Orphans != min(i+1, 3) || len(r.Pool) != 0 || r.Epoch != prior {
+				t.Fatal("orphan quarantine")
+			}
+		}
+	}
 	firstID := submit(a, first)
 	got := ask(chainCommand{Op: "receive"}, "")
+	if scale && got.Orphans != 2 {
+		t.Fatal("invalid orphan promoted or retained")
+	}
 	if !bytes.Equal(got.Received, first.wire) || len(got.Pool) != 1 || !chainDigestEqual(got.Pool[0], firstID) {
 		t.Fatal("Core to DogeGo")
 	}
@@ -232,14 +289,24 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	toRelay := append(slices.Clone(survivors), invalidated...)
 	want := []string{firstID}
-	for _, tx := range toRelay {
-		want = append(want, chainTxID(tx))
+	for i, tx := range toRelay {
+		if scale && (i == 1 || i == 2) {
+			continue
+		}
+		if scale && i == 0 {
+			want = append(want, survivorIDs...)
+		} else {
+			want = append(want, chainTxID(tx))
+		}
 		got = ask(chainCommand{Op: "admit", Raw: tx.wire}, "")
-		if !chainPool(got.Pool, want) || inPool(t, a, chainTxID(tx)) {
+		if got.Orphans != 0 || got.Written != 0 || !chainPool(got.Pool, want) || inPool(t, a, chainTxID(tx)) {
 			t.Fatal("local admission")
 		}
 	}
 	if deep {
+		if scale {
+			t.Log("orphans: duplicate deduplicated, bad signature discarded, two descendants promoted in parent order")
+		}
 		bad := bytes.Clone(survivors[1].wire)
 		bad[survivors[1].sigStart] ^= 1
 		ask(chainCommand{Op: "admit", Raw: bad}, "DIP360 signature")
@@ -262,33 +329,56 @@ func runDogeGoChain(t *testing.T, depth int) {
 	mineBlocks(t, a, 1, 1)
 	confirmed := syncFrom(a)
 	match(a, confirmed)
-	if confirmed.Downloaded != 1 || confirmed.LastTxs != 1+len(want) || len(confirmed.Pool) != 0 {
+	if confirmed.Written != 1 || confirmed.Downloaded != 1 || confirmed.LastTxs != 1+len(want) || len(confirmed.Pool) != 0 {
 		t.Fatal("multi-transaction witness block")
 	}
 	t.Logf("Core to DogeGo and back: exact witness bytes, %d transactions, pool eviction", confirmed.LastTxs)
-	mineBlocks(t, a, depth-1, 1)
-	extended := syncFrom(a)
-	match(a, extended)
-	if extended.Downloaded != depth-1 {
-		t.Fatal("extension redownloaded shared history")
+	var extended chainReply
+	if scale {
+		extended = follow(62+depth, func() { mine(a, depth-1) })
+		if extended.AutoWritten != depth-1 || extended.AutoBlocks != depth-1 || extended.AutoDetached != 0 {
+			t.Fatal("automatic extension")
+		}
+	} else {
+		mine(a, depth-1)
+		extended = syncFrom(a)
+		if extended.Downloaded != depth-1 || extended.Written != depth-1 {
+			t.Fatal("extension redownloaded shared history")
+		}
 	}
+	match(a, extended)
 	if deep {
 		restart(a, extended)
 	}
 	otherID := submit(b, conflict)
-	side := mineBlocks(t, b, depth, 1)
+	side := mine(b, depth)
 	tie := syncFrom(b)
 	match(a, tie)
-	if tie.Downloaded != depth || tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[depth-1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
+	if tie.Written != 0 || tie.Downloaded != depth || tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[depth-1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
 		t.Fatalf("equal-work fork: downloaded %d, detached %d", tie.Downloaded, tie.Detached)
 	}
-	tip := mineBlocks(t, b, 1, 1)[0]
-	winner := syncFrom(b)
-	match(b, winner)
-	if winner.Downloaded != 1 || winner.Detached != depth || !chainPool(winner.Pool, survivorIDs) {
-		t.Fatalf("fork switch: downloaded %d, detached %d, pool size %d", winner.Downloaded, winner.Detached, len(winner.Pool))
+	var tip string
+	var winner chainReply
+	if scale {
+		winner = follow(63+depth, func() { tip = mine(b, 1)[0] })
+		if winner.AutoWritten != depth+1 || winner.AutoBlocks != 1 || winner.AutoDetached != depth {
+			t.Fatal("automatic fork switch")
+		}
+	} else {
+		tip = mine(b, 1)[0]
+		winner = syncFrom(b)
+		if winner.Downloaded != 1 || winner.Written != depth+1 || winner.Detached != depth {
+			t.Fatal("incremental fork switch")
+		}
 	}
-	t.Logf("validated %d competing blocks at equal work, downloaded %d new block to switch", tie.Downloaded, winner.Downloaded)
+	match(b, winner)
+	if !chainPool(winner.Pool, survivorIDs) {
+		t.Fatal("detached pool")
+	}
+	t.Logf("validated %d competing blocks at equal work, downloaded 1 new block to switch", tie.Downloaded)
+	if scale {
+		syncFrom(b)
+	}
 	ask(chainCommand{Op: "admit", Raw: first.wire}, "missing, immature or nonfinal input")
 	if deep {
 		ask(chainCommand{Op: "admit", Raw: invalidated[0].wire}, "missing, immature or nonfinal input")
@@ -307,7 +397,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 	last := syncFrom(b)
 	match(a, last)
 	match(b, last)
-	if last.Downloaded != 1 || last.LastTxs != 1+len(survivors) || last.Height != 64+depth || len(last.Pool) != 0 || inPool(t, a, secondID) {
+	if last.Written != 1 || last.Downloaded != 1 || last.LastTxs != 1+len(survivors) || last.Height != 64+depth || len(last.Pool) != 0 || inPool(t, a, secondID) {
 		t.Fatal("reconfirmation")
 	}
 	if deep {

@@ -104,22 +104,10 @@ to it. The harness compares observations with Core after each transition.
 ### Restart and 128-block fork
 
 The recovery test starts with the same funded height 62. It exercises
-two payment chains of lengths two and three. A child offered before its
-parent is rejected. The parent must already be in the local pool or
+two payment chains of lengths two and three. Direct admission rejects a child before its
+parent. The parent must already be in the local pool or
 appear earlier in the block. Block checks never use the pool. A block
 containing the five spends and coinbase clears the pool.
-
-The [checkpoint](dogego/testdata/node/dip360_state.go) stores the active
-blocks and ordered pool in a single private file in a fresh, locked
-working directory. A successful mutation is acknowledged only after
-writing and syncing a temporary file, renaming and syncing the directory.
-On restart the node checks framing, network and checksum, replays blocks
-from genesis to rebuild coins and undo records, checks the tip and UTXO
-digest and revalidates every pool entry. An invalid checkpoint stops
-startup. A missing checkpoint starts from genesis. The file contains
-public transaction data in plaintext. Its checksum detects corruption.
-It cannot detect deletion or replacement with an earlier valid file.
-Use a disposable test directory on Linux or macOS only.
 
 Online sync uses a sparse locator and skips the shared prefix. It copies
 the current UTXO view, undoes only the detached suffix, then validates
@@ -137,19 +125,73 @@ The competing Core branch replaces 128 blocks, invalidates one payment
 chain and leaves the other three payments eligible for relay and mining.
 Both Core nodes and DogeGo must agree again at height 192.
 
-The [chain rules](dogego/testdata/node/dip360_chain.go) cover generated
-chains of at most 256 blocks after genesis, 256 KiB and 32 transactions
-per block, 28 native units per block and a 16 MiB checkpoint. The first
-19 blocks use direct scrypt proofs. From height 20 the accepted AuxPoW
-layout is Core Regtest's generated single-parent coinbase with empty
-branches. The target is fixed at `0x207fffff`. The first subsidy halving
-is at height 150. Funding uses P2PKH, 60-block maturity, final sequences
-and zero locktime. Only the DIP-360 profile supports unconfirmed parents.
+### Incremental storage and rollback detection
 
-This bounded test does not implement general merge mining, arbitrary
-deployments, production relay policy, orphan queues, autonomous peer
-discovery or a production chain database. The original DogeGo admission
-and network defaults are unchanged.
+The [database](dogego/testdata/node/dip360_db.go) uses DogeGo's existing
+Pebble dependency in a fresh locked directory. A single synced batch
+updates the changed block suffix, changed ordered pool slots and generation
+metadata. The generation receipt binds the Regtest domain and genesis,
+canonical witness-bearing bodies, serialized UTXO digest and pool order.
+Unchanged block rows are neither serialized nor written again. Receipt
+calculation still walks cached body hashes and the live UTXO set. Startup
+revalidates the local history and pool to rebuild coins and undo records.
+A valid [v1 checkpoint](dogego/testdata/node/dip360_state.go) can seed a
+fresh database once. It is never used to repair a damaged database.
+
+A separately synced file beside the database holds the last receipt.
+While a batch is in flight it records both possible complete states.
+Before acknowledgement the node seals the new receipt alone. A partial
+bootstrap, inconsistent data or missing companion file stops startup.
+The test controller also keeps the last observed receipt outside the
+node directory and supplies it on restart through `DIP360_RECEIPT`.
+An exact match is required when supplied, including after pool-only
+changes. A newer, unobserved commit can consequently require manual
+reconciliation. The local file alone cannot detect rollback of both
+copies. Losing all copies and the controller receipt looks like a fresh
+start. This is a consistency check within the test harness, with no
+hardware monotonic counter or protection against a compromised controller.
+Files contain plaintext test data. Use a disposable private directory
+on Linux or macOS.
+
+### Automatic polling and 1,024-block fork
+
+The scale test registers two distinct loopback ports. A single owner
+polls one peer per tick while the controller observes status. Up to
+four ports may be specified. The node checks peer services and validates
+the candidate itself. It skips shorter branches under the fixed target
+and keeps one validated equal-work suffix in memory. No worker performs
+network discovery. A failed poll closes that connection and the next
+poll moves to the next port. A slow peer can delay the serial loop.
+
+An [orphan queue](dogego/testdata/node/dip360_orphan.go) holds up to 16
+unverified spends in memory only. Unknown parents can enter this path
+through a peer announcement or the test controller's offer command.
+The queue checks shape and conflicts, deduplicates by transaction ID
+and uses DogeGo's expiry policy. Reconsideration after admission or
+a chain change repeats until no more parents are available. Only fully
+validated transactions reach the pool, relay path and database.
+
+The test queues two descendants in reverse order, a duplicate and a
+spend with an invalid signature. It checks promotion of valid descendants
+and exclusion of the invalid spend. It then follows 1,023 new blocks to
+height 1,086 and validates an equal-work competing suffix of 1,024 blocks.
+The switch downloads one additional body, detaches 1,024 blocks and
+writes 1,025 replacement rows. After the three surviving payments are
+confirmed, both Core nodes and DogeGo must agree at height 1,088.
+Forced restarts check offline recovery at heights 62, 1,086, 1,087 and
+1,088 with no block downloads on reconnect.
+
+The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
+1,536 blocks after genesis, 16 MiB of active canonical blocks, 256 KiB
+and 32 transactions per block, 28 native units per block and 32 pool
+entries. A single headers response covers this range. The first 19
+blocks use direct scrypt proofs. From height 20 the only AuxPoW layout
+is Core Regtest's generated single-parent coinbase with empty branches.
+The target is fixed at `0x207fffff`. Rewards halve at 150-block intervals
+through height 750, then become 10,000 coins at height 900. Funding
+uses P2PKH, 60-block maturity, final sequences and zero locktime. Only
+the DIP-360 profile supports unconfirmed parents. General merge mining,
+production relay policy and public-network operation remain out of scope.
 
 ## Fixture contract
 

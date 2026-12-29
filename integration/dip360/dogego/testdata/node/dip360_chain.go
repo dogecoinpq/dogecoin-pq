@@ -24,14 +24,17 @@ import (
 
 const (
 	regBits      = 0x207fffff
-	regMaxHeight = 256 // includes the first Regtest halving at 150
+	regMaxHeight = 1536 // bounded below one 2,000-header response
 	regMaxBlock  = 256 << 10
 )
+
+var errRegInput = errors.New("missing, immature or nonfinal input")
 
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
 	ids     [][32]byte          // genesis first
+	sizes   []int               // cumulative canonical bytes, including a zero for genesis
 	blocks  []*wire.ParsedBlock // genesis excluded
 	work    *big.Int
 	coins   *store.UtxoCache
@@ -45,7 +48,7 @@ func newRegChain() *regChain {
 	b, _ := hex.DecodeString("3d2160a3b5dc4a9d62e7e66a295f70313ac808440ef7400d6c0772171ce973a5")
 	slices.Reverse(b)
 	proof, _ := pow.BlockProofFromBits(regBits)
-	return &regChain{ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
+	return &regChain{sizes: []int{0}, ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
 }
 
 // Core's generate RPC uses CAuxPow::initAuxPow with empty branches and
@@ -147,7 +150,7 @@ func (c *regChain) resolve(tx *wire.Tx, parents map[[36]byte]wire.TxOut) (int64,
 		}
 		e, ok := c.coins.LookupOutpoint(in.PrevHash, in.PrevIdx)
 		if !ok || e.Coinbase && int64(len(c.ids))-e.Height < 60 || in.Sequence != 0xffffffff {
-			return 0, 0, errors.New("missing, immature or nonfinal input")
+			return 0, 0, errRegInput
 		}
 		s := e.PkScript
 		if !tx.HasWitness() && (len(s) != 25 || !bytes.Equal(s[:3], []byte{0x76, 0xa9, 20}) || !bytes.Equal(s[23:], []byte{0x88, 0xac})) {
@@ -207,6 +210,10 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	height := len(c.ids)
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || len(b.Txs) < 1 || len(b.Txs) > 32 {
 		return errors.New("block shape or linkage")
+	}
+	encoded, err := wire.SerializeBlock(b)
+	if err != nil || len(encoded) > regMaxBlock || c.sizes[height-1]+len(encoded) > regStateMax {
+		return errors.New("block history limit")
 	}
 	var times []uint32
 	if height <= 11 {
@@ -301,6 +308,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	}
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))
+	c.sizes = append(c.sizes, c.sizes[height-1]+len(encoded))
 	c.blocks = append(c.blocks, b)
 	c.undo = append(c.undo, undo)
 	proof, err := pow.BlockProofFromBits(b.Header.Bits)
@@ -331,6 +339,9 @@ func (c *regChain) admit(raw []byte) error {
 			return errors.New("mempool conflict")
 		}
 	}
+	if len(c.ordered) >= 32 {
+		return errors.New("pool limit")
+	}
 	if err := c.pool.Add(raw); err != nil {
 		return err
 	}
@@ -340,6 +351,9 @@ func (c *regChain) admit(raw []byte) error {
 }
 
 func regSubsidy(height int) int64 {
+	if height >= 900 {
+		return 10000 * consensus.KoinuPerCoin
+	}
 	return int64(500000*consensus.KoinuPerCoin) >> (height / 150)
 }
 
@@ -358,6 +372,7 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 func (c *regChain) stage(fork int) (*regChain, error) {
 	next := newRegChain()
 	next.ids = slices.Clone(c.ids[:fork+1])
+	next.sizes = slices.Clone(c.sizes[:fork+1])
 	next.blocks = slices.Clone(c.blocks[:fork])
 	next.undo = slices.Clone(c.undo[:fork])
 	next.work.Mul(next.work, big.NewInt(int64(fork+1))) // fixed target including genesis
