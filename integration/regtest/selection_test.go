@@ -148,7 +148,7 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Skip("requires the wallet-enabled Regtest overlay")
 	}
 	old := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true})
-	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex"} {
+	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex", "startdualscan", "getdualscan", "canceldualscan"} {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
@@ -307,7 +307,7 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Helper()
 		var st snapshot
 		n.must(t, status, &st, p.ID)
-		if st.State != want || st.Depth != depth || st.Retire != (depth >= 6) || len(st.Txid) != 64 || len(st.Tip) != 64 {
+		if st.State != want || st.Depth != depth || st.Retire != (want == "confirmed" && depth >= 6) || len(st.Txid) != 64 || len(st.Tip) != 64 {
 			t.Fatalf("reservation state %s depth %d, expected %s depth %d", st.State, st.Depth, want, depth)
 		}
 		return st
@@ -356,11 +356,13 @@ func TestAutomaticDualPayment(t *testing.T) {
 		if len(rest) < 13 {
 			t.Fatal("truncated wallet record")
 		}
-		rest[12] ^= 1
 		changed++
+		if changed == 16 {
+			rest[12] ^= 1
+		}
 	}
-	if changed == 0 {
-		t.Fatal("missing address index")
+	if changed < 16 {
+		t.Fatal("missing address index shards")
 	}
 	damaged := &node{backupDir: t.TempDir(), stopped: true}
 	if err := os.WriteFile(filepath.Join(damaged.backupDir, backupName), snapshotBytes, 0600); err != nil {
@@ -449,7 +451,26 @@ func TestAutomaticDualPayment(t *testing.T) {
 	expectWalletError(t, alice, -8, retire, p.ID, fifth.Tip, true)
 	expectWalletError(t, alice, -8, retire, p.ID, sixth.Tip, false)
 	alice.must(t, retire, nil, p.ID, sixth.Tip, true)
-	expectWalletError(t, alice, -8, status, p.ID)
+	inspect(alice, "retired", 6)
+	// Restore the retired wallet on a longer fork without that transaction.
+	// The legacy signer must see the holds even before discovery runs.
+	alice.must(t, "backupwallet", nil, backupName)
+	fork := startNode(t, bin, saved)
+	transfer(t, alice, fork, history)
+	mineBlocks(t, fork, 7, 1)
+	fork.must(t, "walletpassphrase", nil, pass, 300)
+	expectWalletError(t, fork, -8, "signdualpayment", parent, 0, []int{7, 0, 257}, r1.Script, r1.ID, migrated, testCoin)
+	inspect(fork, "held", 0)
+	discover(t, fork, 7, total, 0)
+	expectWalletError(t, fork, -8, plan, 7, requests, cap)
+	fork.must(t, release, nil, p.ID, true)
+	discover(t, fork, 7, total, total)
+	alice.must(t, "invalidateblock", nil, mined[0])
+	inspect(alice, "pending", 0)
+	discover(t, alice, 7, total, 0)
+	alice.must(t, "reconsiderblock", nil, mined[0])
+	inspect(alice, "retired", 6)
+	t.Log("six-block disconnect restored pending protection, original branch restored retirement, seven-block alternate fork recovered both holds before discovery")
 	expectWalletError(t, alice, -8, retire, p.ID, sixth.Tip, true)
 	discover(t, alice, 7, p.Change, p.Change)
 	t.Log("held, pending, confirmed, disconnected and reconfirmed; retirement rejected before depth six, with stale tip or missing acknowledgement")

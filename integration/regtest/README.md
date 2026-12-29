@@ -207,7 +207,7 @@ All tests use disposable wallets.
    coinbase and incoming unconfirmed payments. Confirmed totals include
    locked and mempool-spent coins. Available totals exclude both.
    This scan fails on a stale cursor or over 100,000 entries, 32 MiB of
-   serialized coin values or 1,024 matched outputs. It holds the chain
+   serialized coin values or 10,000 matched outputs. It holds the chain
    lock during the scan and is for small local chains. It leaves legacy
    `getbalance`, automatic coin selection and transaction history unchanged.
 5. Independently confirm the recipient ID with the payee. The ID is the
@@ -265,13 +265,16 @@ one-in/one-out by default.
   from the discovery results. A new plan also records its signed transaction
   ID in wallet metadata. This metadata and held outpoints are sensitive even
   in an encrypted wallet.
-* `retiredualinputs plan_id bestblock true` explicitly deletes the input
-  holds and plan metadata after at least six confirmations of the exact
-  signed transaction. Copy the current tip from a fresh status check.
-  **A deeper reorg can restore those inputs without their local holds.**
-  Leave holds in place if that risk is unacceptable. Six is an experimental
-  retention threshold, not a consensus parameter. Retirement never recycles
-  change or rewinds the plan revision. No automatic expiry runs.
+* `retiredualinputs plan_id bestblock true` marks a plan retired after
+  six confirmations of the exact spend. Use a fresh tip from the status
+  RPC. This wallet policy keeps the reviewed block height and hash, plan
+  metadata and input guards. On a branch missing that block, status again
+  follows the actual spend. Reappearing coins stay reserved even before
+  discovery, including for the older single-input signer. Returning to
+  the reviewed chain restores retirement unless explicitly released.
+  This trades disk space for recovery. Records can grow without bound.
+  No automatic expiry runs. A new backup cannot recover records already
+  deleted by a previous binary.
 
 | State | Observation |
 |---|---|
@@ -279,6 +282,7 @@ one-in/one-out by default.
 | `pending` | The recorded transaction spends the reserved inputs in the local mempool. |
 | `blocked` | A pending spend exists without a matching recorded transaction. |
 | `confirmed` | An active block contains the recorded transaction with the reserved inputs in order. |
+| `retired` | The reviewed tip is still on the active chain and the recorded spend remains confirmed. |
 | `conflicted` | A different confirmed transaction spends a reserved input. |
 | `unavailable` | At least one input is missing without an identified spend, or a spent legacy hold lacks a recorded transaction ID. |
 
@@ -286,7 +290,7 @@ Status follows the active chain on every call. A missing UTXO alone never
 proves confirmation. The bounded block lookup also works after all outputs
 of the spending transaction are spent. Older holds lacking a transaction ID
 remain protected, support ordinary release in the held state and cannot be
-retired by depth. A removed plan returns an unknown-reservation error.
+retired by depth. An explicitly released plan returns an unknown-reservation error.
 
 The wallet ranks candidates by actual fee, input count, then change amount.
 It considers every single coin and both fee breakpoints for pairs. For
@@ -319,12 +323,15 @@ older binary may lack current holds. These are local wallet policies.
 
 #### Address index and privacy
 
-Discovery and planning maintain a single replaceable wallet index. It
-contains a four-byte account number and 4,096 ordered 32-byte recipient
-commitments. The existing authenticated wallet envelope uses a separate
-internal slot (257) and a fresh nonce for each write. The first call for
-a different account can write the index even during an unsigned preview.
-No balances or chain matches are persisted in this index.
+The replaceable index covers one account. Each of 16 authenticated
+shards contains the account number and 256 ordered recipient commitments.
+The internal slots 258 through 273 bind each shard to its position.
+The old single record in slot 257 is verified on load and replaced in
+the same database transaction as all shard writes. Incomplete or mixed
+records fail closed. Switching accounts may replace the index even during
+an unsigned preview. A cold load still reads all shards. In memory the
+commitments are bucketed by hash. Balances and block matches stay out
+of the persisted index.
 
 `index_source` reports `derived`, `wallet` or `memory`. Manual lock and
 timer lock drop the shared in-memory index and its matching transactions.
@@ -339,13 +346,29 @@ refreshed. A damaged index fails closed. On an unlocked test wallet,
 changing the HD root or clearing change reservations. The next discovery
 derives a fresh index.
 
-The [scale test](scale_test.go) funds distinct addresses in stages and
-reports scan and eight-input preview timings. Compare timings on the same
-machine. The assertions check balances, fresh block reads, consistent plans,
-refusal at 1,025 confirmed outputs and recovery after disconnect.
+#### Asynchronous discovery
+
+* `startdualscan account` returns an opaque scan ID. One worker is allowed
+  per node. The next accepted scan replaces the previous result.
+* `getdualscan scan_id offset` uses a zero-based output offset. Poll at
+  offset zero for `running`, `complete` or `failed`. Only complete results
+  expose totals, best block, count and up to 256 outputs per page.
+  Advance by the number returned until reaching count. The result is
+  an immutable snapshot. Later spends, locks, reservations or reorgs
+  can make it stale. Payment planning and signing always check live state.
+* `canceldualscan scan_id` discards the handle immediately and requests
+  cooperative cancellation. The worker may still be winding down.
+  Wallet lock and index clearing discard the result as well. Shutdown
+  joins the worker before Core releases the wallet.
+
+Async scans still take wallet and chain locks. The [scale test](scale_test.go)
+cycles through 2,048 receive paths to fund 10,000 distinct outpoints,
+checks 40 pages and tests failure at 10,001 plus recovery on disconnect.
+It reports three-sample warm scan and eight-input preview means. Compare
+timings on the same machine. The planner skips building detailed RPC rows.
 
 The history scan requires readable blocks and an unlocked wallet. Limits
 are height 4,096, 4,096 mempool transactions, 64 MiB combined serialized
-blocks and mempool, and 1,024 matched unspent outputs. Incomplete scans
+blocks and mempool, and 10,000 matched unspent outputs. Incomplete scans
 fail. The scan holds chain locks and is intended for small disposable
 nodes. No mainnet address, fee policy or transaction version is changed.
