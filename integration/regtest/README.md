@@ -331,15 +331,17 @@ older binary may lack current holds. These are local wallet policies.
 
 #### Address index and privacy
 
-The replaceable index covers one account. Each of 16 authenticated
-shards contains the account number and 256 ordered recipient commitments.
-The internal slots 258 through 273 bind each shard to its position.
-The old single record in slot 257 is verified on load and replaced in
-the same database transaction as all shard writes. Incomplete or mixed
-records fail closed. Switching accounts may replace the index even during
-an unsigned preview. A cold full scan reads all shards. In memory the
-commitments are bucketed by hash. Balances and block matches stay out
-of the persisted index.
+The wallet stores two accounts in fixed banks of 16 authenticated pages.
+Each page holds the account number and 256 ordered recipient commitments.
+Slots 258–273 retain the previous layout. Slots 274–289 bind the second
+bank to different encryption keys. The database keys reveal bank occupancy
+but omit account numbers and address lookup tokens. A full synchronous
+discovery or preview populates the first bank, then the second. A third
+account replaces the second bank. Clearing the index resets both banks.
+The legacy record at slot 257 is authenticated before replacement in a
+single database transaction. A partial bank, a gap or mixed legacy and
+sharded records fail closed. A full load authenticates up to 32 pages.
+Only one account's history is cached in memory for synchronous calls.
 
 `index_source` reports `derived`, `wallet` or `memory`. Manual lock and
 timer lock drop the shared in-memory index and its matching transactions.
@@ -350,8 +352,8 @@ the index against the HD root and scans the active chain again. Warm queries
 discard disconnected blocks by hash and read only new blocks. `blocks_read`
 counts these reads. UTXOs, holds, coin locks and pending spends are always
 refreshed. A damaged index fails closed. On an unlocked test wallet,
-`cleardualindex` discards the cached record without releasing any funds,
-changing the HD root or clearing change reservations. The next discovery
+`cleardualindex` atomically discards both banks and both saved scans
+without releasing funds, changing the HD root or clearing reservations. The next discovery
 derives a fresh index.
 
 #### Asynchronous discovery
@@ -365,8 +367,8 @@ derives a fresh index.
   Scoped totals cover **only that shard**. The result includes `account`,
   optional `shard`, `index_source` and the number of shard values decrypted
   (`shards_read`). A scoped lookup checks key presence and authenticates
-  only the requested page. It derives the selected paths on a miss or
-  account mismatch. It cannot certify the contents of unrequested pages.
+  only the requested page in each bank up to the first account match.
+  It derives the selected paths on a miss. It cannot certify the contents of unrequested pages.
   Workers never overwrite the persisted index or the planner's cache.
 * `resumedualscan scan_id` advances one paused job. The checkpoint lives in
   RAM for this unlocked session. On resume the worker removes disconnected
@@ -383,15 +385,44 @@ derives a fresh index.
   can make it stale. Payment planning and signing always check live state.
 * `canceldualscan scan_id` discards the handle immediately and requests
   cooperative cancellation. The worker may still be winding down.
-  Lock, index clearing and shutdown discard all checkpoints and results.
+  Lock, index clearing and shutdown discard active handles and results.
   Shutdown wakes and joins paused workers before Core releases the wallet.
+
+#### Optional encrypted checkpoints
+
+1. At `paused`, call `savedualscan scan_id slot` on the unlocked wallet.
+   Slot 0 or 1 is explicitly overwritten in a synchronous transaction.
+   Save each account separately. Back up the wallet after saving. Ordinary
+   pauses, cancellation and shutdown do not write or refresh a disk slot.
+2. After unlock, `restoredualscan slot` starts one new job with a fresh
+   handle. The previous workers must be idle. Use `getdualscan` and
+   `resumedualscan` as above. This operation is repeatable. The completed
+   result reports the accepted prefix as `restored_height`. A shorter chain
+   or different anchor restarts at zero. A later reorg can rewind further.
+3. `discarddualcheckpoint slot` removes one saved record. Lock, cancellation
+   and completion leave saved records intact. Index clearing removes both.
+   Deletion cannot erase old backups or database logs. Use a matching
+   binary because older versions do not know the second bank or saved slots.
+
+Each fixed-size encrypted record in internal slot 290 or 291 uses the
+wallet's existing slot-bound AES-GCM wrapper. It stores account, scope,
+slice length, completed height, first derived recipient commitment, block
+hash at that height, and one 32-bit word per possible block containing
+serialized size and a match flag. Matching transactions are reread from
+disk. No balance, availability, mempool state or private key is cached in
+the record. Authentication errors fail closed. The anchor commits to the
+prefix, and the final active-chain scan checks for reorgs and queries live
+UTXOs and input holds. A saved checkpoint is a rebuildable optimization.
+It provides no rollback protection against restoring an old wallet file
+and cannot recover missing reservations. A backup still needs protection.
 
 Account workers read block files and match scripts concurrently using
 copied disk locations and expected hashes. Key derivation and the final
 live balance check still use Core locks. Independent snapshots may have
 different tips. Compare `bestblock` before combining them.
 The [batch test](batch_scan_test.go) disconnects a checkpointed funding
-block, checks independent resume and tests cancellation and relock.
+block, restores a backup in another process, rejects damaged ciphertext
+and tests cancellation, relock and live coin locks.
 
 The [scale test](scale_test.go)
 cycles through 2,048 receive paths to fund 10,000 distinct outpoints,

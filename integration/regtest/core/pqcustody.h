@@ -14,6 +14,11 @@ constexpr uint32_t HD_INDEX = 257;
 constexpr uint32_t INDEX_SHARDS = 16;
 constexpr uint32_t SHARD_PATHS = 4096 / INDEX_SHARDS;
 constexpr size_t SHARD_BYTES = 4 + SHARD_PATHS * 32;
+constexpr uint32_t INDEX_BANKS = 2;
+constexpr uint32_t CHECKPOINT_BASE = HD_INDEX + 1 + INDEX_SHARDS*INDEX_BANKS;
+constexpr uint32_t CHECKPOINT_SLOTS = 2;
+// Four u32 fields, two 32-byte bindings and one u32 per possible height.
+constexpr size_t CHECKPOINT_BYTES = 80 + 4096*4;
 constexpr size_t MAX_HD_COINS = 10000;
 constexpr size_t INDEX_BYTES = 4 + 4096 * 32;
 }
@@ -27,12 +32,13 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
 {
     LOCK(cs_KeyStore);
     const bool index = slot >= pqregtest::HD_INDEX;
-    const int size = slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
+    const int size = slot >= pqregtest::CHECKPOINT_BASE ? int(pqregtest::CHECKPOINT_BYTES) :
+                     slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
                      index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
     if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
         (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
         (index && !pqregtest::MultiEnabled()) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_INDEX + pqregtest::INDEX_SHARDS ||
+        !IsCrypted() || vMasterKey.size() != 32 || slot >= pqregtest::CHECKPOINT_BASE + pqregtest::CHECKPOINT_SLOTS ||
         (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";
@@ -102,13 +108,19 @@ static uint32_t Slot(const UniValue& number)
 // the file before allocating. The slot index is bound by the wrapping key.
 static const char SLOT_MARKER[] = "DPQ-SLOT-v1";
 static const char INDEX_MARKER[] = "DPQ-INDX-v1";
+static const char CHECKPOINT_MARKER[] = "DPQ-SCAN-v1";
+static_assert(sizeof(CHECKPOINT_MARKER) == sizeof(SLOT_MARKER), "Checkpoint prefix length");
 static_assert(sizeof(INDEX_MARKER) == sizeof(SLOT_MARKER), "Record prefix length");
 struct SealedSlot
 {
     size_t size;
     Bytes record;
 
-    const char* Marker() const { return (size == INDEX_BYTES+28 || size == SHARD_BYTES+28) ? INDEX_MARKER : SLOT_MARKER; }
+    const char* Marker() const
+    {
+        if (size == CHECKPOINT_BYTES+28) return CHECKPOINT_MARKER;
+        return (size == INDEX_BYTES+28 || size == SHARD_BYTES+28) ? INDEX_MARKER : SLOT_MARKER;
+    }
 
     template<typename Stream> void Serialize(Stream& stream) const
     {

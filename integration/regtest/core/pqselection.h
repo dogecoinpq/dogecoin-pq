@@ -26,7 +26,7 @@ struct OwnedCoin
     HDPosition path;
 };
 
-// Only the last account's address commitments are persisted. The BDB key
+// Two fixed banks retain the first indexed account and one replaceable account. Each key
 // reveals neither the account number nor a per-address lookup token.
 class IndexDB : public InputDB
 {
@@ -35,47 +35,99 @@ class IndexDB : public InputDB
     {
         return std::make_pair(std::string("pqhdshard1"), shard);
     }
-public:
-    // Probe the directory for a complete set but read and authenticate
-    // only the page requested. A legacy record needs a full scan to migrate.
-    bool LoadPage(uint32_t account, uint32_t shard, CKeyingMaterial& page)
+    uint32_t target = 0;
+
+    static std::pair<std::string, uint32_t> CheckpointKey(uint32_t slot)
     {
-        unsigned int count = 0;
-        for (uint32_t i = 0; i < INDEX_SHARDS; ++i) count += Present(Key(i));
-        if (!count) return false;
-        WalletCheck(!Present(legacy) && count == INDEX_SHARDS && shard < INDEX_SHARDS);
-        SealedSlot sealed{SHARD_BYTES+28, {}};
-        WalletCheck(Read(Key(shard), sealed) &&
-                    pwalletMain->CryptRegtestSlot(false, HD_INDEX+1+shard, page, sealed.record));
-        return ReadBE32(page.data()) == account;
+        return std::make_pair(std::string("pqscan1"), slot);
     }
 
-    // Authenticate even when changing accounts. A partial or mixed set
-    // is corruption, never evidence that the wallet has fewer paths.
+    // Bank zero retains the previous key and encryption slot assignments.
+    // Look up accounts inside authenticated pages, never through public keys.
+    uint32_t Banks()
+    {
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < INDEX_BANKS*INDEX_SHARDS; ++i) {
+            if (!Present(Key(i))) continue;
+            WalletCheck(count == i);
+            ++count;
+        }
+        WalletCheck(count % INDEX_SHARDS == 0 && !(count && Present(legacy)));
+        return count / INDEX_SHARDS;
+    }
+
+    CKeyingMaterial Page(uint32_t i)
+    {
+        SealedSlot sealed{SHARD_BYTES+28, {}};
+        CKeyingMaterial page;
+        WalletCheck(Read(Key(i), sealed) &&
+                    pwalletMain->CryptRegtestSlot(false, HD_INDEX+1+i, page, sealed.record));
+        ++reads;
+        return page;
+    }
+
+public:
+    uint32_t reads = 0;
+
+    bool LoadPage(uint32_t account, uint32_t shard, CKeyingMaterial& page)
+    {
+        WalletCheck(shard < INDEX_SHARDS);
+        const uint32_t banks = Banks();
+        for (uint32_t bank = 0; bank < banks; ++bank) {
+            page = Page(bank*INDEX_SHARDS+shard);
+            if (ReadBE32(page.data()) == account) return true;
+        }
+        return false;
+    }
+
     bool Load(uint32_t account, CKeyingMaterial& plain, bool& migrate)
     {
+        const uint32_t banks = Banks();
         migrate = Present(legacy);
-        unsigned int count = 0;
-        for (uint32_t i = 0; i < INDEX_SHARDS; ++i) count += Present(Key(i));
         if (migrate) {
             SealedSlot sealed{INDEX_BYTES+28, {}};
-            WalletCheck(!count && Read(legacy, sealed) &&
+            WalletCheck(Read(legacy, sealed) &&
                         pwalletMain->CryptRegtestSlot(false, HD_INDEX, plain, sealed.record));
-        } else {
-            if (!count) return false;
-            WalletCheck(count == INDEX_SHARDS);
+            return ReadBE32(plain.data()) == account;
+        }
+        target = banks ? INDEX_SHARDS : 0;
+        for (uint32_t bank = 0; bank < banks; ++bank) {
             plain.resize(INDEX_BYTES);
-            for (uint32_t i = 0; i < count; ++i) {
-                SealedSlot sealed{SHARD_BYTES+28, {}};
-                CKeyingMaterial page;
-                WalletCheck(Read(Key(i), sealed) &&
-                            pwalletMain->CryptRegtestSlot(false, HD_INDEX+1+i, page, sealed.record));
+            for (uint32_t i = 0; i < INDEX_SHARDS; ++i) {
+                const auto page = Page(bank*INDEX_SHARDS+i);
                 if (!i) std::copy_n(page.begin(), 4, plain.begin());
                 WalletCheck(ReadBE32(page.data()) == ReadBE32(plain.data()));
                 std::copy(page.begin()+4, page.end(), plain.begin()+4+i*SHARD_PATHS*32);
             }
+            if (ReadBE32(plain.data()) == account) return true;
         }
-        return ReadBE32(plain.data()) == account;
+        return false;
+    }
+
+    void Save(uint32_t slot, CKeyingMaterial& data)
+    {
+        SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
+        WalletCheck(slot < CHECKPOINT_SLOTS && data.size() == CHECKPOINT_BYTES &&
+                    pwalletMain->CryptRegtestSlot(true, CHECKPOINT_BASE+slot, data, sealed.record));
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn && Write(CheckpointKey(slot), sealed) && TxnCommit());
+        IncrementUpdateCounter();
+    }
+
+    CKeyingMaterial Restore(uint32_t slot)
+    {
+        SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
+        CKeyingMaterial data;
+        WalletCheck(slot < CHECKPOINT_SLOTS && Read(CheckpointKey(slot), sealed) &&
+                    pwalletMain->CryptRegtestSlot(false, CHECKPOINT_BASE+slot, data, sealed.record));
+        return data;
+    }
+
+    void Discard(uint32_t slot)
+    {
+        activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
+        WalletCheck(activeTxn && slot < CHECKPOINT_SLOTS && Erase(CheckpointKey(slot)) && TxnCommit());
+        IncrementUpdateCounter();
     }
 
     void Store(const CKeyingMaterial& plain)
@@ -87,8 +139,8 @@ public:
             std::copy_n(plain.begin(), 4, page.begin());
             std::copy_n(plain.begin()+4+i*SHARD_PATHS*32, SHARD_PATHS*32, page.begin()+4);
             SealedSlot sealed{SHARD_BYTES+28, {}};
-            WalletCheck(pwalletMain->CryptRegtestSlot(true, HD_INDEX+1+i, page, sealed.record) &&
-                        Write(Key(i), sealed));
+            WalletCheck(pwalletMain->CryptRegtestSlot(true, HD_INDEX+1+target+i, page, sealed.record) &&
+                        Write(Key(target+i), sealed));
         }
         if (Present(legacy)) WalletCheck(Erase(legacy));
         WalletCheck(TxnCommit());
@@ -99,7 +151,9 @@ public:
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
         WalletCheck(activeTxn != nullptr);
-        for (uint32_t i = 0; i < INDEX_SHARDS; ++i)
+        for (uint32_t slot = 0; slot < CHECKPOINT_SLOTS; ++slot)
+            if (Present(CheckpointKey(slot))) WalletCheck(Erase(CheckpointKey(slot)));
+        for (uint32_t i = 0; i < INDEX_SHARDS*INDEX_BANKS; ++i)
             if (Present(Key(i))) WalletCheck(Erase(Key(i)));
         if (Present(legacy)) WalletCheck(Erase(legacy));
         WalletCheck(TxnCommit());
@@ -107,8 +161,8 @@ public:
     }
 };
 
-// Block matches live only in RAM. Re-read the active chain after restart
-// or relock. Wipe the address map on deallocation.
+// Matching transactions live only in RAM. An explicitly saved checkpoint
+// keeps encrypted block sizes and match flags. Wipe the address map on free.
 struct HDHistory
 {
     struct Block
@@ -178,6 +232,7 @@ struct AccountView
     UniValue rows{UniValue::VARR};
 
     unsigned int pagesRead = 0;
+    uint256 first;
 
     explicit AccountView(uint32_t account, bool verbose = true, const std::atomic<bool>* stop = nullptr,
                          uint32_t shard = INDEX_SHARDS)
@@ -192,7 +247,7 @@ struct AccountView
         const bool scoped = shard < INDEX_SHARDS;
         const uint32_t begin = scoped ? shard*SHARD_PATHS : 0;
         const uint32_t length = scoped ? SHARD_PATHS : INDEX_SHARDS*SHARD_PATHS;
-        const auto first = RecipientID(DualKey(profile, account, begin/2048, begin%2048).Script());
+        first = RecipientID(DualKey(profile, account, begin/2048, begin%2048).Script());
         if (!scoped && !stop) {
             history = std::atomic_load(&HistoryCache());
             if (history && history->account == account && history->Contains(first)) return;
@@ -204,7 +259,7 @@ struct AccountView
         CKeyingMaterial plain;
         bool migrate = false;
         const bool loaded = scoped ? db.LoadPage(account, shard, plain) : db.Load(account, plain, migrate);
-        pagesRead = plain.empty() || migrate ? 0 : (scoped ? 1 : INDEX_SHARDS);
+        pagesRead = db.reads;
         source = loaded ? "wallet" : "derived";
         if (!loaded) {
             plain.resize(4+length*32);
@@ -318,6 +373,64 @@ struct AccountView
         ++blocksRead;
     }
 
+    // Only the worker's paused prefix is saved. Bind the path scope to
+    // the current HD root and the whole prefix to its terminal block hash.
+    CKeyingMaterial Checkpoint(uint32_t shard, uint32_t slice) const
+    {
+        const auto& blocks = history->blocks;
+        WalletCheck(!blocks.empty() && blocks.size() <= 4096);
+        CKeyingMaterial data(CHECKPOINT_BYTES, 0);
+        WriteBE32(data.data(), history->account);
+        WriteBE32(data.data()+4, shard);
+        WriteBE32(data.data()+8, slice);
+        WriteBE32(data.data()+12, blocks.size());
+        std::copy(first.begin(), first.end(), data.begin()+16);
+        std::copy(blocks.back().hash.begin(), blocks.back().hash.end(), data.begin()+48);
+        uint64_t previous = 0;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto& entry = blocks[i];
+            const uint32_t bytes = entry.cumulativeBytes-previous;
+            WriteBE32(data.data()+80+4*i, bytes | (entry.matches.empty() ? 0U : 0x80000000U));
+            previous = entry.cumulativeBytes;
+        }
+        return data;
+    }
+
+    uint32_t Recover(const CKeyingMaterial& data)
+    {
+        WalletCheck(data.size() == CHECKPOINT_BYTES &&
+                    CRYPTO_memcmp(first.begin(), data.data()+16, 32) == 0);
+        const uint32_t height = ReadBE32(data.data()+12);
+        WalletCheck(height && height <= 4096);
+        std::vector<std::pair<CDiskBlockPos, uint256>> prefix;
+        {
+            LOCK(cs_main);
+            WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
+            // A shorter or different branch cannot inherit negative matches.
+            if (!chainActive[height] || CRYPTO_memcmp(chainActive[height]->GetBlockHash().begin(),
+                                                     data.data()+48, 32) != 0) return 0;
+            for (uint32_t h = 1; h <= height; ++h)
+                prefix.emplace_back(chainActive[h]->GetBlockPos(), chainActive[h]->GetBlockHash());
+        }
+        uint64_t used = 0;
+        for (uint32_t i = 0; i < height; ++i) {
+            CheckRunning();
+            const uint32_t value = ReadBE32(data.data()+80+4*i);
+            const uint32_t bytes = value & 0x7fffffffU;
+            used += bytes;
+            WalletCheck(bytes && used <= 64*1024*1024);
+            if (value & 0x80000000U) {
+                Append(prefix[i].first, prefix[i].second);
+                const auto& entry = history->blocks.back();
+                WalletCheck(entry.cumulativeBytes == used && !entry.matches.empty());
+            } else {
+                history->blocks.push_back({prefix[i].second, used, {}});
+            }
+        }
+        // Scan rewinds again under cs_main before using any restored match.
+        return height;
+    }
+
     void Scan()
     {
         AssertLockHeld(cs_main);
@@ -388,6 +501,9 @@ class DiscoveryWorker
         const uint32_t account, shard, slice;
         Job(uint32_t a, uint32_t s, uint32_t limit) : account(a), shard(s), slice(limit) {}
         std::atomic<bool> cancel{false};
+        CKeyingMaterial saved;
+        uint32_t restored = 0;
+        bool fromDisk = false;
         std::string state{"running"};
         UniValue rows{UniValue::VARR};
         uint256 tip;
@@ -430,13 +546,16 @@ class DiscoveryWorker
             {
                 LOCK(cs_main);
                 view.Rewind();
-                if (view.history->blocks.size() == size_t(chainActive.Height()) || job.slice == 4096)
+                if (view.history->blocks.empty() || view.history->blocks.size() == size_t(chainActive.Height()) || job.slice == 4096)
                     continue;
             }
+            CKeyingMaterial snapshot = view.Checkpoint(job.shard, job.slice);
             std::unique_lock<std::mutex> guard(mutex);
+            job.saved.swap(snapshot);
             job.height = view.history->blocks.size();
             job.state = "paused";
             wake.wait(guard, [&] { return job.cancel || job.state != "paused"; });
+            CKeyingMaterial().swap(job.saved);
         }
     }
 
@@ -445,6 +564,10 @@ class DiscoveryWorker
         bool ok = false;
         try {
             AccountView view(job->account, true, &job->cancel, job->shard);
+            if (job->fromDisk) {
+                job->restored = view.Recover(job->saved);
+                CKeyingMaterial().swap(job->saved);
+            }
             Scan(view, *job);
             view.CheckRunning();
             job->tip = view.tip;
@@ -491,7 +614,8 @@ public:
         for (auto& worker : joining) worker.join();
     }
 
-    UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice)
+    UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice,
+                   CKeyingMaterial saved = {})
     {
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         RequireCustody();
@@ -506,6 +630,8 @@ public:
         try {
             for (uint32_t account : accounts) {
                 auto job = std::make_shared<Job>(account, shard, slice);
+                job->fromDisk = !saved.empty();
+                job->saved.swap(saved);
                 WalletCheck(jobs.emplace(job->id, job).second);
                 ids.push_back(HexStr(job->id));
                 workers.emplace_back(&DiscoveryWorker::Run, this, job);
@@ -516,6 +642,20 @@ public:
             throw;
         }
         return ids;
+    }
+
+    void Save(const uint256& id, uint32_t slot)
+    {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        RequireCustody();
+        CKeyingMaterial snapshot;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            auto it = jobs.find(id);
+            PlanCheck(it != jobs.end() && it->second->state == "paused", "Expected paused scan");
+            snapshot = it->second->saved;
+        }
+        IndexDB().Save(slot, snapshot);
     }
 
     UniValue Resume(const uint256& id)
@@ -559,6 +699,7 @@ public:
         if (job->shard < INDEX_SHARDS) out.pushKV("shard", int64_t(job->shard));
         out.pushKV("index_source", job->source);
         out.pushKV("shards_read", int64_t(job->pages));
+        if (job->fromDisk) out.pushKV("restored_height", int64_t(job->restored));
         out.pushKV("bestblock", job->tip.GetHex());
         out.pushKV("blocks_read", int64_t(job->reads));
         out.pushKV("confirmed_koinu", job->confirmed);
@@ -846,6 +987,44 @@ static UniValue ReadScan(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 2, "getdualscan scan_id offset");
     return Scanner().Read(ReservationID(request.params[0]), PathNumber(request.params[1]), false);
+}
+
+static uint32_t CheckpointSlot(const UniValue& value)
+{
+    const uint32_t slot = PathNumber(value);
+    PlanCheck(slot < CHECKPOINT_SLOTS, "Invalid checkpoint slot");
+    return slot;
+}
+
+static UniValue SaveScan(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 2, "savedualscan scan_id slot");
+    Scanner().Save(ReservationID(request.params[0]), CheckpointSlot(request.params[1]));
+    return UniValue(true);
+}
+
+static UniValue RestoreScan(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 1, "restoredualscan slot");
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    RequireCustody();
+    CKeyingMaterial data = IndexDB().Restore(CheckpointSlot(request.params[0]));
+    WalletCheck(data.size() == CHECKPOINT_BYTES);
+    const uint32_t account = ReadBE32(data.data());
+    const uint32_t shard = ReadBE32(data.data()+4);
+    const uint32_t slice = ReadBE32(data.data()+8);
+    WalletCheck(shard <= INDEX_SHARDS && slice && slice <= 4096);
+    const UniValue ids = Scanner().Start({account}, shard, slice, std::move(data));
+    return ids[0];
+}
+
+static UniValue DiscardScan(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 1, "discarddualcheckpoint slot");
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    RequireCustody();
+    IndexDB().Discard(CheckpointSlot(request.params[0]));
+    return UniValue(true);
 }
 
 static UniValue ResumeScan(const JSONRPCRequest& request)
@@ -1152,6 +1331,9 @@ static void RegisterSelection(CRPCTable& table)
     RPCServer::OnStopped([] { Scanner().Shutdown(); });
     static const CRPCCommand commands[] = {
         {"regtest", "startdualbatch", &StartBatch, false, {"accounts","blocks_per_slice","shard_or_null"}},
+        {"regtest", "savedualscan", &SaveScan, false, {"scan_id","slot"}},
+        {"regtest", "restoredualscan", &RestoreScan, false, {"slot"}},
+        {"regtest", "discarddualcheckpoint", &DiscardScan, false, {"slot"}},
         {"regtest", "resumedualscan", &ResumeScan, false, {"scan_id"}},
         {"regtest", "startdualscan", &StartScan, false, {"account"}},
         {"regtest", "getdualscan", &ReadScan, true, {"scan_id","offset"}},
