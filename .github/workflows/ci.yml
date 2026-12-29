@@ -27,7 +27,18 @@ jobs:
       - name: Sample verification costs on one logical CPU
         run: |
           go version
-          go test -run '^$' -bench '^BenchmarkBlockInputVerification$' -benchtime=300ms -count=3 -cpu=1 ./pkg/txv3
+          set -eo pipefail
+          python3 -B tools/test_verification_budget.py
+          go test -run '^$' -bench '^BenchmarkBlockInputVerification$' -benchtime=300ms -count=3 -cpu=1 ./pkg/txv3 | tee "$RUNNER_TEMP/native.log"
+          python3 tools/verification_budget.py --budget-ms 100 < "$RUNNER_TEMP/native.log"
+      - name: Sample constrained verification costs without timing thresholds
+        run: |
+          set -eo pipefail
+          CGO_ENABLED=0 go test -tags purego -c -o "$RUNNER_TEMP/portable.test" ./pkg/txv3
+          GOMAXPROCS=1 GOMEMLIMIT=32MiB GODEBUG=cpu.all=off "$RUNNER_TEMP/portable.test" \
+            -test.run '^$' -test.bench '^BenchmarkBlockInputVerification$' \
+            -test.benchtime=300ms -test.count=3 -test.cpu=1 | tee "$RUNNER_TEMP/portable.log"
+          python3 tools/verification_budget.py --budget-ms 100 < "$RUNNER_TEMP/portable.log"
       - name: Build CLI
         run: go build ./cmd/dogepq
 
