@@ -25,6 +25,7 @@ import (
 )
 
 type node struct {
+	child      *exec.Cmd
 	url, auth  string
 	peer       string
 	backupDir  string
@@ -211,6 +212,12 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		cmd.Args = append(cmd.Args, "-pqregtest=1")
 	}
 	cmd.Env = []string{"HOME=" + dir, "LANG=C"}
+	return runTestNode(t, n, cmd, opts.historical, 0)
+}
+
+func runTestNode(t *testing.T, n *node, cmd *exec.Cmd, historical bool, height int) *node {
+	t.Helper()
+	n.child = cmd
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -253,8 +260,8 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			Blocks int
 		}
 		if n.call("getblockchaininfo", &info) == nil {
-			if info.Chain != "regtest" || info.Blocks != 0 {
-				t.Fatal("expected a fresh regtest chain")
+			if info.Chain != "regtest" || info.Blocks != height {
+				t.Fatal("unexpected regtest chain height")
 			}
 			ready = true
 			var network struct {
@@ -263,7 +270,7 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			}
 			n.must(t, "getnetworkinfo", &network)
 			wantVersion := 1140900
-			if opts.historical {
+			if historical {
 				wantVersion = 1140600
 			}
 			if network.Version != wantVersion || network.Connections != 0 {

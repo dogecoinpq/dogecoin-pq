@@ -56,7 +56,7 @@ func TestDualBatchCheckpoints(t *testing.T) {
 		accounts     []int
 		slice, shard int
 	}{
-		{[]int{}, 1, 1}, {[]int{7, 7}, 1, 1}, {[]int{7, 8, 9}, 1, 1}, {[]int{7}, 0, 1}, {[]int{7}, 4097, 1}, {[]int{7}, 1, 16},
+		{[]int{}, 1, 1}, {[]int{7, 7}, 1, 1}, {[]int{7, 8, 9, 8}, 1, 1}, {[]int{7, 8, 9, 10, 11}, 1, 1}, {[]int{7}, 0, 1}, {[]int{7}, 4097, 1}, {[]int{7}, 1, 16},
 	} {
 		expectWalletError(t, w, -8, start, bad.accounts, bad.slice, bad.shard)
 	}
@@ -157,7 +157,7 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	const auto, loadAuto, eraseAuto = "startdualautoscan", "restoredualautoscan", "discarddualautoscan"
 	expectWalletError(t, w, -4, loadAuto, 0)
 	expectWalletError(t, w, -8, auto, []int{7, 8}, 15, 1)
-	expectWalletError(t, w, -8, loadAuto, 2)
+	expectWalletError(t, w, -8, loadAuto, 4)
 	var jobs []string
 	w.must(t, auto, &jobs, []int{7, 8}, 16, 1)
 	if len(jobs) != 2 {
