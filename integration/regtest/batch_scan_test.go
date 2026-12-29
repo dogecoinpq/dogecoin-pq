@@ -237,6 +237,32 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	if p.Restored == nil || *p.Restored != 0 || p.Tip != history[60] || p.Reads != 61 || p.Confirmed == nil || *p.Confirmed != 0 || len(p.Outputs) != 0 {
 		t.Fatal("stale checkpoint survived disconnect")
 	}
+	// Restore against an equal-height alternative. A different coinbase
+	// destination guarantees that the old anchor cannot be reused.
+	var reward string
+	var alternate []string
+	r.must(t, "getnewaddress", &reward)
+	r.must(t, "generatetoaddress", &alternate, 3, reward, 1000000, 1)
+	if len(alternate) != 3 || alternate[0] == history[61] {
+		t.Fatal("expected alternate branch")
+	}
+	r.must(t, restore, &id, 1)
+	if waitScan(t, r, id, "paused").Height != 62 {
+		t.Fatal("wrong replacement prefix")
+	}
+	r.must(t, save, nil, id, 1)
+	r.must(t, "resumedualscan", nil, id)
+	p = waitScan(t, r, id, "complete")
+	if p.Restored == nil || *p.Restored != 0 || p.Reads != 64 || p.Tip != alternate[2] || p.Confirmed == nil {
+		t.Fatal("stale prefix accepted at equal height")
+	}
+	r.must(t, restore, &id, 1)
+	fresh := waitScan(t, r, id, "complete")
+	if fresh.Restored == nil || *fresh.Restored != 62 || fresh.Tip != p.Tip || fresh.Confirmed == nil ||
+		*fresh.Confirmed != *p.Confirmed || fresh.Reads < 2 || fresh.Reads > 3 {
+		t.Fatal("replacement checkpoint did not round trip")
+	}
+	t.Log("equal-height alternative rebuilt and re-saved at the next pause")
 	r.must(t, discard, nil, 0)
 	expectWalletError(t, r, -4, restore, 0)
 	r.must(t, "cleardualindex", nil)

@@ -582,6 +582,8 @@ class DiscoveryWorker
             // Never return an exception, partial balance or partial page.
         }
         std::lock_guard<std::mutex> guard(mutex);
+        // Also erase a restored prefix if derivation or disk reads threw.
+        CKeyingMaterial().swap(job->saved);
         job->state = job->cancel ? "cancelled" : (ok ? "complete" : "failed");
         --busy;
     }
