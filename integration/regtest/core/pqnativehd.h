@@ -664,9 +664,24 @@ struct View
         History history;
         ScanChain(history, blocksRead, restored, disconnected);
         ChangeDB db;
+        const auto held = db.Sweep(expired, plans, commits);
+        Discover(account, history, db, held, owner, receiveFloor, changeFloor);
+    }
+
+    // The worker reuses one immutable history and reservation snapshot
+    // across accounts while holding the same chain, wallet and pool locks.
+    View(const Account& account, const History& history, ChangeDB& db, const ChangeDB::Locks& held)
+    {
+        Discover(account, history, db, held, uint256(), 0, 0);
+    }
+
+private:
+    void Discover(const Account& account, const History& history, ChangeDB& db,
+                  const ChangeDB::Locks& held, const uint256& owner,
+                  uint32_t receiveFloor, uint32_t changeFloor)
+    {
         CKeyingMaterial page;
         indexed = Dynamic() && db.LoadPage(account.Token("page", uint256()), page);
-        const auto held = db.Sweep(expired, plans, commits);
         for (uint32_t branch : {0U, 1U}) {
             // The original 16 explicit receiving addresses may already have
             // been handed out even if no transaction has reached this node.
@@ -709,13 +724,21 @@ class NativeScan
     uint256 id, tip;
     std::string state;
     size_t reads = 0, restored = 0, disconnected = 0, height = 0;
-    CAmount confirmed = 0;
+    bool batch = false;
+    std::vector<CAmount> confirmed;
+
+    void ClearResult()
+    {
+        std::fill(confirmed.begin(), confirmed.end(), 0);
+        confirmed.clear();
+        tip.SetNull();
+    }
 
     void Run(UniValue number)
     {
         size_t disk = 0, reused = 0, removed = 0;
         uint256 best;
-        CAmount amount = 0;
+        std::vector<CAmount> amounts;
         bool complete = false;
         try {
             while (!cancel.load() && !complete) {
@@ -729,10 +752,19 @@ class NativeScan
                     WalletCheck(disk+reused <= 8192);
                     if (complete && !cancel.load()) {
                         LOCK(mempool.cs);
-                        Account account(number);
-                        View view(account);
+                        History history;
+                        ScanChain(history, disk, reused, removed);
+                        ChangeDB db;
+                        size_t expired, plans, commits;
+                        const auto held = db.Sweep(expired, plans, commits);
+                        const size_t count = number.isArray() ? number.size() : 1;
+                        for (size_t i = 0; i < count && !cancel.load(); ++i) {
+                            Account account(number.isArray() ? number[i] : number);
+                            View view(account, history, db, held);
+                            amounts.push_back(view.confirmed);
+                        }
+                        complete = amounts.size() == count;
                         best = chainActive.Tip()->GetBlockHash();
-                        amount = view.confirmed;
                     }
                     std::lock_guard<std::mutex> guard(mutex);
                     height = BlockIndex().size();
@@ -750,7 +782,7 @@ class NativeScan
         state = cancel.load() ? "cancelled" : complete ? "complete" : "failed";
         if (state == "complete") {
             tip = best;
-            confirmed = amount;
+            confirmed.swap(amounts);
         }
     }
 
@@ -772,8 +804,7 @@ public:
         std::lock_guard<std::mutex> guard(mutex);
         cancel = true;
         id.SetNull();
-        tip.SetNull();
-        confirmed = 0;
+        ClearResult();
     }
     UniValue Launch(const UniValue& number)
     {
@@ -782,11 +813,11 @@ public:
         if (worker.joinable()) worker.join();
         GetStrongRandBytes(id.begin(), 32);
         WalletCheck(!id.IsNull());
-        confirmed = 0;
-        tip.SetNull();
+        ClearResult();
         reads = restored = disconnected = height = 0;
         cancel = false;
         state = "running";
+        batch = number.isArray();
         worker = std::thread(&NativeScan::Run, this, number);
         busy = true;
         return UniValue(HexStr(id));
@@ -804,7 +835,13 @@ public:
         out.pushKV("disconnected", int64_t(disconnected));
         if (state == "complete") {
             out.pushKV("bestblock", tip.GetHex());
-            out.pushKV("confirmed_koinu", confirmed);
+            if (batch) {
+                UniValue balances(UniValue::VARR);
+                for (const auto amount : confirmed) balances.push_back(int64_t(amount));
+                out.pushKV("balances_koinu", balances);
+            } else {
+                out.pushKV("confirmed_koinu", confirmed.at(0));
+            }
         }
         return out;
     }
@@ -813,8 +850,7 @@ public:
         std::lock_guard<std::mutex> guard(mutex);
         PlanCheck(!busy && !closing, "Finish the native scan first");
         id.SetNull();
-        confirmed = 0;
-        tip.SetNull();
+        ClearResult();
     }
 };
 
@@ -826,9 +862,16 @@ static NativeScan& ScanWorker()
 
 static UniValue StartScan(const JSONRPCRequest& r)
 {
-    NativeRequest(r, 1, "startdip360scan account");
+    NativeRequest(r, 1, "startdip360scan account_or_array");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
-    Account account(r.params[0]);
+    const auto& arg = r.params[0];
+    if (arg.isArray()) {
+        PlanCheck(arg.size() && arg.size() <= 8, "Expected one to eight accounts");
+        std::set<uint32_t> accounts;
+        for (size_t i = 0; i < arg.size(); ++i)
+            PlanCheck(accounts.insert(PathNumber(arg[i])).second, "Duplicate account");
+    }
+    Account account(arg.isArray() ? arg[0] : arg);
     static const auto connection = pwalletMain->NotifyStatusChanged.connect(
         [](CCryptoKeyStore* wallet) { if (wallet->IsLocked()) ScanWorker().Forget(); });
     (void)connection;
@@ -958,20 +1001,26 @@ static CAmount Amount(const UniValue& value)
 
 // The native envelope has fixed-width ML-DSA-44 stacks. Count the two
 // witness marker/flag bytes once, and round the whole weight up to vbytes.
+static unsigned int WitnessBytes(size_t inputs) { return 2 + 3742*inputs; }
+
 static unsigned int VSize(size_t inputs, size_t outputs)
 {
-    return 10 + 41*inputs + 43*outputs + (2 + 3742*inputs + 3)/4;
+    return 10 + 41*inputs + 43*outputs + (WitnessBytes(inputs) + 3)/4;
 }
 
 struct Price
 {
     CAmount cap, rate = 0;
-    bool automatic;
+    bool automatic, fewest = false;
 
     explicit Price(const UniValue& arg) : automatic(arg.isObject())
     {
         if (automatic) {
-            PlanCheck(arg.size() == 1, "Expected max_fee_koinu");
+            if (arg.size() == 2) {
+                const auto& mode = arg["selection"];
+                PlanCheck(mode.isStr() && mode.get_str() == "fewest_inputs", "Unknown selection policy");
+                fewest = true;
+            } else PlanCheck(arg.size() == 1, "Expected max_fee_koinu");
             cap = Amount(arg["max_fee_koinu"]);
         } else cap = Amount(arg);
         PlanCheck(cap <= maxTxFee, "Fee exceeds wallet limit");
@@ -994,9 +1043,10 @@ struct Price
 };
 
 // Evaluate all singles and descending prefixes, then a bounded subset search.
-// Prefer exact matches, fewer signatures and smaller change, in that order.
+// Exact matches come first by default. Optionally rank signature count
+// first, then prefer avoiding change and minimize any remaining change.
 static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t recipients,
-                                const Price& price, CAmount& fee, CAmount& change)
+                                const Price& price, bool canChange, CAmount& fee, CAmount& change)
 {
     std::sort(coins.begin(), coins.end(), [](const Coin& a, const Coin& b) {
         return a.prev.nValue == b.prev.nValue ? a.point < b.point : a.prev.nValue > b.prev.nValue;
@@ -1007,13 +1057,16 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t
         const CAmount remainder = sum-target;
         CAmount cost = price.Fee(current.size(), recipients);
         if (remainder != cost) {
+            if (!canChange) return false;
             cost = price.Fee(current.size(), recipients+1);
             if (remainder <= cost || remainder-cost < std::max(CWallet::discardThreshold, nDustLimit)) return false;
         }
         if (cost > price.cap) return false;
         const CAmount left = remainder-cost;
-        if (best.empty() || std::make_tuple(left != 0, current.size(), left) <
-                            std::make_tuple(change != 0, best.size(), change)) {
+        const auto rank = [&](size_t count, CAmount excess) {
+            return std::make_tuple(!price.fewest && excess != 0, count, excess);
+        };
+        if (best.empty() || rank(current.size(), left) < rank(best.size(), change)) {
             best = current;
             fee = cost;
             change = left;
@@ -1027,7 +1080,7 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t
     }
     size_t visits = 0;
     std::function<void(size_t, CAmount)> search = [&](size_t start, CAmount sum) {
-        if (current.size() >= 8) return;
+        if (current.size() >= 8 || (price.fewest && !best.empty() && current.size() >= best.size())) return;
         for (size_t i = start; i < coins.size() && visits < 4096; ++i) {
             ++visits;
             current.push_back(coins[i]);
@@ -1036,7 +1089,7 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t
             current.pop_back();
         }
     };
-    search(0, 0);
+    if (!price.fewest || best.empty()) search(0, 0);
     PlanCheck(!best.empty(), "No non-dust payment found within search and input limits");
     return best;
 }
@@ -1089,7 +1142,10 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         for (const auto& dest : destinations)
             PlanCheck(!view.paths.count(dest), "Unexpected same-account destination");
         CAmount fee = 0, change = 0;
-        const auto selected = Select(view.coins, target, rows.size(), price, fee, change);
+        uint32_t changeIndex = Dynamic() ? view.next[1] : 0;
+        while (changeIndex < view.derived[1] && view.seen[changeIndex]) ++changeIndex;
+        const auto selected = Select(view.coins, target, rows.size(), price,
+                                     changeIndex < view.derived[1], fee, change);
         std::vector<uint256> tokens;
         CDataStream data(SER_GETHASH, 0);
         const uint256 tip = chainActive.Tip()->GetBlockHash();
@@ -1108,8 +1164,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         std::vector<uint256> marks;
         std::string address;
         if (change) {
-            uint32_t i = Dynamic() ? view.next[1] : 0;
-            while (i < view.derived[1] && view.seen[i]) ++i;
+            const uint32_t i = changeIndex;
             PlanCheck(i < view.derived[1], "Native change window exhausted");
             if (view.indexed) WalletCheck(NativeKey(account.Child({1, i})).Script() == view.change[i]);
             address = Address(view.change[i]);
@@ -1122,6 +1177,9 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         const auto size = VSize(selected.size(), tx.vout.size());
         if (price.automatic) WalletCheck(fee >= CWallet::GetRequiredFee(tx, size) && fee <= price.cap);
         data << tx;
+        // Preserve all original plan IDs and bind opt-in consent even
+        // when both policies happen to choose identical inputs.
+        if (price.fewest) data << uint8_t(1);
         static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-plan:v2";
         uint256 id;
         CSHA256().Write(domain, sizeof(domain)).Write(reinterpret_cast<const unsigned char*>(data.data()),
@@ -1141,6 +1199,9 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             out.pushKV("recipients", rows);
             out.pushKV("fee_koinu", fee);
             out.pushKV("vsize", int64_t(size));
+            out.pushKV("selection", std::string(price.fewest ? "fewest_inputs" : "exact_first"));
+            out.pushKV("signature_bytes", int64_t(2420*selected.size()));
+            out.pushKV("witness_bytes", int64_t(WitnessBytes(selected.size())));
             out.pushKV("rate_koinu_per_kvb", price.rate);
             out.pushKV("change_koinu", change);
             out.pushKV("change_address", address);
@@ -1154,7 +1215,9 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         }
         RequireCustody();
         // Never roll this back on relay failure or reorg.
-        WalletCheck(GetVirtualTransactionSize(CTransaction(tx)) == size);
+        WalletCheck(GetVirtualTransactionSize(CTransaction(tx)) == size &&
+                    ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION) ==
+                        10 + 41*tx.vin.size() + 43*tx.vout.size() + WitnessBytes(tx.vin.size()));
         if (change) db.Burn(marks);
     }
     JSONRPCRequest submit;

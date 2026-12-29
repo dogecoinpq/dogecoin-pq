@@ -3,6 +3,7 @@ package regtest
 import (
 	"crypto/rand"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -30,9 +31,10 @@ func durableWallet(t *testing.T) (*node, string) {
 type nativeScanResult struct {
 	State, BestBlock     string
 	Height, Disconnected int
-	Read                 int    `json:"blocks_read"`
-	Restored             int    `json:"blocks_restored"`
-	Confirmed            *int64 `json:"confirmed_koinu"`
+	Read                 int     `json:"blocks_read"`
+	Restored             int     `json:"blocks_restored"`
+	Balances             []int64 `json:"balances_koinu"`
+	Confirmed            *int64  `json:"confirmed_koinu"`
 }
 
 func scanResult(t *testing.T, n *node, id string) nativeScanResult {
@@ -41,7 +43,7 @@ func scanResult(t *testing.T, n *node, id string) nativeScanResult {
 	awaitNode(t, "native async scan", func() bool {
 		result = nativeScanResult{}
 		n.must(t, "getdip360scan", &result, id)
-		if result.State != "complete" && (result.Confirmed != nil || result.BestBlock != "") {
+		if result.State != "complete" && (result.Balances != nil || result.Confirmed != nil || result.BestBlock != "") {
 			t.Fatal("partial result")
 		}
 		return result.State != "running"
@@ -53,38 +55,57 @@ func scanResult(t *testing.T, n *node, id string) nativeScanResult {
 // blocks cross real sockets. Longer runs use fresh disposable chains as well.
 func TestDIP360Soak(t *testing.T) {
 	nodes := make([]*node, 3)
-	recipients := make([]hdNativeRecipient, 3)
+	accounts := []int{7, 8, 9}
+	var recipients [3][3]hdNativeRecipient
 	for i := range nodes {
 		nodes[i], _ = durableWallet(t)
-		recipients[i] = hdNative(t, nodes[i], 3, 7, 0, 0)
+		for j, account := range accounts {
+			if j > 0 {
+				nodes[i].must(t, "indexdip360hd", nil, account)
+			}
+			recipients[i][j] = hdNative(t, nodes[i], 3, account, 0, 0)
+		}
 	}
-	fundNativeWallet(t, nodes[0], recipients[0].program(t, 3))
+	fundNativeWallet(t, nodes[0], recipients[0][0].program(t, 3))
 	var tip string
 	nodes[0].must(t, "getbestblockhash", &tip)
 	for i := 1; i < 3; i++ {
 		nodes[i].must(t, "addnode", nil, nodes[i-1].peer, "onetry")
 		awaitTip(t, nodes[i], tip)
 	}
-	long := os.Getenv("DOGEPQ_DIP360_SOAK") == "1"
+	var duration time.Duration
+	switch os.Getenv("DOGEPQ_DIP360_SOAK") {
+	case "1":
+		duration = 15 * time.Minute
+	case "extended":
+		duration = 20 * time.Minute
+	}
+	price := map[string]any{"max_fee_koinu": testCoin, "selection": "fewest_inputs"}
 	start := time.Now()
 	var rounds int
 	var value int64 = 10 * testCoin
-	const fee int64 = 2 * testCoin / 100
-	for rounds < 3 || long && time.Since(start) < 15*time.Minute {
+
+	for rounds < 3 || time.Since(start) < duration {
 		roundStart := time.Now()
 		from, to := rounds%3, (rounds+1)%3
-		target := recipients[to]
+		account := accounts[(rounds/3)%3]
+		dest := (rounds + 1) / 3 % 3
+		target := recipients[to][dest]
+		n := nodes[from]
+		var quote pricedNative
+		n.must(t, "plandip360payment", &quote, account, [][]any{{target.Address, target.ID, value / 2}}, price)
+		// Requote with one output and no change at the observed floor.
+		fee := (quote.Rate*1030 + 999) / 1000
 		value -= fee
 		rows := [][]any{{target.Address, target.ID, value}}
-		var p nativePlan
-		n := nodes[from]
-		n.must(t, "plandip360payment", &p, 7, rows, fee)
-		if len(p.Inputs) != 1 || p.Change != 0 {
+		var p pricedNative
+		n.must(t, "plandip360payment", &p, account, rows, price)
+		if len(p.Inputs) != 1 || p.Change != 0 || p.VSize != 1030 || p.Fee != fee || fee <= 0 {
 			t.Fatal("unexpected input or change")
 		}
-		n.must(t, "reservedip360payment", nil, 7, rows, fee, p.ID, 2)
+		n.must(t, "reservedip360payment", nil, account, rows, price, p.ID, 2)
 		var id string
-		n.must(t, "senddip360hdpayment", &id, 7, rows, fee, p.ID)
+		n.must(t, "senddip360hdpayment", &id, account, rows, price, p.ID)
 		for _, peer := range nodes {
 			awaitNode(t, "soak mempool convergence", func() bool { return inPool(t, peer, id) })
 		}
@@ -92,15 +113,18 @@ func TestDIP360Soak(t *testing.T) {
 		handles := make([]string, 3)
 		for i, peer := range nodes {
 			awaitTip(t, peer, tip)
-			peer.must(t, "startdip360scan", &handles[i], 7)
+			if rounds%40 == 39 && i == rounds/40%3 {
+				peer.must(t, "cleardip360blocks", nil)
+			}
+			peer.must(t, "startdip360scan", &handles[i], accounts)
 		}
 		for i, peer := range nodes {
 			s := scanResult(t, peer, handles[i])
-			var want int64
+			want := make([]int64, 3)
 			if i == to {
-				want = value
+				want[dest] = value
 			}
-			if s.State != "complete" || s.BestBlock != tip || s.Confirmed == nil || *s.Confirmed != want || s.Height != 63+rounds || inPool(t, peer, id) {
+			if s.State != "complete" || s.BestBlock != tip || s.Confirmed != nil || !slices.Equal(s.Balances, want) || s.Height != 63+rounds || inPool(t, peer, id) {
 				t.Fatalf("round %d peer %d failed convergence: %s height=%d", rounds, i, s.State, s.Height)
 			}
 		}
@@ -108,9 +132,9 @@ func TestDIP360Soak(t *testing.T) {
 		if rounds == 1 || rounds%20 == 0 {
 			t.Logf("DIP360 soak progress: rounds=%d elapsed=%s", rounds, time.Since(start).Round(time.Second))
 		}
-		if long {
+		if duration > 0 {
 			time.Sleep(max(0, 4*time.Second-time.Since(roundStart)))
 		}
 	}
-	t.Logf("DIP360 soak: nodes=3 duration=%s payments=%d blocks=%d async_scans=%d", time.Since(start).Round(time.Millisecond), rounds, rounds, rounds*3)
+	t.Logf("DIP360 soak: nodes=3 duration=%s payments=%d blocks=%d async_scans=%d balance_checks=%d", time.Since(start).Round(time.Millisecond), rounds, rounds, rounds*3, rounds*9)
 }
