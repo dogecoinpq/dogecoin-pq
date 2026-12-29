@@ -30,6 +30,11 @@ type nativeTx struct {
 }
 
 func nativeFunding(t *testing.T, miner *node, version byte) ([]string, []nativeCoin) {
+	// Eight ML-DSA-44 plus one ML-DSA-87 cost 29. One of each scheme costs 28.
+	return fundNativeSchemes(t, miner, version, []byte{1, 2, 3, 1, 1, 1, 1, 1, 1, 1})
+}
+
+func fundNativeSchemes(t *testing.T, miner *node, version byte, ids []byte) ([]string, []nativeCoin) {
 	var src string
 	miner.must(t, "getnewaddress", &src)
 	var history []string
@@ -38,8 +43,6 @@ func nativeFunding(t *testing.T, miner *node, version byte) ([]string, []nativeC
 	miner.must(t, "getblock", &block, history[0], 1)
 	history = append(history, mineBlocks(t, miner, 18, 0)...)
 	history = append(history, mineBlocks(t, miner, 42, 1)...)
-	// Eight ML-DSA-44 plus one ML-DSA-87 cost 29. One of each scheme costs 28.
-	ids := []byte{1, 2, 3, 1, 1, 1, 1, 1, 1, 1}
 	schemes := []sign.Scheme{nil, mldsa44.Scheme(), mldsa87.Scheme(), slhdsa.SHA2_128s.Scheme()}
 	coins := make([]nativeCoin, len(ids))
 	le := binary.LittleEndian
