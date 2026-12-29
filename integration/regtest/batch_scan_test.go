@@ -1,12 +1,16 @@
 package regtest
 
 import (
+	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 type scanPage struct {
 	State     string
+	Restored  *int `json:"restored_height"`
 	Account   int
 	Shard     *int
 	Height    int    `json:"checkpoint_height"`
@@ -61,8 +65,9 @@ func TestDualBatchCheckpoints(t *testing.T) {
 	w.must(t, "generatetoaddress", &genesis, 1, address, 1000000, 0)
 	var block struct{ Tx []string }
 	w.must(t, "getblock", &block, genesis[0], 1)
-	mineBlocks(t, w, 18, 0)
-	before := mineBlocks(t, w, 42, 1)[41]
+	history := append(genesis, mineBlocks(t, w, 18, 0)...)
+	history = append(history, mineBlocks(t, w, 42, 1)...)
+	before := history[60]
 	a := paymentTarget(t, w, []int{7, 0, 257}).checked(t)
 	b := paymentTarget(t, w, []int{8, 0, 258}).checked(t)
 	var parent string
@@ -138,4 +143,135 @@ func TestDualBatchCheckpoints(t *testing.T) {
 		expectWalletError(t, w, -8, read, id, 0)
 	}
 	t.Log("two accounts, one-page and full scans, independent resume, rollback, cancellation and relock passed")
+	checkDurableScans(t, bin, w, pass, parent, append(history, blocks...))
+}
+
+func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, history []string) {
+	t.Helper()
+	const save, restore, discard = "savedualscan", "restoredualscan", "discarddualcheckpoint"
+	expectWalletError(t, w, -8, restore, 2)
+	expectWalletError(t, w, -4, restore, 0)
+	discover(t, w, 8, 10*testCoin, 10*testCoin)
+	var ids []string
+	w.must(t, "startdualbatch", &ids, []int{7, 8}, 62, 1)
+	for slot, id := range ids {
+		if waitScan(t, w, id, "paused").Height != 62 {
+			t.Fatal("expected checkpoint after funding")
+		}
+		expectWalletError(t, w, -8, save, id, 2)
+		w.must(t, save, nil, id, slot)
+	}
+	expectWalletError(t, w, -8, restore, 0)
+	w.must(t, "backupwallet", nil, backupName)
+	source, err := os.ReadFile(filepath.Join(w.backupDir, backupName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Change a ciphertext byte in each checkpoint in a disposable copy.
+	marker := []byte("DPQ-SCAN-v1\x00")
+	changed := 0
+	for rest := source; ; {
+		pos := bytes.Index(rest, marker)
+		if pos < 0 {
+			break
+		}
+		rest = rest[pos+len(marker):]
+		if len(rest) < 13 {
+			t.Fatal("short checkpoint")
+		}
+		rest[12] ^= 1
+		changed++
+	}
+	if changed < 2 {
+		t.Fatal("expected both sealed slots")
+	}
+	damaged := &node{backupDir: t.TempDir(), stopped: true}
+	if err := os.WriteFile(filepath.Join(damaged.backupDir, backupName), source, 0600); err != nil {
+		t.Fatal(err)
+	}
+	clear(source)
+	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true, restore: w, savedBackup: true}
+	r := startNode(t, bin, opts)
+	transfer(t, w, r, history)
+	w.must(t, "stop", nil)
+	select {
+	case err := <-w.done:
+		w.stopped = true
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("paused workers failed to exit")
+	}
+	expectWalletError(t, r, -13, restore, 0)
+	expectWalletError(t, r, -13, discard, 0)
+	r.must(t, "walletpassphrase", nil, pass, 300)
+	for _, id := range ids {
+		expectWalletError(t, r, -8, "getdualscan", id, 0)
+	}
+	// A live coin lock after backup must override all cached matches.
+	r.must(t, "lockunspent", nil, false, []map[string]any{{"txid": parent, "vout": 0}})
+	for i, value := range []int64{migrated, 10 * testCoin} {
+		var id string
+		r.must(t, restore, &id, i)
+		p := waitScan(t, r, id, "complete")
+		available := value
+		if i == 0 {
+			available = 0
+		}
+		if p.Restored == nil || *p.Restored != 62 || p.Reads != 3 || p.Pages != i+1 || p.Source != "wallet" ||
+			p.Shard == nil || *p.Shard != 1 || p.Account != 7+i || p.Tip != history[63] || p.Available == nil || *p.Available != available ||
+			p.Confirmed == nil || *p.Confirmed != value || len(p.Outputs) != 1 || p.Outputs[0].Txid != parent || p.Outputs[0].Vout != i {
+			t.Fatal("checkpoint failed to reconstruct live scoped balance")
+		}
+		expectWalletError(t, r, -8, save, id, i)
+		if d := discover(t, r, 7+i, value, available); d.Source != "wallet" {
+			t.Fatal("account missing after restart")
+		}
+	}
+	t.Log("both encrypted accounts restored at height 62, one match and two suffix blocks read per job, live coin lock honored")
+	r.must(t, "invalidateblock", nil, history[61])
+	var id string
+	r.must(t, restore, &id, 0)
+	p := waitScan(t, r, id, "complete")
+	if p.Restored == nil || *p.Restored != 0 || p.Tip != history[60] || p.Reads != 61 || p.Confirmed == nil || *p.Confirmed != 0 || len(p.Outputs) != 0 {
+		t.Fatal("stale checkpoint survived disconnect")
+	}
+	// Restore against an equal-height alternative. A different coinbase
+	// destination guarantees that the old anchor cannot be reused.
+	var reward string
+	var alternate []string
+	r.must(t, "getnewaddress", &reward)
+	r.must(t, "generatetoaddress", &alternate, 3, reward, 1000000, 1)
+	if len(alternate) != 3 || alternate[0] == history[61] {
+		t.Fatal("expected alternate branch")
+	}
+	r.must(t, restore, &id, 1)
+	if waitScan(t, r, id, "paused").Height != 62 {
+		t.Fatal("wrong replacement prefix")
+	}
+	r.must(t, save, nil, id, 1)
+	r.must(t, "resumedualscan", nil, id)
+	p = waitScan(t, r, id, "complete")
+	if p.Restored == nil || *p.Restored != 0 || p.Reads != 64 || p.Tip != alternate[2] || p.Confirmed == nil {
+		t.Fatal("stale prefix accepted at equal height")
+	}
+	r.must(t, restore, &id, 1)
+	fresh := waitScan(t, r, id, "complete")
+	if fresh.Restored == nil || *fresh.Restored != 62 || fresh.Tip != p.Tip || fresh.Confirmed == nil ||
+		*fresh.Confirmed != *p.Confirmed || fresh.Reads < 2 || fresh.Reads > 3 {
+		t.Fatal("replacement checkpoint did not round trip")
+	}
+	t.Log("equal-height alternative rebuilt and re-saved at the next pause")
+	r.must(t, discard, nil, 0)
+	expectWalletError(t, r, -4, restore, 0)
+	r.must(t, "cleardualindex", nil)
+	expectWalletError(t, r, -4, restore, 1)
+	opts.restore = damaged
+	broken := startNode(t, bin, opts)
+	broken.must(t, "walletpassphrase", nil, pass, 300)
+	for i := 0; i < 2; i++ {
+		expectWalletError(t, broken, -4, restore, i)
+	}
+	t.Log("disconnected checkpoint restarted at zero, explicit erase and index clear removed slots, both corrupted copies refused")
 }
