@@ -272,7 +272,15 @@ one-in/one-out by default.
   follows the actual spend. Reappearing coins stay reserved even before
   discovery, including for the older single-input signer. Returning to
   the reviewed chain restores retirement unless explicitly released.
-  This trades disk space for recovery. Records can grow without bound.
+  New retirements atomically pack the ordered input list, signed txid and
+  reviewed anchor into one versioned plan value. A bit mask omits repeated
+  adjacent parent hashes. The two-input same-parent fixture uses 112 value
+  bytes instead of 141 across three values. This excludes database keys,
+  forward guards and storage overhead. `archive_bytes` reports the packed
+  value size even when returning to a branch where the inputs are held.
+  Existing split records remain readable. Earlier binaries reject the zero
+  count prefix on a packed plan and cannot manage it. Keep a matching
+  binary with the backup. Guards remain sensitive and grow without bound.
   No automatic expiry runs. A new backup cannot recover records already
   deleted by a previous binary.
 
@@ -329,7 +337,7 @@ The internal slots 258 through 273 bind each shard to its position.
 The old single record in slot 257 is verified on load and replaced in
 the same database transaction as all shard writes. Incomplete or mixed
 records fail closed. Switching accounts may replace the index even during
-an unsigned preview. A cold load still reads all shards. In memory the
+an unsigned preview. A cold full scan reads all shards. In memory the
 commitments are bucketed by hash. Balances and block matches stay out
 of the persisted index.
 
@@ -348,20 +356,44 @@ derives a fresh index.
 
 #### Asynchronous discovery
 
-* `startdualscan account` returns an opaque scan ID. One worker is allowed
-  per node. The next accepted scan replaces the previous result.
+* `startdualscan account` returns one opaque ID for a full scan.
+* `startdualbatch accounts blocks_per_slice shard_or_null` returns an ID
+  per account in request order. Supply one or two distinct accounts and
+  1–4,096 blocks per slice. JSON null selects all paths. A shard number
+  from 0 through 15 selects only 256 paths, ordered by branch then index.
+  For example, `[[7,8],32,1]` scans receive indices 256–511 in each account.
+  Scoped totals cover **only that shard**. The result includes `account`,
+  optional `shard`, `index_source` and the number of shard values decrypted
+  (`shards_read`). A scoped lookup checks key presence and authenticates
+  only the requested page. It derives the selected paths on a miss or
+  account mismatch. It cannot certify the contents of unrequested pages.
+  Workers never overwrite the persisted index or the planner's cache.
+* `resumedualscan scan_id` advances one paused job. The checkpoint lives in
+  RAM for this unlocked session. On resume the worker removes disconnected
+  entries by hash and reads from the common ancestor. The 4,096 setting
+  runs to completion. Each job permits at most 8,192 block reads including
+  retries. A new batch or single scan replaces all previous handles only
+  after workers are idle.
 * `getdualscan scan_id offset` uses a zero-based output offset. Poll at
-  offset zero for `running`, `complete` or `failed`. Only complete results
+  offset zero for `running`, `paused` (with `checkpoint_height`), `complete`
+  or `failed`. Only complete results
   expose totals, best block, count and up to 256 outputs per page.
   Advance by the number returned until reaching count. The result is
   an immutable snapshot. Later spends, locks, reservations or reorgs
   can make it stale. Payment planning and signing always check live state.
 * `canceldualscan scan_id` discards the handle immediately and requests
   cooperative cancellation. The worker may still be winding down.
-  Wallet lock and index clearing discard the result as well. Shutdown
-  joins the worker before Core releases the wallet.
+  Lock, index clearing and shutdown discard all checkpoints and results.
+  Shutdown wakes and joins paused workers before Core releases the wallet.
 
-Async scans still take wallet and chain locks. The [scale test](scale_test.go)
+Account workers read block files and match scripts concurrently using
+copied disk locations and expected hashes. Key derivation and the final
+live balance check still use Core locks. Independent snapshots may have
+different tips. Compare `bestblock` before combining them.
+The [batch test](batch_scan_test.go) disconnects a checkpointed funding
+block, checks independent resume and tests cancellation and relock.
+
+The [scale test](scale_test.go)
 cycles through 2,048 receive paths to fund 10,000 distinct outpoints,
 checks 40 pages and tests failure at 10,001 plus recovery on disconnect.
 It reports three-sample warm scan and eight-input preview means. Compare

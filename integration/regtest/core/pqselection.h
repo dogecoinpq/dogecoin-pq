@@ -3,6 +3,7 @@
 #define DOGECOIN_PQ_SELECTION_H
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 
@@ -35,6 +36,20 @@ class IndexDB : public InputDB
         return std::make_pair(std::string("pqhdshard1"), shard);
     }
 public:
+    // Probe the directory for a complete set but read and authenticate
+    // only the page requested. A legacy record needs a full scan to migrate.
+    bool LoadPage(uint32_t account, uint32_t shard, CKeyingMaterial& page)
+    {
+        unsigned int count = 0;
+        for (uint32_t i = 0; i < INDEX_SHARDS; ++i) count += Present(Key(i));
+        if (!count) return false;
+        WalletCheck(!Present(legacy) && count == INDEX_SHARDS && shard < INDEX_SHARDS);
+        SealedSlot sealed{SHARD_BYTES+28, {}};
+        WalletCheck(Read(Key(shard), sealed) &&
+                    pwalletMain->CryptRegtestSlot(false, HD_INDEX+1+shard, page, sealed.record));
+        return ReadBE32(page.data()) == account;
+    }
+
     // Authenticate even when changing accounts. A partial or mixed set
     // is corruption, never evidence that the wallet has fewer paths.
     bool Load(uint32_t account, CKeyingMaterial& plain, bool& migrate)
@@ -162,33 +177,44 @@ struct AccountView
     uint256 tip;
     UniValue rows{UniValue::VARR};
 
-    explicit AccountView(uint32_t account, bool verbose = true, const std::atomic<bool>* stop = nullptr)
+    unsigned int pagesRead = 0;
+
+    explicit AccountView(uint32_t account, bool verbose = true, const std::atomic<bool>* stop = nullptr,
+                         uint32_t shard = INDEX_SHARDS)
         : details(verbose), cancel(stop)
     {
-        // Do not hold cs_main while deriving. No private material is cached.
+        // A scoped view is never installed in the account cache or used
+        // for planning. Background workers own independent block histories.
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         CheckRunning();
         const CKeyingMaterial profile = LoadProfile();
         WatchLock();
-        const auto first = RecipientID(DualKey(profile, account, 0, 0).Script());
-        history = std::atomic_load(&HistoryCache());
-        if (history && history->account == account && history->Contains(first)) return;
+        const bool scoped = shard < INDEX_SHARDS;
+        const uint32_t begin = scoped ? shard*SHARD_PATHS : 0;
+        const uint32_t length = scoped ? SHARD_PATHS : INDEX_SHARDS*SHARD_PATHS;
+        const auto first = RecipientID(DualKey(profile, account, begin/2048, begin%2048).Script());
+        if (!scoped && !stop) {
+            history = std::atomic_load(&HistoryCache());
+            if (history && history->account == account && history->Contains(first)) return;
+        }
 
         history = std::make_shared<HDHistory>();
         history->account = account;
         IndexDB db;
         CKeyingMaterial plain;
         bool migrate = false;
-        const bool loaded = db.Load(account, plain, migrate);
+        const bool loaded = scoped ? db.LoadPage(account, shard, plain) : db.Load(account, plain, migrate);
+        pagesRead = plain.empty() || migrate ? 0 : (scoped ? 1 : INDEX_SHARDS);
         source = loaded ? "wallet" : "derived";
         if (!loaded) {
-            plain.resize(INDEX_BYTES);
+            plain.resize(4+length*32);
             WriteBE32(plain.data(), account);
         }
-        for (uint32_t n = 0; n < 4096; ++n) {
-            if (n % 32 == 0) CheckRunning();
+        for (uint32_t i = 0; i < length; ++i) {
+            if (i % 32 == 0) CheckRunning();
+            const uint32_t n = begin+i;
             const HDPosition path{n / 2048, n % 2048};
-            unsigned char* bytes = plain.data()+4+32*n;
+            unsigned char* bytes = plain.data()+4+32*i;
             uint256 id;
             if (loaded) {
                 std::copy(bytes, bytes+32, id.begin());
@@ -196,12 +222,14 @@ struct AccountView
                 id = RecipientID(DualKey(profile, account, path.branch, path.index).Script());
                 std::copy(id.begin(), id.end(), bytes);
             }
-            WalletCheck((n != 0 || id == first) && history->BucketFor(id).emplace(id, path).second);
+            WalletCheck((i || id == first) && history->BucketFor(id).emplace(id, path).second);
         }
         RequireCustody();
         CheckRunning();
-        if (!loaded || migrate) db.Store(plain);
-        std::atomic_store(&HistoryCache(), history);
+        if (!scoped && !stop) {
+            if (!loaded || migrate) db.Store(plain);
+            std::atomic_store(&HistoryCache(), history);
+        }
     }
 
     void Observe(const CTransaction& tx, bool inPool, InputDB& reservations)
@@ -254,6 +282,42 @@ struct AccountView
         }
     }
 
+    void Rewind()
+    {
+        AssertLockHeld(cs_main);
+        WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
+        // Entry i represents height i+1. Roll back to the common ancestor
+        // even for equal-height forks. Publish only complete block entries.
+        auto& blocks = history->blocks;
+        while (!blocks.empty() && (blocks.size() > size_t(chainActive.Height()) ||
+               blocks.back().hash != chainActive[blocks.size()]->GetBlockHash()))
+            blocks.pop_back();
+    }
+
+    void Append(const CDiskBlockPos& pos, const uint256& hash)
+    {
+        CheckRunning();
+        auto& blocks = history->blocks;
+        uint64_t used = blocks.empty() ? 0 : blocks.back().cumulativeBytes;
+        CBlock block;
+        WalletCheck(!pos.IsNull() && ReadBlockFromDisk(block, pos, Params().GetConsensus(blocks.size()+1)) &&
+                    block.GetHash() == hash);
+        used += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
+        WalletCheck(used <= 64 * 1024 * 1024);
+        HDHistory::Block entry{hash, used, {}};
+        for (const auto& tx : block.vtx) {
+            CheckRunning();
+            for (const auto& out : tx->vout) {
+                if (out.scriptPubKey.size() == 68 && history->Contains(RecipientID(out.scriptPubKey))) {
+                    entry.matches.push_back(tx);
+                    break;
+                }
+            }
+        }
+        blocks.push_back(std::move(entry));
+        ++blocksRead;
+    }
+
     void Scan()
     {
         AssertLockHeld(cs_main);
@@ -261,33 +325,13 @@ struct AccountView
         AssertLockHeld(mempool.cs);
         RequireCustody();
         CheckRunning();
-        WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096 && mempool.size() <= 4096);
+        Rewind();
+        WalletCheck(mempool.size() <= 4096);
         tip = chainActive.Tip()->GetBlockHash();
-        // Entry i represents height i+1. Roll back to the common ancestor
-        // even for equal-height forks. Publish only complete block entries.
         auto& blocks = history->blocks;
-        while (!blocks.empty() && (blocks.size() > size_t(chainActive.Height()) ||
-               blocks.back().hash != chainActive[blocks.size()]->GetBlockHash()))
-            blocks.pop_back();
+        for (int h = int(blocks.size())+1; h <= chainActive.Height(); ++h)
+            Append(chainActive[h]->GetBlockPos(), chainActive[h]->GetBlockHash());
         uint64_t used = blocks.empty() ? 0 : blocks.back().cumulativeBytes;
-        for (int h = int(blocks.size()) + 1; h <= chainActive.Height(); ++h) {
-            CheckRunning();
-            CBlock block;
-            WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
-            used += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
-            WalletCheck(used <= 64 * 1024 * 1024);
-            HDHistory::Block entry{chainActive[h]->GetBlockHash(), used, {}};
-            for (const auto& tx : block.vtx) {
-                for (const auto& out : tx->vout) {
-                    if (out.scriptPubKey.size() == 68 && history->Contains(RecipientID(out.scriptPubKey))) {
-                        entry.matches.push_back(tx);
-                        break;
-                    }
-                }
-            }
-            blocks.push_back(std::move(entry));
-            ++blocksRead;
-        }
         // Never cache availability, wallet locks, reservations or the mempool.
         InputDB reservations;
         for (const auto& block : blocks)
@@ -333,42 +377,80 @@ static UniValue DiscoverDualHD(const JSONRPCRequest& request)
     return result;
 }
 
-// Only one worker and one bounded snapshot per disposable node. The job
-// mutex never nests a wallet/chain lock inside it. Cancellation and polling
-// can therefore proceed while the worker is deriving or reading blocks.
+// At most two independent account workers. Wallet derivation and the final
+// live UTXO check stay locked. Disk reads and matching run concurrently.
+// Never acquire a wallet or chain lock while holding the job mutex.
 class DiscoveryWorker
 {
     struct Job
     {
         const uint256 id = GetRandHash();
+        const uint32_t account, shard, slice;
+        Job(uint32_t a, uint32_t s, uint32_t limit) : account(a), shard(s), slice(limit) {}
         std::atomic<bool> cancel{false};
         std::string state{"running"};
         UniValue rows{UniValue::VARR};
         uint256 tip;
         CAmount confirmed = 0, available = 0;
-        unsigned int reads = 0;
+        unsigned int height = 0, reads = 0, pages = 0;
+        std::string source;
     };
 
     std::mutex mutex;
-    std::shared_ptr<Job> current;
-    std::thread worker;
-    bool busy = false, closing = false;
+    std::condition_variable wake;
+    std::map<uint256, std::shared_ptr<Job>> jobs;
+    std::vector<std::thread> workers;
+    unsigned int busy = 0;
+    bool closing = false;
 
-    void Run(uint32_t account, std::shared_ptr<Job> job)
+    void Scan(AccountView& view, Job& job)
+    {
+        for (;;) {
+            view.CheckRunning();
+            std::vector<std::pair<CDiskBlockPos, uint256>> pending;
+            {
+                LOCK(cs_main);
+                view.Rewind();
+                const int height = int(view.history->blocks.size());
+                if (height == chainActive.Height()) {
+                    LOCK(pwalletMain->cs_wallet);
+                    LOCK(cs_nWalletUnlockTime);
+                    LOCK(mempool.cs);
+                    view.Scan();
+                    return;
+                }
+                const int end = std::min(chainActive.Height(), height+int(job.slice));
+                for (int h = height+1; h <= end; ++h)
+                    pending.emplace_back(chainActive[h]->GetBlockPos(), chainActive[h]->GetBlockHash());
+            }
+            // Copy disk locations, never mutable chain-index pointers. Bound
+            // repeated work even if a fork invalidates each checkpoint.
+            WalletCheck(view.blocksRead + pending.size() <= 8192);
+            for (const auto& item : pending) view.Append(item.first, item.second);
+            {
+                LOCK(cs_main);
+                view.Rewind();
+                if (view.history->blocks.size() == size_t(chainActive.Height()) || job.slice == 4096)
+                    continue;
+            }
+            std::unique_lock<std::mutex> guard(mutex);
+            job.height = view.history->blocks.size();
+            job.state = "paused";
+            wake.wait(guard, [&] { return job.cancel || job.state != "paused"; });
+        }
+    }
+
+    void Run(std::shared_ptr<Job> job)
     {
         bool ok = false;
         try {
-            AccountView view(account, true, &job->cancel);
-            {
-                LOCK(cs_main);
-                LOCK(pwalletMain->cs_wallet);
-                LOCK(cs_nWalletUnlockTime);
-                LOCK(mempool.cs);
-                view.Scan();
-            }
+            AccountView view(job->account, true, &job->cancel, job->shard);
+            Scan(view, *job);
             view.CheckRunning();
             job->tip = view.tip;
             job->reads = view.blocksRead;
+            job->pages = view.pagesRead;
+            job->source = view.source;
             job->confirmed = view.confirmed;
             job->available = view.available;
             job->rows = std::move(view.rows);
@@ -378,41 +460,74 @@ class DiscoveryWorker
         }
         std::lock_guard<std::mutex> guard(mutex);
         job->state = job->cancel ? "cancelled" : (ok ? "complete" : "failed");
-        busy = false;
+        --busy;
+    }
+
+    void Clear()
+    {
+        for (auto& item : jobs) item.second->cancel = true;
+        jobs.clear();
+        wake.notify_all();
     }
 
 public:
+    ~DiscoveryWorker() { Shutdown(); }
+
     void Forget()
     {
         std::lock_guard<std::mutex> guard(mutex);
-        if (current) current->cancel = true;
-        current.reset();
+        Clear();
     }
 
     void Shutdown()
     {
+        std::vector<std::thread> joining;
         {
             std::lock_guard<std::mutex> guard(mutex);
             closing = true;
-            if (current) current->cancel = true;
-            current.reset();
+            Clear();
+            joining.swap(workers);
         }
-        if (worker.joinable()) worker.join();
+        for (auto& worker : joining) worker.join();
     }
 
-    UniValue Start(uint32_t account)
+    UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice)
     {
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         RequireCustody();
         WatchLock();
         std::lock_guard<std::mutex> guard(mutex);
         PlanCheck(!busy && !closing, "Scan unavailable or already running");
-        if (worker.joinable()) worker.join();
-        auto job = std::make_shared<Job>();
-        worker = std::thread(&DiscoveryWorker::Run, this, account, job);
-        current = job;
-        busy = true;
-        return UniValue(HexStr(job->id));
+        for (auto& worker : workers) worker.join();
+        workers.clear();
+        workers.reserve(accounts.size());
+        Clear();
+        UniValue ids(UniValue::VARR);
+        try {
+            for (uint32_t account : accounts) {
+                auto job = std::make_shared<Job>(account, shard, slice);
+                WalletCheck(jobs.emplace(job->id, job).second);
+                ids.push_back(HexStr(job->id));
+                workers.emplace_back(&DiscoveryWorker::Run, this, job);
+                ++busy;
+            }
+        } catch (...) {
+            Clear();
+            throw;
+        }
+        return ids;
+    }
+
+    UniValue Resume(const uint256& id)
+    {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        RequireCustody();
+        std::lock_guard<std::mutex> guard(mutex);
+        auto it = jobs.find(id);
+        PlanCheck(it != jobs.end() && it->second->state == "paused", "Expected paused scan");
+        it->second->state = "running";
+        wake.notify_all();
+        return UniValue(true);
     }
 
     UniValue Read(const uint256& id, uint32_t offset, bool cancel)
@@ -421,14 +536,17 @@ public:
         UniValue out(UniValue::VOBJ);
         {
             std::lock_guard<std::mutex> guard(mutex);
-            PlanCheck(current && current->id == id, "Unknown scan");
+            auto it = jobs.find(id);
+            PlanCheck(it != jobs.end(), "Unknown scan");
+            job = it->second;
             if (cancel) {
-                current->cancel = true;
-                current.reset();
+                job->cancel = true;
+                jobs.erase(it);
+                wake.notify_all();
                 return UniValue(true);
             }
-            job = current;
             out.pushKV("state", job->state);
+            if (job->state == "paused") out.pushKV("checkpoint_height", int64_t(job->height));
             if (job->state != "complete") return out;
         }
         LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
@@ -437,6 +555,10 @@ public:
         UniValue page(UniValue::VARR);
         const uint32_t end = std::min<uint32_t>(offset+256, job->rows.size());
         for (uint32_t i = offset; i < end; ++i) page.push_back(job->rows[i]);
+        out.pushKV("account", int64_t(job->account));
+        if (job->shard < INDEX_SHARDS) out.pushKV("shard", int64_t(job->shard));
+        out.pushKV("index_source", job->source);
+        out.pushKV("shards_read", int64_t(job->pages));
         out.pushKV("bestblock", job->tip.GetHex());
         out.pushKV("blocks_read", int64_t(job->reads));
         out.pushKV("confirmed_koinu", job->confirmed);
@@ -458,7 +580,24 @@ static void ForgetScan() { Scanner().Forget(); }
 static UniValue StartScan(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 1, "startdualscan account");
-    return Scanner().Start(PathNumber(request.params[0]));
+    const UniValue ids = Scanner().Start({PathNumber(request.params[0])}, INDEX_SHARDS, 4096);
+    return ids[0];
+}
+
+static UniValue StartBatch(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 3, "startdualbatch accounts blocks_per_slice shard_or_null");
+    const auto& values = request.params[0];
+    PlanCheck(values.isArray() && values.size() && values.size() <= 2, "Expected one or two accounts");
+    std::vector<uint32_t> accounts;
+    for (size_t i = 0; i < values.size(); ++i) accounts.push_back(PathNumber(values[i]));
+    PlanCheck(accounts.size() == 1 || accounts[0] != accounts[1], "Duplicate account");
+    const uint32_t slice = PathNumber(request.params[1]);
+    PlanCheck(slice && slice <= 4096, "Invalid block slice");
+    const bool full = request.params[2].isNull();
+    const uint32_t shard = full ? INDEX_SHARDS : PathNumber(request.params[2]);
+    PlanCheck(full || shard < INDEX_SHARDS, "Invalid shard");
+    return Scanner().Start(accounts, shard, slice);
 }
 
 // A successful signature can leave the process before the transaction is
@@ -502,16 +641,58 @@ public:
         IncrementUpdateCounter();
     }
 
+    // A zero vector length makes old readers reject an archive. Keep the
+    // original input order and every forward guard, including after a fork.
     struct InputList
     {
         std::vector<COutPoint> points;
+        bool archived = false;
+        uint256 txid;
+        std::pair<int, uint256> anchor;
+
+        template <typename Stream> void Serialize(Stream& stream) const
+        {
+            static_assert(MAX_DUAL_INPUTS <= 8, "Archive mask width");
+            WalletCheck(archived && !points.empty() && points.size() <= MAX_DUAL_INPUTS);
+            uint8_t repeat = 0;
+            for (size_t i = 1; i < points.size(); ++i)
+                if (points[i].hash == points[i-1].hash) repeat |= 1U << i;
+            stream << uint8_t(0) << uint8_t(1) << uint8_t(points.size()) << repeat << txid << anchor;
+            for (size_t i = 0; i < points.size(); ++i) {
+                if (!(repeat & (1U << i))) stream << points[i].hash;
+                stream << points[i].n;
+            }
+        }
+
         template <typename Stream> void Unserialize(Stream& stream)
         {
-            const uint64_t n = ReadCompactSize(stream);
-            if (!n || n > MAX_DUAL_INPUTS || stream.size() != 36*n)
+            uint64_t n = ReadCompactSize(stream);
+            archived = !n;
+            uint8_t repeat = 0;
+            if (archived) {
+                uint8_t version, count;
+                stream >> version >> count >> repeat >> txid >> anchor;
+                n = count;
+                if (version != 1 || anchor.first < 0 || anchor.first > 4096 ||
+                    (repeat & 1) || n > MAX_DUAL_INPUTS || (repeat >> n))
+                    throw std::ios_base::failure("Invalid reservation archive");
+            }
+            if (!n || n > MAX_DUAL_INPUTS)
                 throw std::ios_base::failure("Invalid reservation size");
             points.resize(n);
-            for (auto& point : points) stream >> point;
+            std::set<COutPoint> unique;
+            for (size_t i = 0; i < n; ++i) {
+                if (repeat & (1U << i)) points[i].hash = points[i-1].hash;
+                else {
+                    stream >> points[i].hash;
+                    if (archived && i && points[i].hash == points[i-1].hash)
+                        throw std::ios_base::failure("Noncanonical reservation archive");
+                }
+                stream >> points[i].n;
+                if (!unique.insert(points[i]).second)
+                    throw std::ios_base::failure("Duplicate reservation input");
+            }
+            if (stream.size()) throw std::ios_base::failure("Trailing reservation bytes");
         }
     };
 
@@ -541,8 +722,14 @@ public:
         Status result;
         PlanCheck(Present(key), "Unknown input reservation");
         WalletCheck(Read(key, result.list));
-        result.tracked = Present(spend);
-        if (result.tracked) WalletCheck(Read(spend, result.txid));
+        if (result.list.archived) {
+            WalletCheck(!Present(spend) && !Present(AnchorKey(plan)));
+            result.txid = result.list.txid;
+            result.tracked = true;
+        } else {
+            result.tracked = Present(spend);
+            if (result.tracked) WalletCheck(Read(spend, result.txid));
+        }
 
         bool missing = false, pending = false;
         for (const auto& point : result.list.points) {
@@ -607,20 +794,28 @@ public:
         return std::make_pair(std::string("pqretired1"), plan);
     }
 
-    bool Retired(const uint256& plan)
+    bool Retired(const uint256& plan, const InputList& list)
     {
-        if (!Present(AnchorKey(plan))) return false;
-        std::pair<int, uint256> anchor;
-        WalletCheck(Read(AnchorKey(plan), anchor) && anchor.first >= 0);
+        auto anchor = list.anchor;
+        if (!list.archived) {
+            if (!Present(AnchorKey(plan))) return false;
+            WalletCheck(Read(AnchorKey(plan), anchor) && anchor.first >= 0);
+        }
         const CBlockIndex* block = chainActive[anchor.first];
         return block && block->GetBlockHash() == anchor.second;
     }
 
-    void Retire(const uint256& plan)
+    void Retire(const uint256& plan, const Status& status)
     {
+        InputList archive = status.list;
+        archive.archived = true;
+        archive.txid = status.txid;
+        archive.anchor = std::make_pair(chainActive.Height(), chainActive.Tip()->GetBlockHash());
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        const auto anchor = std::make_pair(chainActive.Height(), chainActive.Tip()->GetBlockHash());
-        WalletCheck(activeTxn && Write(AnchorKey(plan), anchor) && TxnCommit());
+        WalletCheck(activeTxn && Write(std::make_pair(std::string("pqplan1"), plan), archive));
+        if (!status.list.archived) WalletCheck(Erase(std::make_pair(std::string("pqspend1"), plan)));
+        if (Present(AnchorKey(plan))) WalletCheck(Erase(AnchorKey(plan)));
+        WalletCheck(TxnCommit());
         IncrementUpdateCounter();
     }
 
@@ -635,7 +830,7 @@ public:
         }
         // Never recycle a revealed change script or rewind the revision.
         if (Present(AnchorKey(plan))) WalletCheck(Erase(AnchorKey(plan)));
-        if (status.tracked) WalletCheck(Erase(std::make_pair(std::string("pqspend1"), plan)));
+        if (status.tracked && !status.list.archived) WalletCheck(Erase(std::make_pair(std::string("pqspend1"), plan)));
         WalletCheck(Erase(std::make_pair(std::string("pqplan1"), plan)) && TxnCommit());
         IncrementUpdateCounter();
     }
@@ -651,6 +846,12 @@ static UniValue ReadScan(const JSONRPCRequest& request)
 {
     CheckHDRequest(request, 2, "getdualscan scan_id offset");
     return Scanner().Read(ReservationID(request.params[0]), PathNumber(request.params[1]), false);
+}
+
+static UniValue ResumeScan(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 1, "resumedualscan scan_id");
+    return Scanner().Resume(ReservationID(request.params[0]));
 }
 
 static UniValue CancelScan(const JSONRPCRequest& request)
@@ -675,13 +876,13 @@ static UniValue Reservation(const JSONRPCRequest& request, bool retire)
     const auto status = db.Inspect(plan);
     RequireCustody();
     // An experimental retention threshold, never a claim of finality.
-    const bool retired = status.state == "confirmed" && db.Retired(plan);
+    const bool retired = status.state == "confirmed" && db.Retired(plan, status.list);
     const bool eligible = !retired && status.state == "confirmed" && status.depth >= 6;
     if (retire) {
         PlanCheck(eligible && request.params[1].isStr() && request.params[1].get_str() == tip &&
                   request.params[2].isBool() && request.params[2].get_bool(),
                   "Expected mature reservation, reviewed tip and explicit reorg acknowledgement");
-        db.Retire(plan);
+        db.Retire(plan, status);
         return UniValue(true);
     }
     UniValue out(UniValue::VOBJ);
@@ -689,6 +890,8 @@ static UniValue Reservation(const JSONRPCRequest& request, bool retire)
     out.pushKV("confirmations", status.depth);
     out.pushKV("bestblock", tip);
     out.pushKV("can_retire", eligible);
+    if (status.list.archived)
+        out.pushKV("archive_bytes", int64_t(::GetSerializeSize(status.list, SER_DISK, CLIENT_VERSION)));
     if (status.tracked) out.pushKV("txid", status.txid.GetHex());
     return out;
 }
@@ -948,6 +1151,8 @@ static void RegisterSelection(CRPCTable& table)
     if (!HDEnabled() || !MultiEnabled()) return;
     RPCServer::OnStopped([] { Scanner().Shutdown(); });
     static const CRPCCommand commands[] = {
+        {"regtest", "startdualbatch", &StartBatch, false, {"accounts","blocks_per_slice","shard_or_null"}},
+        {"regtest", "resumedualscan", &ResumeScan, false, {"scan_id"}},
         {"regtest", "startdualscan", &StartScan, false, {"account"}},
         {"regtest", "getdualscan", &ReadScan, true, {"scan_id","offset"}},
         {"regtest", "canceldualscan", &CancelScan, false, {"scan_id"}},
