@@ -65,14 +65,14 @@ Core checks the signed virtual size and decides mempool admission.
    per-input release markers.
 2. Optionally call `reservedip360payment account recipients fee_koinu plan_id`
    with the same arguments. It synchronously claims all selected inputs
-   together. There is no timeout. The wallet stores keyed identifiers
+   together. Four arguments create an indefinite reservation. The wallet stores keyed identifiers
    instead of raw outpoints and plan IDs. Save the plan ID for cancellation.
    `reserved_koinu` reports held inputs that would otherwise be available.
    This does not lock the chain, another wallet copy or a future change path.
 3. Send with `senddip360hdpayment account recipients fee_koinu plan_id`.
    The node replans under lock and refuses a changed tip, fee policy,
    input set or change path. A competing payment can stale a reservation.
-   Successful admission releases the pre-signing hold and hands input
+   For indefinite reservations, admission releases the hold and hands input
    exclusion to the mempool. There is no automatic post-broadcast hold
    after eviction or a chain reorganization.
 4. Use `releasedip360payment account plan_id` to cancel a stale or unused
@@ -85,3 +85,50 @@ Core checks the signed virtual size and decides mempool admission.
 The [lifecycle test](dip360_lifecycle_test.go) covers an older backup,
 a gap beyond the initial scan, both kinds of restart, reserved balance,
 cancellation, quote and cap checks, live relay and undoing a mined block.
+
+## Optional encrypted address index
+
+With dynamic discovery enabled, unlock the wallet and use
+`indexdip360hd account` to build or replace a fixed page covering both
+128-path branches. Its 256 programs and keyed root/account binding use
+the existing authenticated wallet wrapper in a separate version-specific
+slot. The database key is opaque. Page presence and update timing remain
+observable. Account numbers, balances, txids and issuance counters are
+absent from the page.
+
+The balance RPC reports `indexed` and the number of uncached program
+`derivations`. The 16-path gap rule is unchanged. Every query still reads
+active blocks, mempool and locks. Input and change scripts are independently
+derived before signing. A damaged page blocks discovery and selection.
+Use `cleardip360index account` to discard just the page, then check uncached
+discovery and rebuild it. Issuance marks, reservations and keys are separate.
+An index cannot repair a stale backup or replace trusted recovery counts.
+
+## Block-based reservations
+
+With dynamic discovery enabled, an optional fifth argument to
+`reservedip360payment` sets a lifetime of 1–144 blocks from the reviewed
+tip. Keep the plan ID. The record includes the public anchor hash, height
+and lifetime. This leaks approximate timing. Use a single writer and
+resolve timed records before downgrading the wallet.
+
+* `reconciledip360payment account plan_id` checks an outstanding record.
+  It reports `indefinite`, `active` or `reorg_review`. An orphaned anchor
+  freezes automatic expiry and spending. Wait for that branch to return
+  or independently check both branches and the mempool before cancellation.
+* At or beyond the deadline on a descendant branch, reconciliation returns
+  `expired` and atomically releases all inputs, rotating their plan markers.
+  Later lookups return unknown. Scans, including balance and preview, also
+  reap expired holds on otherwise spendable inputs. These operations can
+  write wallet state. An observed release survives a chain rewind. There
+  is no background timer or assumption about unobserved historical tips.
+* Timed holds survive admission. If inputs return before expiry they stay
+  protected even if the disconnected payment is absent from the mempool.
+  Reconcile by ID to retire a spent or mempool reservation at expiry.
+  A hold never extends validity of the original tip-bound preview.
+  Releasing it cannot cancel an already signed transaction.
+
+The [node tests](dip360_index_test.go) cover restart, corrupt-page recovery,
+expiry, anchor loss, a disconnected payment, 10,000 available outputs on
+16 programs and rejection at 10,001. They compare exact balances and plans
+and report local timings without a machine-specific speed requirement.

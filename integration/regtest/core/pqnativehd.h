@@ -132,17 +132,28 @@ class ChangeDB : public InputDB
 {
     struct Holds {
         std::vector<uint256> tokens;
-        template <typename Stream> void Serialize(Stream& s) const { s << tokens; }
+        uint256 anchor;
+        uint32_t height = 0, ttl = 0;
+        template <typename Stream> void Serialize(Stream& s) const
+        {
+            s << tokens;
+            // Preserve the exact encoding for existing indefinite holds.
+            if (ttl) s << anchor << height << ttl;
+        }
         template <typename Stream> void Unserialize(Stream& s)
         {
             const uint64_t n = ReadCompactSize(s);
             WalletCheck(n && n <= 8);
             tokens.resize(n);
             for (auto& token : tokens) s >> token;
-            WalletCheck(s.empty());
+            if (!s.empty()) {
+                s >> anchor >> height >> ttl;
+                WalletCheck(!anchor.IsNull() && height <= 4096 && ttl && ttl <= 144 && s.empty());
+            }
         }
     };
     using Key = std::pair<std::string,uint256>;
+    static Key Page(const uint256& id) { return {"dpqpage1", id}; }
     static Key Mark(const uint256& id) { return {"dpqchange1", id}; }
     static Key LockKey(const uint256& id) { return {"dpqhold1", id}; }
     static Key EpochKey(const uint256& id) { return {"dpqepoch1", id}; }
@@ -158,6 +169,29 @@ class ChangeDB : public InputDB
         IncrementUpdateCounter();
     }
 public:
+    bool LoadPage(const uint256& id, CKeyingMaterial& page)
+    {
+        if (!Present(Page(id))) return false;
+        SealedSlot sealed{NATIVE_INDEX_BYTES+28, {}};
+        WalletCheck(Read(Page(id), sealed) &&
+                    pwalletMain->CryptRegtestSlot(false, NativeBase()+1024, page, sealed.record) &&
+                    page.size() == NATIVE_INDEX_BYTES && CRYPTO_memcmp(page.data(), id.begin(), 32) == 0);
+        return true;
+    }
+    void SavePage(const uint256& id, CKeyingMaterial& page)
+    {
+        SealedSlot sealed{NATIVE_INDEX_BYTES+28, {}};
+        WalletCheck(pwalletMain->CryptRegtestSlot(true, NativeBase()+1024, page, sealed.record));
+        Begin();
+        WalletCheck(Write(Page(id), sealed));
+        Commit();
+    }
+    void ClearPage(const uint256& id)
+    {
+        Begin();
+        WalletCheck(Erase(Page(id)));
+        Commit();
+    }
     bool Used(const uint256& id) { return Present(Mark(id)); }
     void Burn(const std::vector<uint256>& ids)
     {
@@ -180,13 +214,44 @@ public:
         return owner.IsNull() || CRYPTO_memcmp(owner.begin(), stored.begin(), 32) != 0;
     }
     bool Reserved(const uint256& owner) { return Present(PlanKey(owner)); }
-    void Hold(const uint256& owner, const std::vector<uint256>& tokens)
+    // Anchor loss suspends automatic release even on a longer replacement
+    // branch. Rotate every input epoch atomically at observed expiration.
+    std::string Reconcile(const uint256& owner, const uint256* token = nullptr)
+    {
+        AssertLockHeld(cs_main);
+        Holds holds;
+        WalletCheck(Read(PlanKey(owner), holds));
+        if (token) WalletCheck(std::find(holds.tokens.begin(), holds.tokens.end(), *token) != holds.tokens.end());
+        if (!holds.ttl) return "indefinite";
+        const auto* block = chainActive[holds.height];
+        if (!block || block->GetBlockHash() != holds.anchor) return "reorg_review";
+        if (chainActive.Height() < int(holds.height+holds.ttl)) return "active";
+        Release(owner);
+        return "expired";
+    }
+    bool Unavailable(const uint256& token, const uint256& owner)
+    {
+        if (!Present(LockKey(token))) return false;
+        uint256 stored;
+        WalletCheck(Read(LockKey(token), stored) && !stored.IsNull());
+        const auto state = Reconcile(stored, &token);
+        return state != "expired" && (state == "reorg_review" || owner.IsNull() ||
+               CRYPTO_memcmp(owner.begin(), stored.begin(), 32) != 0);
+    }
+    void Hold(const uint256& owner, const std::vector<uint256>& tokens, uint32_t ttl)
     {
         Begin();
         WalletCheck(!owner.IsNull() && !tokens.empty() && tokens.size() <= 8);
         PlanCheck(!Reserved(owner), "Payment already reserved");
         for (const auto& token : tokens) WalletCheck(Write(LockKey(token), owner, false));
-        WalletCheck(Write(PlanKey(owner), Holds{tokens}, false));
+        Holds holds;
+        holds.tokens = tokens;
+        if (ttl) {
+            holds.anchor = chainActive.Tip()->GetBlockHash();
+            holds.height = chainActive.Height();
+            holds.ttl = ttl;
+        }
+        WalletCheck(Write(PlanKey(owner), holds, false));
         Commit();
     }
     void Release(const uint256& owner)
@@ -196,7 +261,7 @@ public:
         Holds holds;
         WalletCheck(Read(PlanKey(owner), holds));
         for (const auto& token : holds.tokens) {
-            WalletCheck(!HeldByOther(token, owner) && Erase(LockKey(token)));
+            WalletCheck(Present(LockKey(token)) && !HeldByOther(token, owner) && Erase(LockKey(token)));
             // A cancelled preview cannot release or sign a later identical intent.
             uint256 epoch;
             GetStrongRandBytes(epoch.begin(), 32);
@@ -251,6 +316,37 @@ static UniValue Recipient(const JSONRPCRequest& r)
     return out;
 }
 
+// Only deterministic programs are cached. The active chain, mempool,
+// wallet locks and durable change markers remain authoritative.
+static UniValue Index(const JSONRPCRequest& r, bool clear)
+{
+    NativeRequest(r, 1, clear ? "cleardip360index account" : "indexdip360hd account");
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    Account account(r.params[0]);
+    const auto id = account.Token("page", uint256());
+    ChangeDB db;
+    if (clear) {
+        db.ClearPage(id);
+        return UniValue(true);
+    }
+    static_assert(NATIVE_INDEX_BYTES == 32+2*RANGE*32, "Native page layout");
+    CKeyingMaterial page(id.begin(), id.end());
+    page.reserve(NATIVE_INDEX_BYTES);
+    for (uint32_t branch : {0U, 1U}) {
+        for (uint32_t i = 0; i < RANGE; ++i) {
+            const auto script = NativeKey(account.Child({branch, i})).Script();
+            WalletCheck(script.size() == 34 && script[0] == NativeOpcode() && script[1] == 32);
+            page.insert(page.end(), script.begin()+2, script.end());
+        }
+    }
+    RequireCustody();
+    db.SavePage(id, page);
+    return UniValue(int64_t(2*RANGE));
+}
+
+static UniValue BuildPage(const JSONRPCRequest& r) { return Index(r, false); }
+static UniValue ClearPage(const JSONRPCRequest& r) { return Index(r, true); }
+
 struct Coin
 {
     COutPoint point;
@@ -263,6 +359,7 @@ struct View
 {
     std::map<CScript, HDPosition> paths;
     CScript change[RANGE];
+    bool indexed = false;
     bool seen[RANGE] = {};
     uint32_t next[2] = {}, derived[2] = {};
     std::vector<Coin> coins;
@@ -294,7 +391,7 @@ struct View
         if (mempool.mapNextTx.find(point) != mempool.mapNextTx.end() ||
             pwalletMain->IsLockedCoin(point.hash, point.n) || !prev.nValue) return;
         const auto token = account.Token("input", point.hash, point.n);
-        if (db.HeldByOther(token, owner)) {
+        if (db.Unavailable(token, owner)) {
             reserved += prev.nValue;
             return;
         }
@@ -329,13 +426,21 @@ struct View
             Observe(history, *tx, true, total);
         }
         ChangeDB db;
+        CKeyingMaterial page;
+        indexed = Dynamic() && db.LoadPage(account.Token("page", uint256()), page);
         for (uint32_t branch : {0U, 1U}) {
             // The original 16 explicit receiving addresses may already have
             // been handed out even if no transaction has reached this node.
             if (Dynamic()) next[branch] = branch ? changeFloor : std::max(WINDOW, receiveFloor);
             for (uint32_t i = 0; i < Limit() && i < next[branch]+WINDOW; ++i) {
                 HDPosition path{branch, i};
-                CScript script = NativeKey(account.Child(path)).Script();
+                CScript script;
+                if (indexed) {
+                    const auto first = page.begin()+32+32*(branch*RANGE+i);
+                    script << opcodetype(NativeOpcode()) << Bytes(first, first+32);
+                } else {
+                    script = NativeKey(account.Child(path)).Script();
+                }
                 WalletCheck(paths.emplace(script, path).second);
                 const auto found = history.find(script);
                 const bool used = found != history.end() || db.Used(account.Marker(script));
@@ -402,6 +507,18 @@ static UniValue Release(const JSONRPCRequest& r)
     return UniValue(true);
 }
 
+static UniValue Reconcile(const JSONRPCRequest& r)
+{
+    NativeRequest(r, 2, "reconciledip360payment account plan_id");
+    LOCK(cs_main);
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    Account account(r.params[0]);
+    ChangeDB db;
+    const auto owner = account.Token("plan", ReadPlan(r.params[1]));
+    PlanCheck(db.Reserved(owner), "Unknown native reservation");
+    return UniValue(db.Reconcile(owner));
+}
+
 static UniValue Balance(const JSONRPCRequest& r)
 {
     NativeRequest(r, 1, "getdip360hdbalance account");
@@ -416,6 +533,8 @@ static UniValue Balance(const JSONRPCRequest& r)
     out.pushKV("confirmed_koinu", view.confirmed);
     out.pushKV("available_koinu", view.available);
     out.pushKV("reserved_koinu", view.reserved);
+    out.pushKV("indexed", view.indexed);
+    out.pushKV("derivations", int64_t(view.indexed ? 0 : view.derived[0]+view.derived[1]));
     out.pushKV("receive_scanned", int64_t(view.derived[0]));
     out.pushKV("change_scanned", int64_t(view.derived[1]));
     out.pushKV("next_receive", int64_t(view.next[0]));
@@ -518,9 +637,13 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t
 
 static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
 {
-    NativeRequest(r, (send || hold) ? 4 : 3, hold ? "reservedip360payment account recipients fee_koinu plan_id" :
+    const bool timed = hold && Dynamic() && r.params.size() == 5;
+    NativeRequest(r, timed ? 5 : (send || hold) ? 4 : 3,
+                  hold ? "reservedip360payment account recipients fee_koinu plan_id [ttl_blocks]" :
                                          send ? "senddip360hdpayment account recipients fee_koinu plan_id" :
                                          "plandip360payment account recipients fee_koinu");
+    const uint32_t ttl = timed ? PathNumber(r.params[4]) : 0;
+    PlanCheck(!timed || (ttl && ttl <= 144), "Expected 1 to 144 blocks");
     const auto& rows = r.params[1];
     Price price(r.params[2]);
     PlanCheck(rows.isArray() && rows.size() && rows.size() <= 8, "Invalid payment or fee");
@@ -541,7 +664,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
     }
     LOCK(cs_main);
     uint256 owner;
-    bool consume = false;
+    bool consume = false, retain = false;
     {
         LOCK(pwalletMain->cs_wallet);
         LOCK(cs_nWalletUnlockTime);
@@ -550,6 +673,11 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         ChangeDB db;
         if (send || hold) owner = account.Token("plan", ReadPlan(r.params[3]));
         consume = send && db.Reserved(owner);
+        if (consume) {
+            const auto state = db.Reconcile(owner);
+            PlanCheck(state == "indefinite" || state == "active", "Review expired or disconnected payment");
+            retain = state == "active";
+        }
         View view(account, consume ? owner : uint256());
         price.Quote();
         for (const auto& dest : destinations)
@@ -577,6 +705,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             uint32_t i = Dynamic() ? view.next[1] : 0;
             while (i < view.derived[1] && view.seen[i]) ++i;
             PlanCheck(i < view.derived[1], "Native change window exhausted");
+            if (view.indexed) WalletCheck(NativeKey(account.Child({1, i})).Script() == view.change[i]);
             address = Address(view.change[i]);
             tx.vout.emplace_back(change, view.change[i]);
             // Persist the entire discovered prefix even if a subsequent
@@ -594,7 +723,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         if (hold || send) CheckID(r.params[3], id);
         if (hold) {
             RequireCustody();
-            db.Hold(owner, tokens);
+            db.Hold(owner, tokens, ttl);
             return UniValue(true);
         }
         if (!send) {
@@ -627,7 +756,9 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
     const auto result = sendrawtransaction(submit);
     // On crash or failed admission the durable hold survives. A successful
     // submission transfers protection to Core's mempool under cs_main.
-    if (consume) {
+    // Timed reservations also protect inputs returned by a disconnect
+    // before the deadline, even when the transaction leaves the mempool.
+    if (consume && !retain) {
         LOCK(pwalletMain->cs_wallet);
         ChangeDB().Release(owner);
     }
@@ -642,17 +773,20 @@ static UniValue Send(const JSONRPCRequest& r) { return Payment(r, true); }
 static void RegisterNativeHD(CRPCTable& table)
 {
     static const CRPCCommand commands[] = {
-        {"regtest", "reservedip360payment", &nativehd::Hold, false, {"account","recipients","fee_koinu","plan_id"}},
+        {"regtest", "reservedip360payment", &nativehd::Hold, false, {"account","recipients","fee_koinu","plan_id","ttl_blocks"}},
+        {"regtest", "reconciledip360payment", &nativehd::Reconcile, false, {"account","plan_id"}},
         {"regtest", "releasedip360payment", &nativehd::Release, false, {"account","plan_id"}},
         {"regtest", "initdip360hd", &nativehd::Init, false, {}},
         {"regtest", "getdip360hdrecipient", &nativehd::Recipient, true, {"account","branch","index"}},
-        {"regtest", "getdip360hdbalance", &nativehd::Balance, true, {"account"}},
-        {"regtest", "plandip360payment", &nativehd::Plan, true, {"account","recipients","fee_koinu"}},
+        {"regtest", "getdip360hdbalance", &nativehd::Balance, false, {"account"}},
+        {"regtest", "plandip360payment", &nativehd::Plan, false, {"account","recipients","fee_koinu"}},
         {"regtest", "senddip360hdpayment", &nativehd::Send, false, {"account","recipients","fee_koinu","plan_id"}}
     };
     for (const auto& command : commands) table.appendCommand(command.name, &command);
     if (nativehd::Dynamic()) {
         static const CRPCCommand dynamic[] = {
+            {"regtest", "indexdip360hd", &nativehd::BuildPage, false, {"account"}},
+            {"regtest", "cleardip360index", &nativehd::ClearPage, false, {"account"}},
             {"regtest", "getnewdip360hdrecipient", &nativehd::Issue, false, {"account"}},
             {"regtest", "recoverdip360hd", &nativehd::Recover, false, {"account","receive_count","change_count"}}
         };
