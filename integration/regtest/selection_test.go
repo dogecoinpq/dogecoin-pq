@@ -148,7 +148,7 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Skip("requires the wallet-enabled Regtest overlay")
 	}
 	old := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true})
-	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex", "startdualscan", "getdualscan", "canceldualscan", "startdualbatch", "resumedualscan", "savedualscan", "restoredualscan", "discarddualcheckpoint", "startdualautoscan", "restoredualautoscan", "discarddualautoscan"} {
+	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex", "startdualscan", "getdualscan", "canceldualscan", "startdualbatch", "resumedualscan", "savedualscan", "restoredualscan", "discarddualcheckpoint", "startdualautoscan", "restoredualautoscan", "restoredualbatch", "discarddualautoscan"} {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
