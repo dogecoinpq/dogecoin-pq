@@ -57,13 +57,47 @@ type NativeJob struct {
 // optional poll interval elapses. Zero disables polling. Any error stops the
 // job. A restart must use the same independently anchored journal.
 func StartDIP360Job(parent context.Context, r JournalRequest, key []byte, d NativeDriver, poll time.Duration) (*NativeJob, error) {
+	if d.Sign == nil || d.Submit == nil || d.Observe == nil {
+		return nil, ErrNativeDriver
+	}
+	return startNativeJob(parent, r, key, poll, func(ctx context.Context, req JournalRequest, secret []byte) (NativeProgress, error) {
+		p, err := executeNative(ctx, req, secret, d)
+		// Only a monitor may stop successfully at an unsigned suffix.
+		if err == nil && !p.Complete && !p.Waiting {
+			return NativeProgress{}, ErrNativeDriver
+		}
+		return p, err
+	})
+}
+
+// StartDIP360Reconciler follows already signed batches without a signer or
+// relay. Restart it with the same anchored stores and approved plan. Each
+// pass refreshes live evidence before reporting progress. It stops on an
+// unsigned suffix, completion or error. Unchanged polls append nothing.
+func StartDIP360Reconciler(parent context.Context, r JournalRequest, key []byte,
+	observe func(context.Context, []string) (NativeLive, error), poll time.Duration) (*NativeJob, error) {
+	if observe == nil {
+		return nil, ErrNativeDriver
+	}
+	return startNativeJob(parent, r, key, poll, func(ctx context.Context, req JournalRequest, secret []byte) (NativeProgress, error) {
+		pass, err := reconcileNative(ctx, req, secret, NativeDriver{Observe: observe}, "")
+		if err != nil {
+			return NativeProgress{}, err
+		}
+		return pass.progress, nil
+	})
+}
+
+type nativeStep func(context.Context, JournalRequest, []byte) (NativeProgress, error)
+
+func startNativeJob(parent context.Context, r JournalRequest, key []byte, poll time.Duration, step nativeStep) (*NativeJob, error) {
 	if parent == nil {
 		return nil, ErrNativeDriver
 	}
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
-	if poll != 0 && poll < time.Second || d.Observe == nil || d.Sign == nil || d.Submit == nil {
+	if poll != 0 && poll < time.Second {
 		return nil, ErrNativeDriver
 	}
 	if r.Head != "anchored" || r.Anchor == "" || r.Directory == "" || r.Append != nil || r.Restore != "" || len(key) != 32 {
@@ -75,11 +109,11 @@ func StartDIP360Job(parent context.Context, r JournalRequest, key []byte, d Nati
 	}
 	ctx, cancel := context.WithCancel(parent)
 	j := &NativeJob{cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{})}
-	go j.run(ctx, r, bytes.Clone(key), d, poll, release)
+	go j.run(ctx, r, bytes.Clone(key), step, poll, release)
 	return j, nil
 }
 
-func (j *NativeJob) run(ctx context.Context, r JournalRequest, key []byte, d NativeDriver, poll time.Duration, release func()) {
+func (j *NativeJob) run(ctx context.Context, r JournalRequest, key []byte, step nativeStep, poll time.Duration, release func()) {
 	// Treat an unexpected callback exit as terminal. No panic payload, driver
 	// error text, private snapshot or journal key is retained in job status.
 	result := ErrNativeDriver
@@ -110,7 +144,7 @@ func (j *NativeJob) run(ctx context.Context, r JournalRequest, key []byte, d Nat
 		j.mu.Lock()
 		j.status.Running = true
 		j.mu.Unlock()
-		progress, err := executeNative(ctx, r, key, d)
+		progress, err := step(ctx, r, key)
 		j.mu.Lock()
 		j.status.Passes++
 		if err == nil {
@@ -118,11 +152,8 @@ func (j *NativeJob) run(ctx context.Context, r JournalRequest, key []byte, d Nat
 		}
 		j.status.Running = false
 		j.mu.Unlock()
-		if err != nil || progress.Complete {
+		if err != nil || progress.Complete || !progress.Waiting {
 			result = err
-			return
-		}
-		if !progress.Waiting {
 			return
 		}
 		var tick <-chan time.Time

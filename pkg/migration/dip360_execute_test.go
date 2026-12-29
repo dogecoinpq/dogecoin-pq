@@ -3,9 +3,12 @@ package migration
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/dogecoinpq/dogecoin-pq/pkg/audit"
 )
 
 func TestNativeExecutorGuards(t *testing.T) {
@@ -53,6 +56,20 @@ func TestNativeExecutorGuards(t *testing.T) {
 		t.Fatal("missing observer")
 	}
 	live.Unspent = append([]Coin(nil), inv.Unspent...)
+	pub := []byte("different regtest owner")
+	h := audit.Hash160(pub)
+	live.Unspent[0].Script = "76a914" + hex.EncodeToString(h[:]) + "88ac"
+	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, d.Observe); err != ErrBatchReview {
+		t.Fatal("mismatched script accepted")
+	}
+	live.Unspent[0].Address = testAddress(pub)
+	if _, err := nativeInputs(live.Unspent); err != nil {
+		t.Fatal("alternate input fixture", err)
+	}
+	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, d.Observe); err != ErrBatchReview {
+		t.Fatal("replacement owner accepted")
+	}
+	live.Unspent[0] = inv.Unspent[0]
 	live.Unspent[0].Amount = []byte("0.00000001")
 	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, d.Observe); err != ErrBatchReview {
 		t.Fatal("changed amount")

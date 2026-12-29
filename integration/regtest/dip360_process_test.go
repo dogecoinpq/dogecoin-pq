@@ -15,6 +15,7 @@ import (
 // Only this test's private pipes carry the temporary journal key and
 // transaction data. The parent retains both wallets and all RPC access.
 type childPlan struct {
+	ObserveOnly               bool
 	Directory, Anchor, PlanID string
 	Key                       []byte
 }
@@ -57,16 +58,35 @@ func TestDIP360JobChild(t *testing.T) {
 			return id, err
 		},
 	}
-	j, err := migration.StartDIP360Job(t.Context(), r, f.Key, d, 0)
+	var j *migration.NativeJob
+	var err error
+	if f.ObserveOnly {
+		j, err = migration.StartDIP360Reconciler(t.Context(), r, f.Key, d.Observe, 0)
+	} else {
+		j, err = migration.StartDIP360Job(t.Context(), r, f.Key, d, 0)
+	}
 	clear(f.Key)
 	if err != nil {
 		t.Fatal("worker startup")
+	}
+	if f.ObserveOnly {
+		awaitNode(t, "durable observation", func() bool {
+			s := j.Status()
+			if s.Finished {
+				t.Fatal("monitor stopped")
+			}
+			return !s.Running && s.Passes == 1 && s.Progress.Waiting
+		})
+		// The parent terminates us with both writer locks still held.
+		if out.Encode(childCall{Operation: "saved"}) != nil {
+			t.Fatal("notify parent")
+		}
 	}
 	<-j.Done()
 	t.Fatal("unexpected worker exit")
 }
 
-func crashAfterAdmission(t *testing.T, r migration.JournalRequest, key []byte, d migration.NativeDriver) {
+func crashNativeWorker(t *testing.T, r migration.JournalRequest, key []byte, d migration.NativeDriver, observeOnly bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
@@ -91,10 +111,14 @@ func crashAfterAdmission(t *testing.T, r migration.JournalRequest, key []byte, d
 		}
 	}()
 	in, out := json.NewDecoder(stdout), json.NewEncoder(stdin)
-	if out.Encode(childPlan{r.Directory, r.Anchor, r.PlanID, key}) != nil {
+	if out.Encode(childPlan{observeOnly, r.Directory, r.Anchor, r.PlanID, key}) != nil {
 		t.Fatal("child setup")
 	}
-	for _, op := range []string{"observe", "sign", "observe", "submit"} {
+	ops := []string{"observe", "sign", "observe", "submit"}
+	if observeOnly {
+		ops = []string{"observe", "saved"}
+	}
+	for _, op := range ops {
 		var req childCall
 		if in.Decode(&req) != nil || req.Operation != op {
 			t.Fatal("unexpected child request", op)
@@ -141,11 +165,15 @@ func crashAfterAdmission(t *testing.T, r migration.JournalRequest, key []byte, d
 			if _, err := d.Submit(ctx, req.Raw); err != nil {
 				t.Fatal("admission")
 			}
-			// Drop the acknowledgement and kill the still-blocked worker. No
-			// cancellation, cleanup or explicit unlock can run in that process.
-			if cmd.Process.Kill() != nil || cmd.Wait() == nil || ctx.Err() != nil {
-				t.Fatal("unexpected process termination")
+		case "saved":
+			if _, err := migration.ExecuteDIP360Regtest(ctx, r, key, d); err != migration.ErrNativeBusy {
+				t.Fatal("monitor lost ownership")
 			}
 		}
+	}
+	// Kill before the admission reply, or after the independent monitor
+	// has durably recorded the mempool evidence. Neither child can clean up.
+	if cmd.Process.Kill() != nil || cmd.Wait() == nil || ctx.Err() != nil {
+		t.Fatal("unexpected process termination")
 	}
 }

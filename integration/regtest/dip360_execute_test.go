@@ -135,6 +135,9 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 	n.must(t, "invalidateblock", nil, first)
 	legacy.must(t, "invalidateblock", nil, first)
 	check(migration.ErrBatchReview)
+	if _, err := migration.SavedDIP360Progress(r, key); err != migration.ErrBatchReview {
+		t.Fatal("missing durable review barrier")
+	}
 	run(migration.ErrBatchReview)
 	n.must(t, "reconsiderblock", nil, first)
 	legacy.must(t, "reconsiderblock", nil, first)
@@ -145,6 +148,9 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 	run(migration.ErrSubmissionUnknown)
 	ctx = context.Background()
 	check(migration.ErrBatchReview)
+	if _, err := migration.SavedDIP360Progress(r, key); err != migration.ErrBatchReview {
+		t.Fatal("missing durable review barrier")
+	}
 	run(migration.ErrBatchReview)
 	if signs != 3 || sends != 2 {
 		t.Fatal("blind replay")

@@ -201,10 +201,29 @@ func reconcileNative(ctx context.Context, r JournalRequest, key []byte, d Native
 			return nil, err
 		}
 	}
+	progress, err := nativeProgress(status.Report)
+	if err != nil {
+		return nil, err
+	}
+	return &nativePass{c, status, live, progress}, nil
+}
+
+// SavedDIP360Progress returns only the last authenticated observations.
+// It has no live node access. A stale result never authorizes a signature
+// or relay. An unresolved signature or lost confirmation requires review.
+func SavedDIP360Progress(r JournalRequest, key []byte) (NativeProgress, error) {
+	_, status, err := ResumeDIP360Regtest(r, key)
+	if err != nil {
+		return NativeProgress{}, err
+	}
+	return nativeProgress(status.Report)
+}
+
+func nativeProgress(report *Report) (NativeProgress, error) {
 	var progress NativeProgress
-	for _, row := range status.Report.Batches {
+	for _, row := range report.Batches {
 		if row.LostConfirmation {
-			return nil, ErrBatchReview
+			return NativeProgress{}, ErrBatchReview
 		}
 		switch row.State {
 		case "confirmed":
@@ -213,11 +232,11 @@ func reconcileNative(ctx context.Context, r JournalRequest, key []byte, d Native
 			progress.Waiting = true
 		case "untracked_review":
 		default:
-			return nil, ErrBatchReview
+			return NativeProgress{}, ErrBatchReview
 		}
 	}
-	progress.Complete = status.Report.AllConfirmed
-	return &nativePass{c, status, live, progress}, nil
+	progress.Complete = report.AllConfirmed
+	return progress, nil
 }
 
 // ExecuteDIP360Regtest drives a reviewed, anchored journal up to the next
@@ -225,6 +244,9 @@ func reconcileNative(ctx context.Context, r JournalRequest, key []byte, d Native
 // recorded signature from this invocation can reach Submit. A signed but
 // unseen transaction always requires independent reconciliation on resume.
 func ExecuteDIP360Regtest(ctx context.Context, r JournalRequest, key []byte, d NativeDriver) (NativeProgress, error) {
+	if ctx == nil {
+		return NativeProgress{}, ErrNativeDriver
+	}
 	release, err := claimNative(r)
 	if err != nil {
 		return NativeProgress{}, err

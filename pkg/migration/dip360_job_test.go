@@ -138,3 +138,95 @@ func TestNativeStoreOwnership(t *testing.T) {
 	}
 	other()
 }
+
+func TestNativeReconcilerLifecycle(t *testing.T) {
+	inv := nativeFixture(t, 2)
+	plan, err := PlanDIP360Regtest(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := StartDIP360Regtest(inv, plan.PlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := JournalRequest{Directory: journalDir(t), Anchor: journalDir(t), PlanID: plan.PlanID, Head: "empty"}
+	key := make([]byte, 32)
+	rand.Read(key)
+	if _, err := appendNative(c, r, key, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.Head = "anchored"
+	calls := 0
+	live := NativeLive{Chain: "regtest", Origin: inv.Tip, Tip: inv.Tip, Unspent: inv.Unspent}
+	observe := func(context.Context, []string) (NativeLive, error) { calls++; return live, nil }
+	if _, err := StartDIP360Reconciler(t.Context(), r, key, nil, 0); err != ErrNativeDriver {
+		t.Fatal("missing observer")
+	}
+	if _, err := StartDIP360Reconciler(t.Context(), r, key, observe, time.Millisecond); err != ErrNativeDriver {
+		t.Fatal("unbounded poll")
+	}
+	if _, err := ExecuteDIP360Regtest(nil, r, key, NativeDriver{}); err != ErrNativeDriver {
+		t.Fatal("missing context")
+	}
+	if p, err := SavedDIP360Progress(r, key); err != nil || p != (NativeProgress{}) {
+		t.Fatal("initial progress", err)
+	}
+	wait := func(req JournalRequest, secret []byte, want error) {
+		t.Helper()
+		j, err := StartDIP360Reconciler(t.Context(), req, secret, observe, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { j.Stop(); <-j.Done() }()
+		select {
+		case <-j.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("unexpected wait")
+		}
+		s := j.Status()
+		if s.Err != want || !s.Finished || s.Running || s.Passes != 1 || s.Progress != (NativeProgress{}) {
+			t.Fatal("unexpected monitor status", s)
+		}
+	}
+	wrong := make([]byte, 32)
+	if _, err := SavedDIP360Progress(r, wrong); err != ErrJournal {
+		t.Fatal("wrong key accepted")
+	}
+	wait(r, wrong, ErrJournal)
+	missing := r
+	missing.Anchor = journalDir(t)
+	if _, err := SavedDIP360Progress(missing, key); err != ErrJournal {
+		t.Fatal("missing receipts accepted")
+	}
+	wait(missing, key, ErrJournal)
+	if calls != 0 {
+		t.Fatal("observed before replay authentication")
+	}
+	panics := func(context.Context, []string) (NativeLive, error) { panic("private observer detail") }
+	failed, err := StartDIP360Reconciler(t.Context(), r, key, panics, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-failed.Done()
+	if failed.Status().Err != ErrNativeDriver {
+		t.Fatal("observer panic escaped")
+	}
+	wait(r, key, nil)
+	if calls != 1 {
+		t.Fatal("unsigned suffix loop")
+	}
+	live.Unspent = nil
+	wait(r, key, ErrBatchReview)
+	if _, err := SavedDIP360Progress(r, key); err != ErrBatchReview {
+		t.Fatal("lost missing-input evidence")
+	}
+	wait(r, key, ErrBatchReview)
+	if s, err := JournalDIP360Regtest(r, key); err != nil || s.Count != 2 {
+		t.Fatal("duplicate evidence")
+	}
+	live.Unspent = inv.Unspent
+	wait(r, key, nil)
+	if s, err := JournalDIP360Regtest(r, key); err != nil || s.Count != 3 {
+		t.Fatal("input restoration")
+	}
+}
