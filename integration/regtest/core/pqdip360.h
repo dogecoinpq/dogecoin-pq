@@ -17,6 +17,24 @@ inline bool Enabled()
 // It is not a proposed mainnet limit or a price for the local Tx v3 format.
 constexpr unsigned int BLOCK_UNITS = 28;
 
+// Independent, opt-in Regtest boundaries. These are fixture limits, not
+// calibrated production parameters. Ordinary Core weight checks still apply.
+constexpr unsigned int MAX_NATIVE_TXS = 6;
+constexpr unsigned int MAX_NATIVE_INPUTS = 8;
+constexpr unsigned int MAX_STACK_BYTES = 34000;
+
+inline bool Limited()
+{
+    return Enabled() && GetBoolArg("-pqdip360limits", false);
+}
+
+struct Budget {
+    unsigned int units = 0;
+    unsigned int transactions = 0;
+    unsigned int inputs = 0;
+    unsigned int bytes = 0;
+};
+
 struct Profile {
     const char* name;
     size_t key, sig;
@@ -35,20 +53,29 @@ inline const Profile* Scheme(unsigned char id)
 
 // This network experiment only carries native PQ witnesses and the coinbase
 // nonce. Charge the entire block before any provider calls or UTXO changes.
-inline bool Charge(const CTransaction& tx, unsigned int& used)
+inline bool Charge(const CTransaction& tx, Budget& used)
 {
     if (tx.IsCoinBase() || !tx.HasWitness()) return true;
-    unsigned int next = used;
+    Budget next = used;
+    const bool limited = Limited();
+    if (limited && ++next.transactions > MAX_NATIVE_TXS) return false;
     for (size_t i = 0; i < tx.vin.size(); ++i) {
         const auto& in = tx.vin[i];
         const auto& w = in.scriptWitness.stack;
         if (!in.scriptSig.empty() || w.size() != 3 || w[2].size() != 1) return false;
         const auto* p = Scheme(w[2][0]);
         if (!p || w[0].size() != p->sig+1 || w[1].size() != p->key ||
-            next > BLOCK_UNITS-p->units) return false;
+            next.units > BLOCK_UNITS-p->units) return false;
         const unsigned int kind = w[0].back() & 0x7f;
         if (!kind || kind > 3 || (kind == 3 && i >= tx.vout.size())) return false;
-        next += p->units;
+        next.units += p->units;
+        if (limited) {
+            // Count the canonical stack count, element lengths and payloads.
+            // Marker/flag and coinbase nonce remain in Core's block weight.
+            const size_t bytes = ::GetSerializeSize(w, SER_NETWORK, PROTOCOL_VERSION);
+            if (++next.inputs > MAX_NATIVE_INPUTS || bytes > MAX_STACK_BYTES-next.bytes) return false;
+            next.bytes += bytes;
+        }
     }
     used = next;
     return true;
@@ -56,7 +83,7 @@ inline bool Charge(const CTransaction& tx, unsigned int& used)
 
 inline bool WithinBudget(const CBlock& block)
 {
-    unsigned int used = 0;
+    Budget used;
     for (const auto& tx : block.vtx)
         if (!Charge(*tx, used)) return false;
     return true;
@@ -124,7 +151,7 @@ inline bool Check(const CTransaction& tx, const CCoinsViewCache& view, CValidati
     if (!Enabled()) return true;
     const bool witness = tx.HasWitness();
     const auto selected = GetBoolArg("-pqdip360v2", false) ? OP_2 : OP_3;
-    unsigned int used = 0;
+    Budget used;
     if (!Charge(tx, used))
         return state.Invalid(false, REJECT_INVALID, "bad-dip360-format-or-budget");
     for (const auto& in : tx.vin) {
