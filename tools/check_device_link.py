@@ -13,25 +13,30 @@ def main():
         binary = Path(tmp) / "device.test"
         subprocess.run(["go", "test", "-c", "-o", binary, "./pkg/psbtpq"],
                        cwd=root, check=True)
-        host, device = pty.openpty()
-        try:
-            tty.setraw(device)
-            for fd in (host, device):
-                os.set_blocking(fd, False)
-            env = dict(os.environ, DPQ_TEST_PTY_HOST=str(host),
-                       DPQ_TEST_PTY_DEVICE=str(device))
-            result = subprocess.run([binary, "-test.run=^TestDeviceSigner$/^Transport$",
-                            "-test.v", "-test.timeout=90s"],
-                           env=env, pass_fds=(host, device),
-                           cwd=root / "pkg/psbtpq", text=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
-            print(result.stdout, end="")
-            result.check_returncode()
-            if "raw PTY exchange passed" not in result.stdout:
-                raise RuntimeError("the PTY exchange did not run")
-        finally:
-            os.close(host)
-            os.close(device)
+        for mode in ("raw", "paired"):
+            check_link(root, binary, mode)
+
+
+def check_link(root, binary, mode):
+    host, device = pty.openpty()
+    try:
+        tty.setraw(device)
+        for fd in (host, device):
+            os.set_blocking(fd, False)
+        env = dict(os.environ, DPQ_TEST_PTY_HOST=str(host),
+                   DPQ_TEST_PTY_DEVICE=str(device), DPQ_TEST_PTY_MODE=mode)
+        result = subprocess.run([binary, "-test.run=^TestDeviceSigner$/^Transport$",
+                        "-test.v", "-test.timeout=90s"],
+                       env=env, pass_fds=(host, device),
+                       cwd=root / "pkg/psbtpq", text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
+        print(result.stdout, end="")
+        result.check_returncode()
+        if f"{mode} PTY exchange passed" not in result.stdout:
+            raise RuntimeError("the PTY exchange did not run")
+    finally:
+        os.close(host)
+        os.close(device)
 
 
 if __name__ == "__main__":

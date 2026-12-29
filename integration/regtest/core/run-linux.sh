@@ -24,15 +24,19 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
 (
   cd "$work/src"
   patch --batch --fuzz=0 -p1 < "$here/core.patch"
+  patch --batch --fuzz=0 -p1 < "$here/custody.patch"
   cp "$here/pqregtest.h" src/rpc/
-  cp "$here/pqdual.h" src/
+  patch --batch --fuzz=0 -p1 < "$here/dip360.patch"
+  cp "$here/pqdual.h" "$here/pqdip360.h" src/
+  cp "$here/pqnative.h" "$here/pqwallet.h" "$here/pqcustody.h" "$here/pqhdwallet.h" "$here/pqhdderive.h" "$here/pqselection.h" src/wallet/
   CXXFLAGS="-O0 -g0 -std=c++14 -Wno-deprecated-declarations" \
-    ./configure --disable-wallet --disable-tests --disable-bench --disable-zmq \
+    ./configure --enable-wallet --disable-tests --disable-bench --disable-zmq \
     --without-gui --without-miniupnpc --without-utils
   make -j"${JOBS:-3}" -C src dogecoind
 )
 export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
-go test -race -count=1 -timeout=5m -v ./integration/regtest
+export DOGECOIND_NATIVE_WALLET="$DOGECOIND_PQ"
+go test -race -count=1 -timeout=8m -v ./integration/regtest
 DOGEPQ_CPP_CHECKSIGPQ=1 go test -race -count=1 -v -run '^TestCppOpenSSLCheckSigPQ' ./pkg/checksigpq

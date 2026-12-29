@@ -86,6 +86,24 @@ func TestDeviceSigner(t *testing.T) {
 		trusted[OutpointID{in.PrevTxID, in.PrevVout}] = prev[i]
 	}
 	t.Run("Transport", func(t *testing.T) { testDeviceExchange(t, wire, set, trusted) })
+	t.Run("RevokeDuringApproval", func(t *testing.T) { testRevokedApproval(t, wire, set, trusted) })
+	t.Run("RestoredAfterLoss", func(t *testing.T) {
+		signed := signAfterLoss(t, wire, func() *recovery.MultiWallet {
+			accounts, e := recovery.RestoreMulti(blob, key, net)
+			if e != nil {
+				t.Fatal(e)
+			}
+			return accounts
+		}, trusted)
+		env, e := UnmarshalBinary(signed)
+		if e != nil {
+			t.Fatal(e)
+		}
+		final, e := env.Finalize()
+		if e != nil || txv3.VerifyAllP2PQHInputs(final, prev, net) != nil {
+			t.Fatal("invalid recovered signatures")
+		}
+	})
 	var expected int
 	signed, err := SignOnDevice(iotest.OneByteReader(bytes.NewReader(wire)), net, set, trusted, func(r DeviceReview) bool {
 		sum := r.Summary

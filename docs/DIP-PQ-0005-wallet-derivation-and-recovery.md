@@ -201,3 +201,15 @@ Do not publish real descriptors, labels, paths or co-signer keys.
 - Hardware memory measurements,
   encrypted historical wallet imports and signer display verification remain
   open. This is a research format without a production wallet interface.
+
+### 5.1 Native Core Regtest recovery experiment
+
+The [opt-in wallet RPCs](../integration/regtest/README.md#deterministic-recovery-and-dual-payments)
+apply the profile 2 pre-derivation to an independent encrypted 32-byte
+root in Core. The root covers account paths with at most 2,048 indices
+on each of two branches. A separate test compares both public components
+derived from a fresh synthetic root by the native header and the Go
+reference. The Core record format is independent of the Go envelopes.
+Recovery requires the full wallet backup containing the root, its wallet
+passphrase, the relevant account and branch ranges, and a trusted chain
+view. This experiment does not import old random slots into the HD tree.

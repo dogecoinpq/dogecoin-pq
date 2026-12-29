@@ -89,6 +89,37 @@ go run ./cmd/dogepq migrate-commit \
   -vout 0
 ```
 
+## Run the paired device simulator
+
+Run `go run ./cmd/device-sim approve` to inspect a synthetic Regtest payment,
+verified change and fee. Use `decline` or `wrong-pin` to exercise refusal
+and failed pairing. The [authenticated simulator](docs/DIP-PQ-0006-psbt-pq-envelope.md#paired-regtest-simulator-experimental)
+uses an in-memory link and accepts no real wallet data. On macOS or Linux,
+run `go run ./cmd/device-sim process revoke` to exercise a separate signer
+process, on-disk host revocation and a blocked reconnect.
+
+## View migration progress offline
+
+Open [the standalone viewer](tools/migration-view.html) locally in a
+modern browser. It starts with labeled synthetic Regtest data. Select
+only the **redacted JSON output** of `dogepq reconcile-regtest` or a
+nonempty `dogepq journal-regtest` report. Never select wallet data,
+checkpoints, signing material or raw journal files. The viewer accepts
+up to 1 MiB and 4096 batches. It counts a lost confirmation as a review
+item even if the transaction has returned to the mempool.
+
+Choose **Recovery guide** for a batch-level checklist. It starts with
+lost confirmations when present. Independently check the report source,
+both backups and the current Core observation. An inspection-only report,
+missing evidence or a changed observation requires a fresh review.
+The guide cannot restore files, compare private records or sign a spend.
+It does not request any addresses, passwords, keys or transaction IDs.
+
+The page uses no network resources or persistent storage. It cannot
+authenticate a report, establish freshness or authorize any action.
+Recheck independent records and current node observations before
+acting. Run `node --test tools/check_migration_view.mjs` for parser tests.
+
 ## Cross-Language Test Vectors
 
 Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte compatibility against:
