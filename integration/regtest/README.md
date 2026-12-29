@@ -115,6 +115,35 @@ checks. The over-budget proposal must exit before this interval. Compare
 medians and maxima on each runner, retain bytes and input counts alongside
 units, and never use elapsed time as a pass criterion or a consensus rule.
 
+### Optional multidimensional block limits
+
+On a **fresh** native Regtest network add `-pqdip360limits=1` at every
+node. Version messages then also require temporary bit 26. Do not switch
+profiles on an existing data directory. With this option off the original
+28-unit rule remains unchanged.
+
+| Resource for non-coinbase native spends | Inclusive fixture ceiling |
+|---|---:|
+| Algorithm verification units | 28 |
+| Transactions | 6 |
+| Inputs | 8 |
+| Serialized witness stacks | 34,000 bytes |
+
+Count the CompactSize item count, each length and each payload per input.
+For example, ML-DSA-44 costs 3,742 stack bytes and ML-DSA-87 costs 7,229.
+The transaction marker, flag and coinbase nonce stay in Core's regular
+weight accounting. Charge all dimensions together before updating counters.
+Mempool checks apply to each candidate individually. Mining checks each
+package or priority entry against current block usage. Block connection
+preflights the full block independently of the miner.
+
+The [boundary tests](dip360_limits_test.go) isolate each resource. Nine
+ML-DSA-44 inputs fit the unit and byte ceilings. Five ML-DSA-87 inputs
+fit the unit and input ceilings. Seven small transactions fit the other
+three ceilings. Each must still fail. These small values exercise independent
+paths observed in the proposal measurements. They do not specify a public
+activation or a time bound for any machine.
+
 ## Native dual-signature spend
 
 The same Linux runner executes `TestDualAdmissionAndRelay`. This test enables
