@@ -67,7 +67,7 @@ func privateRoot(path string) (*os.Root, error) {
 // Errors after publishing may leave a committed record: inspect before retry.
 func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 	var previous *Checkpoint
-	return journal(req, key, "dogecoin-pq:journal:regtest:v1\x00", func(data []byte) (*Report, error) {
+	return journal(req, key, "", "dogecoin-pq:journal:regtest:v1\x00", func(data []byte) (*Report, error) {
 		var c Checkpoint
 		if readDocument(bytes.NewReader(data), maxSnapshot, 5, &c) != nil {
 			return nil, ErrJournal
@@ -81,7 +81,7 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 	})
 }
 
-func journal(req JournalRequest, key []byte, domain string, validate func([]byte) (*Report, error)) (*JournalStatus, error) {
+func journal(req JournalRequest, key []byte, parent, domain string, validate func([]byte) (*Report, error)) (*JournalStatus, error) {
 	if len(key) != 32 || len(req.PlanID) != 64 || req.Head == "" || (req.Append != nil && req.Restore != "") ||
 		(req.Head == "inspect" && (req.Append != nil || req.Restore != "")) {
 		return nil, ErrJournal
@@ -143,6 +143,9 @@ func journal(req JournalRequest, key []byte, domain string, validate func([]byte
 	for seq := 1; seq <= count+1; seq++ {
 		appending := seq > count
 		if appending {
+			if parent != "" && !sameID(parent, status.Head) {
+				return nil, ErrJournal
+			}
 			if req.Head != "anchored" && !status.InspectedOnly && !(req.Head == "empty" && count == 0) && !sameID(req.Head, status.Head) {
 				return nil, ErrJournal
 			}

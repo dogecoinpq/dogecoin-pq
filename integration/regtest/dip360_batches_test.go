@@ -14,7 +14,10 @@ import (
 
 // Exercise the automatic planner with stock signing and independent receipts.
 // Use stripped block serialization for stock Core, including the coinbase.
-func TestDIP360Batches(t *testing.T) {
+func TestDIP360Batches(t *testing.T)  { testDIP360Batches(t, false) }
+func TestDIP360Executor(t *testing.T) { testDIP360Batches(t, true) }
+
+func testDIP360Batches(t *testing.T, automatic bool) {
 	stock, bin := os.Getenv("DOGECOIND_WALLET"), os.Getenv("DOGECOIND_NATIVE_WALLET")
 	if stock == "" || bin == "" {
 		t.Skip("requires stock and native wallet-enabled nodes")
@@ -68,7 +71,12 @@ func TestDIP360Batches(t *testing.T) {
 	if len(inv.Unspent) != 3 {
 		t.Fatal("expected three mature coins", len(inv.Unspent))
 	}
-	for i := 0; i < 2; i++ {
+	groups := 2
+	if automatic {
+		inv.BatchSize = 1
+		groups = 3
+	}
+	for i := 0; i < groups; i++ {
 		if i > 0 {
 			legacy.must(t, "getrawchangeaddress", &change)
 		}
@@ -80,7 +88,7 @@ func TestDIP360Batches(t *testing.T) {
 		inv.Targets = append(inv.Targets, migration.NativeTarget{Destination: dest.Address, RecipientID: dest.ID, Change: change, Keep: 10 * testCoin})
 	}
 	p, err := migration.PlanDIP360Regtest(inv)
-	if err != nil || len(p.Groups) != 2 {
+	if err != nil || len(p.Groups) != groups {
 		t.Fatal("plan", err)
 	}
 	state, err := migration.StartDIP360Regtest(inv, p.PlanID)
@@ -120,6 +128,10 @@ func TestDIP360Batches(t *testing.T) {
 		}
 	}
 	save(true)
+	if automatic {
+		exerciseDriver(t, n, legacy, r, key, pass, origin, fresh, len(blocks), historical)
+		return
+	}
 	for j := range p.Groups {
 		i, raw, err := migration.NextDIP360Regtest(*state, p.PlanID, origin(), fresh())
 		if err != nil || i != j {

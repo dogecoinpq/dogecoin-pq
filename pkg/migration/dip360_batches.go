@@ -254,7 +254,7 @@ func NextDIP360Regtest(c NativeCheckpoint, approved, activeOrigin string, fresh 
 // with an unsigned snapshot. A new signature may extend only the confirmed
 // prefix of both the previous and the current authenticated observations.
 func JournalDIP360Regtest(req JournalRequest, key []byte) (*JournalStatus, error) {
-	return nativeJournal(req, key, nil)
+	return nativeJournal(req, key, nil, "")
 }
 
 // ResumeDIP360Regtest returns sensitive bytes in memory only after replaying
@@ -264,20 +264,20 @@ func ResumeDIP360Regtest(req JournalRequest, key []byte) (*NativeCheckpoint, *Jo
 		return nil, nil, ErrJournal
 	}
 	var latest *NativeCheckpoint
-	status, err := nativeJournal(req, key, &latest)
+	status, err := nativeJournal(req, key, &latest, "")
 	if err != nil || latest == nil {
 		return nil, nil, ErrJournal
 	}
 	return latest, status, nil
 }
 
-func nativeJournal(req JournalRequest, key []byte, latest **NativeCheckpoint) (*JournalStatus, error) {
+func nativeJournal(req JournalRequest, key []byte, latest **NativeCheckpoint, parent string) (*JournalStatus, error) {
 	if req.Anchor == "" || req.Restore != "" {
 		return nil, ErrAnchor
 	}
 	var prev *NativeCheckpoint
 	var prior *Report
-	return journal(req, key, "dogecoin-pq:journal:dip360-regtest:v1\x00", func(raw []byte) (*Report, error) {
+	return journal(req, key, parent, "dogecoin-pq:journal:dip360-regtest:v1\x00", func(raw []byte) (*Report, error) {
 		var c NativeCheckpoint
 		if readDocument(bytes.NewReader(raw), maxSnapshot, 6, &c) != nil {
 			return nil, ErrJournal
