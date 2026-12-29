@@ -128,6 +128,7 @@ Implementers in C++, Rust, TypeScript, or Python can validate byte-for-byte comp
 - [`vectors/hd_pq_v1.json`](vectors/hd_pq_v1.json) — Synthetic recovery paths, public commitments and addresses for independent checks.
 - [`vectors/message_v1.json`](vectors/message_v1.json) — Synthetic ML-DSA-44 proof and byte-exact message transcript checked by Go, Python and OpenSSL.
 - [`vectors/migration_v1.json`](vectors/migration_v1.json) — Deterministic `DPQ1` Commit-Reveal hashes, 36-byte `OP_RETURN` payloads, and invalid address/network/salt rejections.
+- [DIP-360 transaction](vectors/dip360_interop.json) — Two signed synthetic inputs, prevouts, wire IDs, accounting and [Core / DogeGo checks](integration/dip360/README.md).
 
 ## Contributing
 
