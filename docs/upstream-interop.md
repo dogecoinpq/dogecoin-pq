@@ -191,3 +191,32 @@ instrumentation. Match the logged Go version, sample count and CPU
 setting when comparing hardware. Record architecture and runner class.
 Use the relative costs within each machine. Hosted runner timings are
 observations and do not select protocol parameters.
+
+### Raw native spend experiment
+
+[VerifyTransaction](../pkg/dip360/transaction.go) takes canonical SegWit
+bytes (marker 0, flag 1), one selected witness version, a trusted unspent
+output map keyed by wire-order outpoint and two remaining budgets. Use
+only for transactions where **all** inputs spend the selected native
+program. It checks the full encoding, distinct non-null inputs, amount
+ranges and fee, and rejects overweight or over-budget spends before
+signature verification. The experimental ceiling is 4,000,000 WU.
+Stripped size excludes the marker, flag and witnesses. Subtract the
+returned weight and units from the caller's block budgets only on success.
+
+[Discussion 4139 §2.4](https://github.com/dogecoin/dogecoin/discussions/4139)
+references the [C++ digest prototype](https://github.com/xanimo/dogecoin/blob/d005db065dcdff73439d66a672828f9c0a77b351/src/script/interpreter.cpp#L1248-L1324).
+Follow its DogecoinPQSighash tag, epoch zero, CompactSize-prefixed
+script serialization, ANYONECANPAY input substitution and explicit
+ALL/NONE/SINGLE selection. For this experiment the spent native program
+is the script code. Cache the shared input and output hashes once.
+The [24 expected digests](../vectors/dip360_digest.json) were computed
+by that C++ hash function with Core serialization, supplying two synthetic
+native scripts for each version. They test digest bytes, not the opcode
+branch's script rules. The signed wire tests generate separate real keys.
+
+These are local draft interpretations. Neither the external signature
+domain nor the algorithm registry is shared with local v3. A trusted
+chain view must still enforce maturity, finality, UTXO eligibility,
+cross-transaction double spends and full block validation. No upstream
+signed native transaction or deployment is implied.
