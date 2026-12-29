@@ -86,10 +86,18 @@ func exerciseJob(t *testing.T, n, legacy *node, r migration.JournalRequest, key 
 			return id, err
 		}}
 	legacy.must(t, "walletpassphrase", nil, pass, 180)
-	crashAfterAdmission(t, r, key, driver)
+	crashNativeWorker(t, r, key, driver, false)
 	snapshot, status, err := migration.ResumeDIP360Regtest(r, key)
 	if err != nil || status.Count != 2 || !status.Anchored || !inPool(t, n, snapshot.Observations[0].TxID) {
 		t.Fatal("missing admitted transaction or signed record")
+	}
+	if _, err := migration.SavedDIP360Progress(r, key); err != migration.ErrBatchReview {
+		t.Fatal("unobserved admission appeared settled")
+	}
+	crashNativeWorker(t, r, key, driver, true)
+	saved, err := migration.SavedDIP360Progress(r, key)
+	if err != nil || !saved.Waiting || saved.Confirmed != 0 || saved.Complete || signs.Load() != 1 || sends.Load() != 1 {
+		t.Fatal("missing durable evidence after monitor exit")
 	}
 	start := func(interval time.Duration) *migration.NativeJob {
 		input := bytes.Clone(key)
@@ -122,10 +130,40 @@ func exerciseJob(t *testing.T, n, legacy *node, r migration.JournalRequest, key 
 	if !errors.Is(first.Status().Err, context.Canceled) {
 		t.Fatal("cancel")
 	}
-	second := start(time.Second)
-	wait(second, 0)
+	status, err = migration.JournalDIP360Regtest(r, key)
+	if err != nil || status.Count != 3 {
+		t.Fatal("duplicate admission record")
+	}
+	idle, err := migration.StartDIP360Reconciler(t.Context(), r, key, observe, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { idle.Stop(); <-idle.Done() })
+	wait(idle, 0)
+	idle.Stop()
+	<-idle.Done()
+	if s := idle.Status(); s.Err != context.Canceled || s.Progress != saved {
+		t.Fatal("cancelled monitor lost admission evidence")
+	}
+	monitor, err := migration.StartDIP360Reconciler(t.Context(), r, key, observe, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { monitor.Stop(); <-monitor.Done() })
+	wait(monitor, 0)
 	mine()
-	wait(second, 1) // no notification: exercise polling
+	select {
+	case <-monitor.Done():
+	case <-time.After(20 * time.Second):
+		t.Fatal("observation poll")
+	}
+	s1 := monitor.Status()
+	after, err := migration.SavedDIP360Progress(r, key)
+	if err != nil || s1.Err != nil || after != s1.Progress || after.Confirmed != 1 || after.Waiting || after.Complete || signs.Load() != 1 || sends.Load() != 1 {
+		t.Fatal("monitor advanced unsigned suffix", s1)
+	}
+	second := start(0)
+	wait(second, 1)
 	unavailable.Store(true)
 	second.Notify()
 	select {
@@ -153,5 +191,5 @@ func exerciseJob(t *testing.T, n, legacy *node, r migration.JournalRequest, key 
 	}
 	const total = 3*fixtureAmount/testCoin - 22
 	hdNativeBalance(t, n, 4, total, total)
-	t.Logf("DIP360 background historical_1_14_6=%t: child killed after admission, competing writers blocked, reopened journal, poll, failure preserved progress and tip wake, two signatures and two submissions", historical)
+	t.Logf("DIP360 background historical_1_14_6=%t: child killed after admission, competing writers blocked, monitor killed after durable evidence, poll stopped before unsigned suffix, failure preserved progress and tip wake, two signatures and two submissions", historical)
 }

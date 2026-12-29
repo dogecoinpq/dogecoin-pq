@@ -176,3 +176,32 @@ Core admission but before acknowledgement. The [parent](dip360_job_test.go)
 reopens the signed checkpoint and finishes the two groups with exactly two
 signatures and two submissions. No wallet passphrase or RPC access goes to
 the child.
+
+### Persist and resume observation without a signer
+
+Use `StartDIP360Reconciler` with the same anchored request, key, trusted
+live observer and optional poll interval. It accepts no signing or submission
+callback. It owns both writer locks, observes immediately and waits only
+while an admitted payment needs confirmation. Notify it after the nodes
+synchronize or allow it to poll. An unsigned suffix, completion or any
+error ends the monitor. Check the error before interpreting progress.
+Only a separate decision to start an executor can advance unsigned groups.
+
+The authenticated checkpoint and independent receipts are the persistent
+state. Changes to admission, input availability and confirmation evidence
+are recorded before a successful pass is reported. Repeated identical
+observations consume no records. Pass counters, errors, notifications and
+timers are process-local. A supervisor must explicitly reopen the stores
+and restart observation after exit. There is no on-disk job queue or saved
+signing authority.
+
+`SavedDIP360Progress` replays the anchored stores offline. It returns
+aggregate counts and flags without identifiers or transaction bytes. Treat
+them as historical evidence only. An interrupted publication can require
+independent receipt reconciliation. An unseen signature, missing input or
+lost confirmation requires review. Never infer permission to sign or relay
+from saved progress. A live observation is still necessary after restart.
+
+The process test also terminates a second child after it persists admission.
+The next monitor polls across confirmation, stops before the unsigned
+suffix and leaves the original two-signature, two-submission total intact.
