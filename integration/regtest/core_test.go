@@ -104,6 +104,7 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
+	strippedRPC, benchLog              bool
 	dipVersion                         int
 	pq, dual, listen, standard         bool
 	wallet                             bool
@@ -187,6 +188,12 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		cmd.Args = append(cmd.Args, "-listen=1", "-bind="+peer, "-onlynet=ipv4")
 	} else {
 		cmd.Args = append(cmd.Args, "-listen=0")
+	}
+	if opts.benchLog {
+		cmd.Args = append(cmd.Args, "-debug=bench")
+	}
+	if opts.strippedRPC {
+		cmd.Args = append(cmd.Args, "-rpcserialversion=0")
 	}
 	if opts.standard {
 		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")

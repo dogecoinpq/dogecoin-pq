@@ -91,3 +91,44 @@
 +        throw std::runtime_error("inconsistent DIP-360 template budget");
      pblock->vtx.emplace_back(iter->GetSharedTx());
      pblocktemplate->vTxFees.push_back(iter->GetFee());
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -29,4 +29,5 @@
+ #include "ui_interface.h"
+ #include "util.h"
++#include "pqdip360.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -272,4 +273,14 @@
+ }
+
++// Regtest-only experimental version bits. A handshake prevents accidental
++// profile mixing. It never substitutes for full transaction/block checks.
++static constexpr uint64_t DIP_V2 = uint64_t(1) << 24;
++static constexpr uint64_t DIP_V3 = uint64_t(1) << 25;
++static uint64_t NativeService()
++{
++    if (!dip360::Enabled()) return 0;
++    return GetBoolArg("-pqdip360v2", false) ? DIP_V2 : DIP_V3;
++}
++
+ void PushNodeVersion(CNode *pnode, CConnman& connman, int64_t nTime)
+ {
+@@ -283,5 +294,5 @@
+     CAddress addrMe = CAddress(CService(), nLocalNodeServices);
+
+-    connman.PushMessage(pnode, CNetMsgMaker(INIT_PROTO_VERSION).Make(NetMsgType::VERSION, PROTOCOL_VERSION, (uint64_t)nLocalNodeServices, nTime, addrYou, addrMe,
++    connman.PushMessage(pnode, CNetMsgMaker(INIT_PROTO_VERSION).Make(NetMsgType::VERSION, PROTOCOL_VERSION, uint64_t(nLocalNodeServices) | NativeService(), nTime, addrYou, addrMe,
+             nonce, strSubVersion, nNodeStartingHeight, ::fRelayTxes));
+
+@@ -1399,4 +1410,10 @@
+         vRecv >> nVersion >> nServiceInt >> nTime >> addrMe;
+         nSendVersion = std::min(nVersion, PROTOCOL_VERSION);
++        const uint64_t profile = NativeService();
++        if (profile && (!(nServiceInt & NODE_WITNESS) ||
++                        (nServiceInt & (DIP_V2 | DIP_V3)) != profile)) {
++            pfrom->fDisconnect = true;
++            return false;
++        }
+         nServices = ServiceFlags(nServiceInt);
+         if (!pfrom->fInbound)

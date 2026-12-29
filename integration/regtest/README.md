@@ -88,9 +88,32 @@ The test uses ordinary transaction version 2 and nonstandard Regtest policy.
 Run `integration/regtest/core/run-linux.sh` with the documented build dependencies,
 or set `DOGECOIND_PQ` to the patched executable and run
 `go test -race -count=1 -v ./integration/regtest -run '^TestDIP360'`.
-This tests local RPC submission. Standard relay, peer negotiation, mixed
-witness types, public activation, wallet support and interoperability with
-another implementation's signed transactions remain outside this profile.
+
+### Native peer isolation and proposal measurements
+
+For [the loopback tests](dip360_relay_test.go), set both `DOGECOIND` (stock)
+and `DOGECOIND_PQ` (patched). Stock 1.14.9 Regtest advertises NODE_WITNESS
+even though full native witness validation is disabled. On the experimental
+network only, the version message also advertises bit 24 for OP_2 or bit
+25 for OP_3. An opted-in node requires NODE_WITNESS and exactly its own
+profile bit before verack. These temporary bits prevent accidental mixing.
+They are unauthenticated and confer no validation privileges.
+
+The middle node serves stripped **RPC** bytes to a separate control while
+relaying full witnesses over P2P. The third node must receive the exact
+signed transaction, mine it and return an identical block over two hops.
+The control must reject the witness proposal and accept the stripped block
+at the same hash. A common tip does not establish native verification.
+This exercises permissive Regtest policy only. Standard relay, public
+activation and mixed witness types are outside this experiment.
+
+Proposal mode cycles through seven loads with one warmup and eleven samples
+each. RPC time includes serialization, transfer and decoding. Core's bench
+Verify interval covers the transaction loop through the script queue wait,
+including UTXO work and verification. It excludes RPC and initial block
+checks. The over-budget proposal must exit before this interval. Compare
+medians and maxima on each runner, retain bytes and input counts alongside
+units, and never use elapsed time as a pass criterion or a consensus rule.
 
 ## Native dual-signature spend
 
