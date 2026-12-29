@@ -228,6 +228,10 @@ func DeserializeFull(raw []byte) (*Tx, error) {
 	if inCount == 0 || inCount > maxDecodedItems {
 		return nil, ErrEmptyTx
 	}
+	// Each input needs >=41 bytes in the input vector plus >=1 witness byte.
+	if inCount > uint64(r.Len()/42) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	inputs := make([]TxIn, inCount)
 	for i := range inputs {
 		if _, err := io.ReadFull(r, inputs[i].PrevTxID[:]); err != nil {
@@ -242,6 +246,9 @@ func DeserializeFull(raw []byte) (*Tx, error) {
 		}
 		if sLen > maxDecodedScriptLen {
 			return nil, fmt.Errorf("%w: scriptSig too large (%d)", ErrInvalidWitnessEntry, sLen)
+		}
+		if sLen > uint64(r.Len()) {
+			return nil, io.ErrUnexpectedEOF
 		}
 		inputs[i].ScriptSig = make([]byte, sLen)
 		if _, err := io.ReadFull(r, inputs[i].ScriptSig); err != nil {
@@ -259,6 +266,10 @@ func DeserializeFull(raw []byte) (*Tx, error) {
 	if outCount == 0 || outCount > maxDecodedItems {
 		return nil, ErrEmptyTx
 	}
+	// Each output needs >=9 bytes (8-byte value + >=1-byte scriptPubKey length).
+	if outCount > uint64(r.Len()/9) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	outputs := make([]TxOut, outCount)
 	for i := range outputs {
 		if err := binary.Read(r, binary.LittleEndian, &outputs[i].ValueKoinu); err != nil {
@@ -273,6 +284,9 @@ func DeserializeFull(raw []byte) (*Tx, error) {
 		}
 		if sLen > maxDecodedScriptLen {
 			return nil, fmt.Errorf("%w: scriptPubKey too large (%d)", ErrInvalidWitnessEntry, sLen)
+		}
+		if sLen > uint64(r.Len()) {
+			return nil, io.ErrUnexpectedEOF
 		}
 		outputs[i].ScriptPubKey = make([]byte, sLen)
 		if _, err := io.ReadFull(r, outputs[i].ScriptPubKey); err != nil {
@@ -498,6 +512,9 @@ func decodeWitnessEntry(r *bytes.Reader, allowCoinbaseNonce bool) (PQWitnessEntr
 		if pkLen != uint64(spec.PubKeyBytes) {
 			return PQWitnessEntry{}, fmt.Errorf("%w: pubkey len %d, want %d", ErrInvalidWitnessEntry, pkLen, spec.PubKeyBytes)
 		}
+		if pkLen > uint64(r.Len()) {
+			return PQWitnessEntry{}, io.ErrUnexpectedEOF
+		}
 		pk := make([]byte, pkLen)
 		if _, err := io.ReadFull(r, pk); err != nil {
 			return PQWitnessEntry{}, err
@@ -508,6 +525,9 @@ func decodeWitnessEntry(r *bytes.Reader, allowCoinbaseNonce bool) (PQWitnessEntr
 		}
 		if sigLen != uint64(spec.SigBytes) {
 			return PQWitnessEntry{}, fmt.Errorf("%w: sig len %d, want %d", ErrInvalidWitnessEntry, sigLen, spec.SigBytes)
+		}
+		if sigLen > uint64(r.Len()) {
+			return PQWitnessEntry{}, io.ErrUnexpectedEOF
 		}
 		sig := make([]byte, sigLen)
 		if _, err := io.ReadFull(r, sig); err != nil {
