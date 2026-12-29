@@ -28,7 +28,7 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
   cp "$here/pqregtest.h" src/rpc/
   patch --batch --fuzz=0 -p1 < "$here/dip360.patch"
   cp "$here/pqdual.h" "$here/pqdip360.h" src/
-  cp "$here/pqwallet.h" "$here/pqcustody.h" "$here/pqhdwallet.h" "$here/pqhdderive.h" "$here/pqselection.h" src/wallet/
+  cp "$here/pqnative.h" "$here/pqwallet.h" "$here/pqcustody.h" "$here/pqhdwallet.h" "$here/pqhdderive.h" "$here/pqselection.h" src/wallet/
   CXXFLAGS="-O0 -g0 -std=c++14 -Wno-deprecated-declarations" \
     ./configure --enable-wallet --disable-tests --disable-bench --disable-zmq \
     --without-gui --without-miniupnpc --without-utils

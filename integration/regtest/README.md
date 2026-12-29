@@ -164,6 +164,40 @@ independent template. The test then explicitly invokes stock signing
 and broadcast RPCs and verifies a spend by the restored dual signer.
 Dual keys remain outside CWallet. Only temporary test wallets are used.
 
+### Encrypted native witness wallet on Regtest
+
+This separate [wallet experiment](core/pqnative.h) requires a disposable
+encrypted wallet and `-regtest -pqregtest -pqdip360 -pqwalletcustody`.
+Keep `-pqdual` off. Each witness version uses a different range of 256
+random ML-DSA-44 slots, starting at 0x01000000 for OP_2 and 0x01000100
+for OP_3. Each 32-byte seed uses the existing authenticated wallet wrapper
+with that internal slot number. Wallet backup must follow key creation.
+A backup made earlier cannot derive these keys.
+
+* `createdip360key slot` makes a new key without overwriting an existing
+  record. `getdip360recipient slot` returns the native script and recipient
+  ID. The ID hashes the ASCII tag `dogecoin-pq:regtest:dip360-recipient:v1`,
+  a zero byte and the script with SHA-256. Confirm the ID independently.
+  It binds the script but cannot authenticate a payee on its own.
+* `getdip360balance slot` scans the confirmed non-coinbase UTXO set at
+  one tip. Like the dual wallet scan it caps entries, serialized bytes and
+  matches. Local locks and pending spends reduce available funds. Pending
+  receipts do not count. This experimental RPC does not modify getbalance.
+* `senddip360payment txid vout slot script recipient_id input_koinu fee_koinu`
+  spends one exact confirmed input to one native program of the selected
+  version. The recipient gets the input less the explicit fee. There is
+  no change. Core signs SIGHASH_ALL and submits through its normal
+  sendrawtransaction path under the chain lock. It returns a txid.
+  Check the current chain and mempool before retrying. There is no
+  persistent payment intent or rebroadcast queue in this prototype.
+
+The [round-trip test](dip360_wallet_test.go) uses two isolated encrypted
+wallets, a restored backup, new receiving keys and live loopback relay.
+It verifies both signed transactions independently with the Go draft
+verifier. It also tests version isolation, locked inputs, wrong recipient
+IDs, reorgs and corrupted records. Run with `DOGECOIND_NATIVE_WALLET`
+pointing to the patched binary. Only synthetic Regtest coins are used.
+
 ### Encrypted native dual custody on Regtest
 
 The optional custody experiment uses only disposable, encrypted Core
