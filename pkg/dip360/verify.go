@@ -1,5 +1,5 @@
 // Package dip360 is a read-only witness experiment for Dogecoin discussion
-// 4139. It has no signing, transaction parsing, wallet or activation path.
+// 4139. It has no signing, wallet or activation path.
 // Its foreign algorithm numbers and costs are private to this package.
 package dip360
 
@@ -86,6 +86,17 @@ func inspect(v Version, in Input) (profile, error) {
 // verification-unit limit. Account for the entire set before any expensive
 // signature check. There is no draft default block limit.
 func VerifyBatch(v Version, inputs []Input, limit uint64) (uint64, error) {
+	used, err := preflight(v, inputs, limit)
+	if err != nil {
+		return 0, err
+	}
+	if err := verifyInputs(inputs); err != nil {
+		return 0, err
+	}
+	return used, nil
+}
+
+func preflight(v Version, inputs []Input, limit uint64) (uint64, error) {
 	if len(inputs) == 0 {
 		return 0, ErrStack
 	}
@@ -100,12 +111,16 @@ func VerifyBatch(v Version, inputs []Input, limit uint64) (uint64, error) {
 		}
 		used += p.cost
 	}
+	return used, nil
+}
+
+func verifyInputs(inputs []Input) error {
 	for i, in := range inputs {
 		if err := verify(in); err != nil {
-			return 0, fmt.Errorf("input %d: %w", i, err)
+			return fmt.Errorf("input %d: %w", i, err)
 		}
 	}
-	return used, nil
+	return nil
 }
 
 func verify(in Input) error {
