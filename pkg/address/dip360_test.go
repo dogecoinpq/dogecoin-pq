@@ -2,7 +2,10 @@ package address
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +49,57 @@ func TestDIP360AddressBoundary(t *testing.T) {
 				t.Fatalf("wrong payload handling: %v", err)
 			}
 		}
+	}
+}
+
+// Local Regtest encodings for the two public program byte strings above.
+func TestDIP360Regtest(t *testing.T) {
+	var rows []struct {
+		Program, Address string
+		Version          byte
+	}
+	b, err := os.ReadFile("../../vectors/dip360_regtest.json")
+	if err != nil || json.Unmarshal(b, &rows) != nil || len(rows) != 4 {
+		t.Fatal("bad address vectors")
+	}
+	for _, row := range rows {
+		v, a := row.Version, row.Address
+		raw, err := hex.DecodeString(row.Program)
+		if err != nil || len(raw) != 32 {
+			t.Fatal("bad program")
+		}
+		p := [32]byte(raw)
+		got, err := EncodeDIP360Regtest(v, p)
+		if err != nil || got != a {
+			t.Fatal("address mismatch")
+		}
+		for _, s := range []string{a, strings.ToUpper(a)} {
+			if d, e := DecodeDIP360Regtest(s, v); e != nil || d != p {
+				t.Fatal("round trip failed")
+			}
+		}
+		if _, err := DecodeP2PQH(a); err == nil {
+			t.Fatal("cross-registry decode")
+		}
+		if _, err := DecodeDIP360Regtest(a, 5-v); err == nil {
+			t.Fatal("cross-version decode")
+		}
+		_, words, _ := bech32mDecode(a)
+		foreign, _ := bech32mEncode("rdq", words)
+		zero, _ := bech32mEncode("rdpq", append([]byte{v}, make([]byte, 52)...))
+		short, _ := bech32mEncode("rdpq", words[:52])
+		words[52] |= 1
+		padding, _ := bech32mEncode("rdpq", words)
+		for _, bad := range []string{foreign, short, zero, padding, "R" + a[1:], a[:63] + map[bool]string{true: "p", false: "q"}[a[63] == 'q']} {
+			if _, err := DecodeDIP360Regtest(bad, v); err == nil {
+				t.Fatal("accepted invalid native address")
+			}
+		}
+	}
+	if _, err := EncodeDIP360Regtest(3, [32]byte{}); err == nil {
+		t.Fatal("zero commitment")
+	}
+	if _, err := EncodeDIP360Regtest(4, [32]byte{1}); err == nil {
+		t.Fatal("unknown version")
 	}
 }

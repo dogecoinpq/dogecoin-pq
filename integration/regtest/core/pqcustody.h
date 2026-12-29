@@ -63,7 +63,8 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                                       std::vector<unsigned char>& record) const
 {
     LOCK(cs_KeyStore);
-    const bool native = slot >= pqregtest::NativeBase() && slot < pqregtest::NativeBase()+256;
+    const bool native = (slot >= pqregtest::NativeBase() && slot < pqregtest::NativeBase()+256) ||
+                        (slot == pqregtest::NativeBase()+512 && GetBoolArg("-pqhdwallet", false));
     const bool index = slot >= pqregtest::HD_INDEX;
     const bool checkpoint = (slot >= pqregtest::CHECKPOINT_BASE &&
                              slot < pqregtest::CHECKPOINT_BASE+pqregtest::ORIGINAL_CHECKPOINTS) ||
