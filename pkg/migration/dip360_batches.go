@@ -283,18 +283,25 @@ func ResumeDIP360Regtest(req JournalRequest, key []byte) (*NativeCheckpoint, *Jo
 	return latest, status, nil
 }
 
+const nativeJournalDomain = "dogecoin-pq:journal:dip360-regtest:v1\x00"
+
 func nativeJournal(req JournalRequest, key []byte, latest **NativeCheckpoint, parent string) (*JournalStatus, error) {
 	if req.Anchor == "" || req.Restore != "" {
 		return nil, ErrAnchor
 	}
+	return journal(req, key, parent, nativeJournalDomain, nativeValidator(req.PlanID, latest))
+}
+
+// Each journal or archive replay owns a fresh transition validator.
+func nativeValidator(planID string, latest **NativeCheckpoint) func([]byte) (*Report, error) {
 	var prev *NativeCheckpoint
 	var prior *Report
-	return journal(req, key, parent, "dogecoin-pq:journal:dip360-regtest:v1\x00", func(raw []byte) (*Report, error) {
+	return func(raw []byte) (*Report, error) {
 		var c NativeCheckpoint
 		if readDocument(bytes.NewReader(raw), maxSnapshot, 6, &c) != nil {
 			return nil, ErrJournal
 		}
-		_, report, err := c.check(req.PlanID)
+		_, report, err := c.check(planID)
 		if err != nil || prev != nil && !reflect.DeepEqual(prev.Inventory, c.Inventory) {
 			return nil, ErrJournal
 		}
@@ -324,5 +331,5 @@ func nativeJournal(req JournalRequest, key []byte, latest **NativeCheckpoint, pa
 			*latest = &c
 		}
 		return report, nil
-	})
+	}
 }
