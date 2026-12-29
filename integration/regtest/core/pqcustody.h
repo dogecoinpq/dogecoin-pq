@@ -14,9 +14,19 @@ constexpr uint32_t HD_INDEX = 257;
 constexpr uint32_t INDEX_SHARDS = 16;
 constexpr uint32_t SHARD_PATHS = 4096 / INDEX_SHARDS;
 constexpr size_t SHARD_BYTES = 4 + SHARD_PATHS * 32;
-constexpr uint32_t INDEX_BANKS = 2;
-constexpr uint32_t CHECKPOINT_BASE = HD_INDEX + 1 + INDEX_SHARDS*INDEX_BANKS;
+constexpr uint32_t INDEX_BANKS = 8;
+// The first two banks and manual checkpoint slots are already on disk.
+// Never move them when increasing capacity.
+constexpr uint32_t CHECKPOINT_BASE = 290;
 constexpr uint32_t CHECKPOINT_SLOTS = 2;
+constexpr uint32_t CHECKPOINT_TOTAL = 2*CHECKPOINT_SLOTS;
+constexpr uint32_t SLOT_END = HD_INDEX + 1 + INDEX_SHARDS*INDEX_BANKS + CHECKPOINT_TOTAL;
+constexpr uint32_t PageSlot(uint32_t page)
+{
+    return HD_INDEX+1+page + (page >= 2*INDEX_SHARDS ? CHECKPOINT_TOTAL : 0);
+}
+static_assert(PageSlot(31) == 289 && PageSlot(32) == 294 &&
+              PageSlot(INDEX_BANKS*INDEX_SHARDS-1)+1 == SLOT_END, "Wallet slot layout");
 // Four u32 fields, two 32-byte bindings and one u32 per possible height.
 constexpr size_t CHECKPOINT_BYTES = 80 + 4096*4;
 constexpr size_t MAX_HD_COINS = 10000;
@@ -32,13 +42,15 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
 {
     LOCK(cs_KeyStore);
     const bool index = slot >= pqregtest::HD_INDEX;
-    const int size = slot >= pqregtest::CHECKPOINT_BASE ? int(pqregtest::CHECKPOINT_BYTES) :
+    const bool checkpoint = slot >= pqregtest::CHECKPOINT_BASE &&
+                            slot < pqregtest::CHECKPOINT_BASE+pqregtest::CHECKPOINT_TOTAL;
+    const int size = checkpoint ? int(pqregtest::CHECKPOINT_BYTES) :
                      slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
                      index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
     if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
         (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
         (index && !pqregtest::MultiEnabled()) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot >= pqregtest::CHECKPOINT_BASE + pqregtest::CHECKPOINT_SLOTS ||
+        !IsCrypted() || vMasterKey.size() != 32 || slot >= pqregtest::SLOT_END ||
         (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";

@@ -331,17 +331,22 @@ older binary may lack current holds. These are local wallet policies.
 
 #### Address index and privacy
 
-The wallet stores two accounts in fixed banks of 16 authenticated pages.
-Each page holds the account number and 256 ordered recipient commitments.
-Slots 258–273 retain the previous layout. Slots 274–289 bind the second
-bank to different encryption keys. The database keys reveal bank occupancy
-but omit account numbers and address lookup tokens. A full synchronous
-discovery or preview populates the first bank, then the second. A third
-account replaces the second bank. Clearing the index resets both banks.
-The legacy record at slot 257 is authenticated before replacement in a
-single database transaction. A partial bank, a gap or mixed legacy and
-sharded records fail closed. A full load authenticates up to 32 pages.
-Only one account's history is cached in memory for synchronous calls.
+The wallet indexes up to eight accounts, each in 16 authenticated pages
+with 256 ordered recipient commitments per page. Synchronous discovery
+and preview fill banks in order. The first account stays pinned. On
+overflow, replace banks 1 through 7 in rotation. Commit the replacement
+and the next bank number atomically. Reads do not advance the cursor.
+Database keys and the cursor reveal occupancy and replacement activity,
+but omit account numbers and address lookup tokens. Only one synchronous
+account history stays in memory. Background jobs never populate banks.
+
+Slots 258–289 keep the first two banks compatible with previous wallets.
+The six extra banks use 294–389. Slots 290–293 are reserved for progress.
+The old single record at slot 257 is authenticated before replacement.
+Incomplete banks, gaps and mixed legacy and sharded records fail closed.
+A cold full load authenticates up to 128 pages. A scoped load decrypts
+at most one page per bank. A new backup may contain records an older
+binary does not understand. Use a matching version for recovery.
 
 `index_source` reports `derived`, `wallet` or `memory`. Manual lock and
 timer lock drop the shared in-memory index and its matching transactions.
@@ -352,7 +357,7 @@ the index against the HD root and scans the active chain again. Warm queries
 discard disconnected blocks by hash and read only new blocks. `blocks_read`
 counts these reads. UTXOs, holds, coin locks and pending spends are always
 refreshed. A damaged index fails closed. On an unlocked test wallet,
-`cleardualindex` atomically discards both banks and both saved scans
+`cleardualindex` atomically discards all banks, the cursor and all saved scans
 without releasing funds, changing the HD root or clearing reservations. The next discovery
 derives a fresh index.
 
@@ -388,7 +393,7 @@ derives a fresh index.
   Lock, index clearing and shutdown discard active handles and results.
   Shutdown wakes and joins paused workers before Core releases the wallet.
 
-#### Optional encrypted checkpoints
+#### Manual encrypted checkpoints
 
 1. At `paused`, call `savedualscan scan_id slot` on the unlocked wallet.
    Slot 0 or 1 is explicitly overwritten in a synchronous transaction.
@@ -400,11 +405,30 @@ derives a fresh index.
    result reports the accepted prefix as `restored_height`. A shorter chain
    or different anchor restarts at zero. A later reorg can rewind further.
 3. `discarddualcheckpoint slot` removes one saved record. Lock, cancellation
-   and completion leave saved records intact. Index clearing removes both.
-   Deletion cannot erase old backups or database logs. Use a matching
-   binary because older versions do not know the second bank or saved slots.
+   and completion leave saved records intact. Index clearing removes them.
 
-Each fixed-size encrypted record in internal slot 290 or 291 uses the
+#### Opt-in automatic checkpoints
+
+* `startdualautoscan accounts blocks_per_slice shard_or_null` runs continuously
+  without waiting for resume calls. Supply one or two distinct accounts
+  and a slice of 16–4,096 blocks. The minimum bounds synchronous writes.
+  A successful nonempty slice replaces the automatic slot matching the
+  account's position (0 or 1). The final verified snapshot is saved even
+  for a short suffix. An empty chain has no progress to save. Use
+  `getdualscan` to retrieve the completed snapshot, `auto_slot` and
+  `checkpoint_writes`. Treat a failed job as incomplete.
+* `restoredualautoscan slot` starts a fresh automatic job after unlock.
+  It reuses that same automatic slot. Check the returned account, shard
+  and tip before using results. Jobs save independently. An interrupted
+  batch can leave slots at different heights or from different runs.
+* `discarddualautoscan slot` removes the automatic record. Cancel any
+  active writer first. Cancellation and lock leave the last committed
+  prefix available. A later save can overwrite it. Manual and automatic
+  slots have independent encryption keys. Neither ordinary batch scans nor
+  manual saves write automatic records.
+
+Deletion cannot erase old backups or database logs.
+Each fixed-size encrypted record in internal slots 290–293 uses the
 wallet's existing slot-bound AES-GCM wrapper. It stores account, scope,
 slice length, completed height, first derived recipient commitment, block
 hash at that height, and one 32-bit word per possible block containing

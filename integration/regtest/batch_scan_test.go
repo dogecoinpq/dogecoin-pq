@@ -9,6 +9,8 @@ import (
 )
 
 type scanPage struct {
+	AutoSlot  *int `json:"auto_slot"`
+	Writes    int  `json:"checkpoint_writes"`
 	State     string
 	Restored  *int `json:"restored_height"`
 	Account   int
@@ -152,6 +154,22 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	expectWalletError(t, w, -8, restore, 2)
 	expectWalletError(t, w, -4, restore, 0)
 	discover(t, w, 8, 10*testCoin, 10*testCoin)
+	const auto, loadAuto, eraseAuto = "startdualautoscan", "restoredualautoscan", "discarddualautoscan"
+	expectWalletError(t, w, -4, loadAuto, 0)
+	expectWalletError(t, w, -8, auto, []int{7, 8}, 15, 1)
+	expectWalletError(t, w, -8, loadAuto, 2)
+	var jobs []string
+	w.must(t, auto, &jobs, []int{7, 8}, 16, 1)
+	if len(jobs) != 2 {
+		t.Fatal("expected two automatic scans")
+	}
+	for slot, id := range jobs {
+		p := waitScan(t, w, id, "complete")
+		if p.Writes != 4 || p.AutoSlot == nil || *p.AutoSlot != slot || p.Account != 7+slot || p.Reads != 64 || p.Tip != history[63] {
+			t.Fatal("wrong automatic checkpoint schedule")
+		}
+	}
+	expectWalletError(t, w, -4, restore, 0)
 	var ids []string
 	w.must(t, "startdualbatch", &ids, []int{7, 8}, 62, 1)
 	for slot, id := range ids {
@@ -182,8 +200,8 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 		rest[12] ^= 1
 		changed++
 	}
-	if changed < 2 {
-		t.Fatal("expected both sealed slots")
+	if changed < 4 {
+		t.Fatal("expected four sealed slots")
 	}
 	damaged := &node{backupDir: t.TempDir(), stopped: true}
 	if err := os.WriteFile(filepath.Join(damaged.backupDir, backupName), source, 0600); err != nil {
@@ -203,6 +221,8 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	case <-time.After(15 * time.Second):
 		t.Fatal("paused workers failed to exit")
 	}
+	expectWalletError(t, r, -13, loadAuto, 0)
+	expectWalletError(t, r, -13, eraseAuto, 0)
 	expectWalletError(t, r, -13, restore, 0)
 	expectWalletError(t, r, -13, discard, 0)
 	r.must(t, "walletpassphrase", nil, pass, 300)
@@ -225,6 +245,13 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 			t.Fatal("checkpoint failed to reconstruct live scoped balance")
 		}
 		expectWalletError(t, r, -8, save, id, i)
+		r.must(t, loadAuto, &id, i)
+		replayed := waitScan(t, r, id, "complete")
+		if replayed.Restored == nil || *replayed.Restored != 64 || replayed.AutoSlot == nil || *replayed.AutoSlot != i ||
+			replayed.Writes != 1 || replayed.Reads != 1 || replayed.Account != 7+i || replayed.Tip != history[63] ||
+			replayed.Available == nil || *replayed.Available != available || replayed.Confirmed == nil || *replayed.Confirmed != value {
+			t.Fatal("lost automatic slot or stale live balance")
+		}
 		if d := discover(t, r, 7+i, value, available); d.Source != "wallet" {
 			t.Fatal("account missing after restart")
 		}
@@ -232,6 +259,15 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	t.Log("both encrypted accounts restored at height 62, one match and two suffix blocks read per job, live coin lock honored")
 	r.must(t, "invalidateblock", nil, history[61])
 	var id string
+	r.must(t, loadAuto, &id, 0)
+	autoPage := waitScan(t, r, id, "complete")
+	if autoPage.Restored == nil || *autoPage.Restored != 0 || autoPage.Reads != 61 || autoPage.Writes != 4 ||
+		autoPage.Confirmed == nil || *autoPage.Confirmed != 0 {
+		t.Fatal("automatic checkpoint accepted stale branch")
+	}
+	r.must(t, eraseAuto, nil, 0)
+	expectWalletError(t, r, -4, loadAuto, 0)
+	t.Log("two automatic slots persisted every 16 blocks, restored across processes and rebuilt after disconnect")
 	r.must(t, restore, &id, 0)
 	p := waitScan(t, r, id, "complete")
 	if p.Restored == nil || *p.Restored != 0 || p.Tip != history[60] || p.Reads != 61 || p.Confirmed == nil || *p.Confirmed != 0 || len(p.Outputs) != 0 {
@@ -267,11 +303,53 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	expectWalletError(t, r, -4, restore, 0)
 	r.must(t, "cleardualindex", nil)
 	expectWalletError(t, r, -4, restore, 1)
+	expectWalletError(t, r, -4, loadAuto, 1)
 	opts.restore = damaged
 	broken := startNode(t, bin, opts)
 	broken.must(t, "walletpassphrase", nil, pass, 300)
 	for i := 0; i < 2; i++ {
 		expectWalletError(t, broken, -4, restore, i)
+		expectWalletError(t, broken, -4, loadAuto, i)
 	}
 	t.Log("disconnected checkpoint restarted at zero, explicit erase and index clear removed slots, both corrupted copies refused")
+}
+
+func TestExpandedAccountIndexes(t *testing.T) {
+	bin := os.Getenv("DOGECOIND_NATIVE_WALLET")
+	if bin == "" {
+		t.Skip("requires the wallet-enabled Regtest overlay")
+	}
+	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
+	w, pass := newSelectionWallet(t, bin, opts, false)
+	check := func(n *node, account int, want string) {
+		t.Helper()
+		if d := discover(t, n, account, 0, 0); d.Source != want {
+			t.Fatalf("account %d loaded from %s, want %s", account, d.Source, want)
+		}
+	}
+	for i := 1; i <= 8; i++ {
+		check(w, i, "derived")
+	}
+	opts.restore = w
+	restored := startNode(t, bin, opts)
+	restored.must(t, "walletpassphrase", nil, pass, 300)
+	for i := 1; i <= 8; i++ {
+		check(restored, i, "wallet")
+	}
+	// Account one stays pinned. Overflow evicts two, then three, including
+	// across another wallet restore. Reads must not move the write cursor.
+	check(restored, 9, "derived")
+	check(restored, 1, "wallet")
+	check(restored, 3, "wallet")
+	opts.restore = restored
+	again := startNode(t, bin, opts)
+	again.must(t, "walletpassphrase", nil, pass, 300)
+	check(again, 9, "wallet")
+	check(again, 2, "derived")
+	check(again, 1, "wallet")
+	check(again, 4, "wallet")
+	check(again, 3, "derived")
+	again.must(t, "cleardualindex", nil)
+	check(again, 1, "derived")
+	t.Log("eight authenticated account banks restored, overflow rotation survived restart, index clear reset the cursor")
 }
