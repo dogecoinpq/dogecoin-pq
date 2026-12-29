@@ -14,10 +14,12 @@ import (
 
 // Exercise the automatic planner with stock signing and independent receipts.
 // Use stripped block serialization for stock Core, including the coinbase.
-func TestDIP360Batches(t *testing.T)  { testDIP360Batches(t, false) }
-func TestDIP360Executor(t *testing.T) { testDIP360Batches(t, true) }
+func TestDIP360Batches(t *testing.T)  { testDIP360Batches(t, "manual") }
+func TestDIP360Executor(t *testing.T) { testDIP360Batches(t, "direct") }
 
-func testDIP360Batches(t *testing.T, automatic bool) {
+func TestDIP360BackgroundMigration(t *testing.T) { testDIP360Batches(t, "background") }
+
+func testDIP360Batches(t *testing.T, mode string) {
 	stock, bin := os.Getenv("DOGECOIND_WALLET"), os.Getenv("DOGECOIND_NATIVE_WALLET")
 	if stock == "" || bin == "" {
 		t.Skip("requires stock and native wallet-enabled nodes")
@@ -72,7 +74,7 @@ func testDIP360Batches(t *testing.T, automatic bool) {
 		t.Fatal("expected three mature coins", len(inv.Unspent))
 	}
 	groups := 2
-	if automatic {
+	if mode == "direct" {
 		inv.BatchSize = 1
 		groups = 3
 	}
@@ -128,7 +130,11 @@ func testDIP360Batches(t *testing.T, automatic bool) {
 		}
 	}
 	save(true)
-	if automatic {
+	if mode == "background" {
+		exerciseJob(t, n, legacy, r, key, pass, from, len(blocks), historical)
+		return
+	}
+	if mode == "direct" {
 		exerciseDriver(t, n, legacy, r, key, pass, origin, fresh, len(blocks), historical)
 		return
 	}
