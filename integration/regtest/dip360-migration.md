@@ -32,3 +32,32 @@ The Linux runner supplies the pinned historical binary. The legacy wallet
 signs a second transaction spending its retained output without broadcasting
 it. A restored native wallet spends the migrated output and Go independently
 verifies that witness. Stock Core receives only stripped blocks via RPC.
+
+## Sequential batches and private recovery
+
+For an explicitly selected inventory, PlanDIP360Regtest sorts outpoints
+and partitions up to 256 inputs into at most 32 groups of 1–8. Each needs a
+distinct verified recipient and fresh wallet-owned legacy change address.
+Review the original tip, all recipients, change and per-group fees together.
+Unlike a single transfer, the initial tip identifies the reviewed inventory.
+Check that it remains on the active branch as the chain advances.
+
+Use StartDIP360Regtest to initialize observations. Append the unsigned
+checkpoint with JournalDIP360Regtest, a separate random 32-byte key, and
+two private 0700 directories for records and independent receipts. Keep
+the plan ID, key and receipts outside the journal's rollback domain. Use
+Head "empty" once and "anchored" thereafter. The AES-GCM records have a
+distinct domain and bind the plan, sequence and previous digest. Use
+ResumeDIP360Regtest in memory. Never log checkpoints or signed bytes.
+
+Refresh all observations from a trusted node before each action. Pass the
+exact remaining selected rows to NextDIP360Regtest. Sign only the returned
+group in the legacy wallet. Append and authenticate its signed bytes and
+txid before relay. Recheck node state and record confirmation before
+advancing. Never replace a recorded signature. Stop for missing inputs,
+a disconnected payment, conflicting views or incomplete receipts. Reconcile
+independently after an interrupted append or relay. There is no automatic
+rebroadcast. A copied or rolled-back pair of stores, a dishonest node or a
+concurrent spend cannot be detected by the journal alone. Back up both
+wallets separately. The [node test](dip360_batches_test.go) exercises a
+two-group cycle, reopening the encrypted log at every step.
