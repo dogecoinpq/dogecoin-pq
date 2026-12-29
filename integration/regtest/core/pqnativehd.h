@@ -3,6 +3,7 @@
 #define DOGECOIN_PQ_NATIVE_HD_H
 
 #include <functional>
+#include <future>
 #include <tuple>
 #include <thread>
 #include <mutex>
@@ -620,6 +621,31 @@ static void ScanChain(History& history, size_t& reads, size_t& restored, size_t&
     }
 }
 
+// Only authenticated public programs and immutable history are visible to
+// the matchers. Wallet keys, DB cursors, gap decisions and coin access
+// stay on the coordinator. Pointers remain valid until this scan ends.
+struct PageMatches
+{
+    CKeyingMaterial page;
+    using Hits = std::vector<const std::vector<COutPoint>*>;
+    Hits hits;
+
+    CScript Program(uint32_t slot, unsigned char opcode) const
+    {
+        const auto first = page.begin()+32+32*slot;
+        return CScript() << opcodetype(opcode) << Bytes(first, first+32);
+    }
+    Hits Match(const History& history, unsigned char opcode) const
+    {
+        Hits result(2*RANGE, nullptr);
+        for (uint32_t i = 0; i < result.size(); ++i) {
+            const auto it = history.find(Program(i, opcode));
+            if (it != history.end()) result[i] = &it->second;
+        }
+        return result;
+    }
+};
+
 struct View
 {
     std::map<CScript, HDPosition> paths;
@@ -670,18 +696,23 @@ struct View
 
     // The worker reuses one immutable history and reservation snapshot
     // across accounts while holding the same chain, wallet and pool locks.
-    View(const Account& account, const History& history, ChangeDB& db, const ChangeDB::Locks& held)
+    View(const Account& account, const History& history, ChangeDB& db,
+         const ChangeDB::Locks& held, const PageMatches& snapshot)
     {
-        Discover(account, history, db, held, uint256(), 0, 0);
+        AssertLockHeld(cs_main);
+        AssertLockHeld(mempool.cs);
+        Discover(account, history, db, held, uint256(), 0, 0, &snapshot);
     }
 
 private:
     void Discover(const Account& account, const History& history, ChangeDB& db,
                   const ChangeDB::Locks& held, const uint256& owner,
-                  uint32_t receiveFloor, uint32_t changeFloor)
+                  uint32_t receiveFloor, uint32_t changeFloor, const PageMatches* snapshot = nullptr)
     {
-        CKeyingMaterial page;
-        indexed = Dynamic() && db.LoadPage(account.Token("page", uint256()), page);
+        PageMatches local;
+        if (!snapshot && Dynamic()) db.LoadPage(account.Token("page", uint256()), local.page);
+        const auto& page = snapshot ? *snapshot : local;
+        indexed = !page.page.empty();
         for (uint32_t branch : {0U, 1U}) {
             // The original 16 explicit receiving addresses may already have
             // been handed out even if no transaction has reached this node.
@@ -690,22 +721,27 @@ private:
                 HDPosition path{branch, i};
                 CScript script;
                 if (indexed) {
-                    const auto first = page.begin()+32+32*(branch*RANGE+i);
-                    script << opcodetype(NativeOpcode()) << Bytes(first, first+32);
+                    script = page.Program(branch*RANGE+i, NativeOpcode());
                 } else {
                     script = NativeKey(account.Child(path)).Script();
                 }
                 WalletCheck(paths.emplace(script, path).second);
-                const auto found = history.find(script);
-                const bool used = found != history.end() || db.Used(account.Marker(script));
+                const std::vector<COutPoint>* points = nullptr;
+                if (!page.hits.empty()) {
+                    points = page.hits.at(branch*RANGE+i);
+                } else {
+                    const auto found = history.find(script);
+                    if (found != history.end()) points = &found->second;
+                }
+                const bool used = points || db.Used(account.Marker(script));
                 if (branch) {
                     change[i] = script;
                     seen[i] = used;
                 }
                 if (used) next[branch] = std::max(next[branch], i+1);
                 derived[branch] = i+1;
-                if (found != history.end())
-                    for (const auto& point : found->second) Collect(account, held, owner, script, path, point);
+                if (points)
+                    for (const auto& point : *points) Collect(account, held, owner, script, path, point);
             }
         }
         RequireCustody();
@@ -725,18 +761,20 @@ class NativeScan
     std::string state;
     size_t reads = 0, restored = 0, disconnected = 0, height = 0;
     bool batch = false;
+    size_t matchWidth = 0;
     std::vector<CAmount> confirmed;
 
     void ClearResult()
     {
         std::fill(confirmed.begin(), confirmed.end(), 0);
         confirmed.clear();
+        matchWidth = 0;
         tip.SetNull();
     }
 
     void Run(UniValue number)
     {
-        size_t disk = 0, reused = 0, removed = 0;
+        size_t disk = 0, reused = 0, removed = 0, width = 0;
         uint256 best;
         std::vector<CAmount> amounts;
         bool complete = false;
@@ -758,9 +796,29 @@ class NativeScan
                         size_t expired, plans, commits;
                         const auto held = db.Sweep(expired, plans, commits);
                         const size_t count = number.isArray() ? number.size() : 1;
+                        std::vector<PageMatches> pages(count);
+                        std::vector<size_t> ready;
                         for (size_t i = 0; i < count && !cancel.load(); ++i) {
                             Account account(number.isArray() ? number[i] : number);
-                            View view(account, history, db, held);
+                            if (Dynamic() && db.LoadPage(account.Token("page", uint256()), pages[i].page))
+                                ready.push_back(i);
+                        }
+                        // Groups of at most four. Futures are destroyed first
+                        // on every exception path and join before pages or
+                        // history can be released. Singletons use normal lookup.
+                        for (size_t base = 0; base+1 < ready.size() && !cancel.load(); base += 4) {
+                            const size_t n = std::min<size_t>(4, ready.size()-base);
+                            std::vector<std::future<PageMatches::Hits>> pending;
+                            for (size_t j = 0; j < n; ++j)
+                                pending.push_back(std::async(std::launch::async, &PageMatches::Match,
+                                    &pages[ready[base+j]], std::cref(history), NativeOpcode()));
+                            width = std::max(width, n);
+                            for (size_t j = 0; j < n; ++j)
+                                pages[ready[base+j]].hits = pending[j].get();
+                        }
+                        for (size_t i = 0; i < count && !cancel.load(); ++i) {
+                            Account account(number.isArray() ? number[i] : number);
+                            View view(account, history, db, held, pages[i]);
                             amounts.push_back(view.confirmed);
                         }
                         complete = amounts.size() == count;
@@ -782,6 +840,7 @@ class NativeScan
         state = cancel.load() ? "cancelled" : complete ? "complete" : "failed";
         if (state == "complete") {
             tip = best;
+            matchWidth = width;
             confirmed.swap(amounts);
         }
     }
@@ -839,6 +898,7 @@ public:
                 UniValue balances(UniValue::VARR);
                 for (const auto amount : confirmed) balances.push_back(int64_t(amount));
                 out.pushKV("balances_koinu", balances);
+                out.pushKV("match_width", int64_t(matchWidth));
             } else {
                 out.pushKV("confirmed_koinu", confirmed.at(0));
             }
@@ -1010,20 +1070,25 @@ static unsigned int VSize(size_t inputs, size_t outputs)
 
 struct Price
 {
-    CAmount cap, rate = 0;
-    bool automatic, fewest = false;
+    CAmount cap, rate = 0, extra = 0;
+    bool automatic, fewest = false, batch = false;
 
     explicit Price(const UniValue& arg) : automatic(arg.isObject())
     {
         if (automatic) {
-            if (arg.size() == 2) {
+            if (arg.size() == 2 || arg.size() == 3) {
                 const auto& mode = arg["selection"];
-                PlanCheck(mode.isStr() && mode.get_str() == "fewest_inputs", "Unknown selection policy");
+                batch = mode.isStr() && mode.get_str() == "private_batch";
+                PlanCheck(batch || (mode.isStr() && mode.get_str() == "fewest_inputs"), "Unknown selection policy");
                 fewest = true;
+                if (arg.size() == 3) {
+                    PlanCheck(batch, "Extra fee requires batch selection");
+                    extra = Amount(arg["max_extra_fee_koinu"]);
+                }
             } else PlanCheck(arg.size() == 1, "Expected max_fee_koinu");
             cap = Amount(arg["max_fee_koinu"]);
         } else cap = Amount(arg);
-        PlanCheck(cap <= maxTxFee, "Fee exceeds wallet limit");
+        PlanCheck(cap <= maxTxFee && extra <= cap, "Fee exceeds wallet limit");
     }
 
     void Quote()
@@ -1057,16 +1122,23 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t
         const CAmount remainder = sum-target;
         CAmount cost = price.Fee(current.size(), recipients);
         if (remainder != cost) {
-            if (!canChange) return false;
-            cost = price.Fee(current.size(), recipients+1);
-            if (remainder <= cost || remainder-cost < std::max(CWallet::discardThreshold, nDustLimit)) return false;
+            const CAmount withChange = price.Fee(current.size(), recipients+1);
+            // Explicit consent only. Never charge more than either cap
+            // or the cost of adding the otherwise uneconomic change output.
+            if (price.extra && remainder > cost && remainder-cost <= price.extra && remainder <= withChange) {
+                cost = remainder;
+            } else {
+                if (!canChange || remainder <= withChange ||
+                    remainder-withChange < std::max(CWallet::discardThreshold, nDustLimit)) return false;
+                cost = withChange;
+            }
         }
         if (cost > price.cap) return false;
         const CAmount left = remainder-cost;
-        const auto rank = [&](size_t count, CAmount excess) {
-            return std::make_tuple(!price.fewest && excess != 0, count, excess);
+        const auto rank = [&](size_t count, CAmount excess, CAmount paid) {
+            return std::make_tuple(!price.fewest && excess != 0, count, price.batch ? paid : 0, excess);
         };
-        if (best.empty() || rank(current.size(), left) < rank(best.size(), change)) {
+        if (best.empty() || rank(current.size(), left, cost) < rank(best.size(), change, fee)) {
             best = current;
             fee = cost;
             change = left;
@@ -1105,7 +1177,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
     PlanCheck(!timed || (ttl && ttl <= 144), "Expected 1 to 144 blocks");
     const auto& rows = r.params[1];
     Price price(r.params[2]);
-    PlanCheck(rows.isArray() && rows.size() && rows.size() <= 8, "Invalid payment or fee");
+    PlanCheck(rows.isArray() && rows.size() >= (price.batch ? 2U : 1U) && rows.size() <= 8, "Invalid payment or fee");
     CMutableTransaction tx;
     tx.nVersion = 2;
     CAmount target = 0;
@@ -1163,12 +1235,26 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         }
         std::vector<uint256> marks;
         std::string address;
+        int changePosition = -1;
         if (change) {
             const uint32_t i = changeIndex;
             PlanCheck(i < view.derived[1], "Native change window exhausted");
             if (view.indexed) WalletCheck(NativeKey(account.Child({1, i})).Script() == view.change[i]);
             address = Address(view.change[i]);
-            tx.vout.emplace_back(change, view.change[i]);
+            changePosition = int(tx.vout.size());
+            if (price.batch) {
+                // Account-scoped HMAC over a canonical draft. Retries of
+                // the same payment keep their slot without saving a nonce.
+                CDataStream draft(SER_NETWORK, PROTOCOL_VERSION);
+                draft << tx << CTxOut(change, view.change[i]);
+                static const unsigned char tag[] = "dogecoin-pq:regtest:dip360-position:v1";
+                uint256 digest;
+                CSHA256().Write(tag, sizeof(tag)).Write(
+                    reinterpret_cast<const unsigned char*>(draft.data()), draft.size()).Finalize(digest.begin());
+                const auto slot = account.Token("batch-position", digest, i);
+                changePosition = int(ReadBE32(slot.begin()) % (tx.vout.size()+1));
+            }
+            tx.vout.insert(tx.vout.begin()+changePosition, CTxOut(change, view.change[i]));
             // Persist the entire discovered prefix even if a subsequent
             // reorg removes every transaction that extended the window.
             for (uint32_t j = Dynamic() ? 0 : i; j <= i; ++j)
@@ -1179,7 +1265,8 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         data << tx;
         // Preserve all original plan IDs and bind opt-in consent even
         // when both policies happen to choose identical inputs.
-        if (price.fewest) data << uint8_t(1);
+        if (price.batch) data << uint8_t(2) << price.extra;
+        else if (price.fewest) data << uint8_t(1);
         static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-plan:v2";
         uint256 id;
         CSHA256().Write(domain, sizeof(domain)).Write(reinterpret_cast<const unsigned char*>(data.data()),
@@ -1199,7 +1286,13 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             out.pushKV("recipients", rows);
             out.pushKV("fee_koinu", fee);
             out.pushKV("vsize", int64_t(size));
-            out.pushKV("selection", std::string(price.fewest ? "fewest_inputs" : "exact_first"));
+            out.pushKV("selection", std::string(price.batch ? "private_batch" :
+                                                price.fewest ? "fewest_inputs" : "exact_first"));
+            if (price.batch) {
+                out.pushKV("change_position", int64_t(changePosition));
+                out.pushKV("extra_fee_koinu", fee-price.Fee(selected.size(), tx.vout.size()));
+                out.pushKV("max_extra_fee_koinu", price.extra);
+            }
             out.pushKV("signature_bytes", int64_t(2420*selected.size()));
             out.pushKV("witness_bytes", int64_t(WitnessBytes(selected.size())));
             out.pushKV("rate_koinu_per_kvb", price.rate);
