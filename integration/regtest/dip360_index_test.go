@@ -11,7 +11,9 @@ import (
 	"time"
 )
 
-func nativeIndexWallet(t *testing.T) (*node, string) {
+func nativeIndexWallet(t *testing.T) (*node, string) { return nativeSizedWallet(t, false) }
+
+func nativeSizedWallet(t *testing.T, large bool) (*node, string) {
 	t.Helper()
 	bin := os.Getenv("DOGECOIND_NATIVE_WALLET")
 	if bin == "" {
@@ -24,6 +26,7 @@ func nativeIndexWallet(t *testing.T) (*node, string) {
 	encryptedBackup(t, empty, pass)
 	cfg.restore = empty
 	cfg.dipDynamic = true
+	cfg.dipScale = large
 	n := startNode(t, bin, cfg)
 	expectWalletError(t, n, -13, "indexdip360hd", 7)
 	n.must(t, "walletpassphrase", nil, pass, 600)
@@ -93,7 +96,17 @@ func TestDIP360TimedReservation(t *testing.T) {
 	}
 	n.must(t, "reconsiderblock", nil, block)
 	mineBlocks(t, n, 3, 1)
-	state("expired")
+	// The inputs have been spent. Scanning another account must still
+	// retire their timed reservation without needing the original plan ID.
+	var sweep struct {
+		Expired int `json:"expired_plans"`
+		Read    int `json:"blocks_read"`
+	}
+	n.must(t, "getdip360hdbalance", &sweep, 9)
+	if sweep.Expired != 1 || sweep.Read != 4 {
+		t.Fatalf("spent hold cleanup %+v", sweep)
+	}
+	expectWalletError(t, n, -8, reconcile, 7, p.ID)
 	hdNativeBalance(t, n, 9, 8, 8)
 	// A balance scan should reap an expired available input even when
 	// the caller no longer has the old plan ID at hand.
@@ -108,10 +121,14 @@ func TestDIP360TimedReservation(t *testing.T) {
 }
 
 // Keep the load reproducible. Timings are observations, never CI thresholds.
-func TestDIP360IndexScale(t *testing.T) {
-	n, pass := nativeIndexWallet(t)
+func TestDIP360IndexScale(t *testing.T)      { testNativeScale(t, false, 10, 1000, 10*testCoin) }
+func TestDIP360HundredThousand(t *testing.T) { testNativeScale(t, true, 50, 2000, 2*testCoin) }
+
+func testNativeScale(t *testing.T, large bool, runs, batchSize int, value int64) {
+	n, pass := nativeSizedWallet(t, large)
 	const account = 7
-	const value = 10 * testCoin
+	maximum := runs * batchSize
+	height := 61 + runs
 	dest := hdNative(t, n, 3, 9, 0, 0)
 	var programs [][]byte
 	for i := 0; i < 16; i++ {
@@ -140,7 +157,7 @@ func TestDIP360IndexScale(t *testing.T) {
 			raw = le.AppendUint16(append(raw, 253), uint16(batch+1))
 		}
 		for i := 0; i < batch; i++ {
-			raw = append(append(le.AppendUint64(raw, value), 34), programs[i%len(programs)]...)
+			raw = append(append(le.AppendUint64(raw, uint64(value)), 34), programs[i%len(programs)]...)
 		}
 		left -= int64(batch)*value + testCoin
 		raw = append(append(le.AppendUint64(raw, uint64(left)), 25), change...)
@@ -149,26 +166,28 @@ func TestDIP360IndexScale(t *testing.T) {
 		vout = uint32(batch)
 		return mineBlocks(t, n, 1, 1)[0]
 	}
-	for i := 0; i < 10; i++ {
-		fund(1000)
+	for i := 0; i < runs; i++ {
+		fund(batchSize)
 	}
 	const balance = "getdip360hdbalance"
-	check := func(indexed bool) time.Duration {
+	check := func(indexed bool, reads, disconnected int) time.Duration {
 		t.Helper()
 		var b struct {
-			Indexed     bool
-			Derivations int
-			Confirmed   int64 `json:"confirmed_koinu"`
-			Available   int64 `json:"available_koinu"`
+			Blocks       int `json:"blocks_read"`
+			Disconnected int
+			Indexed      bool
+			Derivations  int
+			Confirmed    int64 `json:"confirmed_koinu"`
+			Available    int64 `json:"available_koinu"`
 		}
 		start := time.Now()
 		n.must(t, balance, &b, account)
-		if b.Indexed != indexed || (indexed && b.Derivations != 0) || (!indexed && b.Derivations != 48) || b.Confirmed != 10000*value || b.Available != b.Confirmed {
+		if b.Blocks != reads || b.Disconnected != disconnected || b.Indexed != indexed || (indexed && b.Derivations != 0) || (!indexed && b.Derivations != 48) || b.Confirmed != int64(maximum)*value || b.Available != b.Confirmed {
 			t.Fatalf("inconsistent scan %+v", b)
 		}
 		return time.Since(start)
 	}
-	rows := [][]any{{dest.Address, dest.ID, 79 * testCoin}}
+	rows := [][]any{{dest.Address, dest.ID, 8*value - testCoin}}
 	quote := func() string {
 		var p nativePlan
 		n.must(t, "plandip360payment", &p, account, rows, testCoin)
@@ -177,7 +196,7 @@ func TestDIP360IndexScale(t *testing.T) {
 		}
 		return p.ID
 	}
-	cold := check(false)
+	cold := check(false, height, 0)
 	plan := quote()
 	start := time.Now()
 	var entries int
@@ -188,7 +207,7 @@ func TestDIP360IndexScale(t *testing.T) {
 	}
 	var warm time.Duration
 	for i := 0; i < 3; i++ {
-		warm += check(true)
+		warm += check(true, 0, 0)
 	}
 	start = time.Now()
 	if quote() != plan {
@@ -200,9 +219,9 @@ func TestDIP360IndexScale(t *testing.T) {
 	if other.Indexed {
 		t.Fatal("cross-account page")
 	}
-	n = restartWallet(t, n, 71, false)
+	n = restartWallet(t, n, height, false)
 	n.must(t, "walletpassphrase", nil, pass, 600)
-	check(true)
+	check(true, height, 0)
 	if quote() != plan {
 		t.Fatal("restart changed preview")
 	}
@@ -210,10 +229,10 @@ func TestDIP360IndexScale(t *testing.T) {
 	expectWalletError(t, n, -4, balance, account)
 	expectWalletError(t, n, -4, "plandip360payment", account, rows, testCoin)
 	n.must(t, "invalidateblock", nil, block)
-	check(true)
+	check(true, 0, 1)
 	n.must(t, "cleardip360index", nil, account)
-	check(false)
-	t.Logf("DIP360 index 10000 UTXOs: cold %s, build %s, warm mean %s (3 runs), 8-input preview %s, 48 to 0 derivations, 10001 refused and rollback restored", cold, build, warm/3, preview)
+	check(false, 0, 0)
+	t.Logf("DIP360 index %d UTXOs: cold %s, build %s, warm mean %s (3 runs), 8-input preview %s, 48 to 0 derivations, %d refused and rollback restored, %d initial block reads and zero warm reads", maximum, cold, build, warm/3, preview, maximum+1, height)
 }
 
 func TestDIP360IndexRecovery(t *testing.T) {

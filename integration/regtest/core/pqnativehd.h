@@ -10,6 +10,7 @@ namespace nativehd {
 constexpr uint32_t WINDOW = 16;
 constexpr uint32_t RANGE = 128;
 static bool Dynamic() { return GetBoolArg("-pqdip360dynamic", false); }
+static bool Large() { return Dynamic() && GetBoolArg("-pqdip360scale", false); }
 static uint32_t Limit() { return Dynamic() ? RANGE : WINDOW; }
 static const std::string ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -216,12 +217,11 @@ public:
     bool Reserved(const uint256& owner) { return Present(PlanKey(owner)); }
     // Anchor loss suspends automatic release even on a longer replacement
     // branch. Rotate every input epoch atomically at observed expiration.
-    std::string Reconcile(const uint256& owner, const uint256* token = nullptr)
+    std::string Reconcile(const uint256& owner)
     {
         AssertLockHeld(cs_main);
         Holds holds;
         WalletCheck(Read(PlanKey(owner), holds));
-        if (token) WalletCheck(std::find(holds.tokens.begin(), holds.tokens.end(), *token) != holds.tokens.end());
         if (!holds.ttl) return "indefinite";
         const auto* block = chainActive[holds.height];
         if (!block || block->GetBlockHash() != holds.anchor) return "reorg_review";
@@ -229,14 +229,67 @@ public:
         Release(owner);
         return "expired";
     }
-    bool Unavailable(const uint256& token, const uint256& owner)
+    // Check both sides before releasing anything. A spent or pending
+    // input no longer appears in a spendable-coin scan, so enumerate the
+    // wallet's native records independently of the currently viewed account.
+    using Locks = std::map<uint256, uint256>;
+    static constexpr size_t MAX_PLANS = 4096;
+    template <typename Visit>
+    void Scan(const std::string& name, Visit visit)
     {
-        if (!Present(LockKey(token))) return false;
-        uint256 stored;
-        WalletCheck(Read(LockKey(token), stored) && !stored.IsNull());
-        const auto state = Reconcile(stored, &token);
-        return state != "expired" && (state == "reorg_review" || owner.IsNull() ||
-               CRYPTO_memcmp(owner.begin(), stored.begin(), 32) != 0);
+        CDataStream prefix(SER_DISK, CLIENT_VERSION);
+        prefix << name;
+        CDataStream key(prefix), value(SER_DISK, CLIENT_VERSION);
+        auto close = [](Dbc* c) { c->close(); };
+        std::unique_ptr<Dbc, decltype(close)> cursor(GetCursor(), close);
+        WalletCheck(bool(cursor));
+        bool seek = true;
+        for (;;) {
+            int rc = ReadAtCursor(cursor.get(), key, value, seek);
+            if (rc == DB_NOTFOUND) return;
+            WalletCheck(rc == 0);
+            if (key.size() < prefix.size() ||
+                !std::equal(prefix.begin(), prefix.end(), key.begin())) return;
+            WalletCheck(key.size() == prefix.size()+32);
+            key.ignore(prefix.size());
+            uint256 id;
+            key >> id;
+            WalletCheck(!id.IsNull());
+            visit(id, value);
+            seek = false;
+        }
+    }
+    Locks Sweep(size_t& expired, size_t& remaining)
+    {
+        AssertLockHeld(cs_main);
+        AssertLockHeld(pwalletMain->cs_wallet);
+        Locks held;
+        std::vector<uint256> due;
+        size_t plans = 0, links = 0;
+        Scan("dpqintent1", [&](const uint256& owner, CDataStream& value) {
+            WalletCheck(++plans <= MAX_PLANS && value.size() >= 33 && value.size() <= 1+8*32+40);
+            Holds h;
+            value >> h;
+            for (const auto& id : h.tokens)
+                WalletCheck(!id.IsNull() && held.emplace(id, owner).second);
+            if (h.ttl && chainActive.Height() >= int(h.height+h.ttl) &&
+                chainActive[h.height]->GetBlockHash() == h.anchor) due.push_back(owner);
+        });
+        Scan("dpqhold1", [&](const uint256& id, CDataStream& value) {
+            WalletCheck(value.size() == 32);
+            uint256 owner;
+            value >> owner;
+            const auto i = held.find(id);
+            WalletCheck(value.empty() && i != held.end() &&
+                        CRYPTO_memcmp(owner.begin(), i->second.begin(), 32) == 0);
+            ++links;
+        });
+        WalletCheck(links == held.size());
+        // Close both cursors before beginning any synchronous write.
+        for (const auto& owner : due) Release(owner, &held);
+        expired = due.size();
+        remaining = plans-expired;
+        return held;
     }
     void Hold(const uint256& owner, const std::vector<uint256>& tokens, uint32_t ttl)
     {
@@ -254,7 +307,7 @@ public:
         WalletCheck(Write(PlanKey(owner), holds, false));
         Commit();
     }
-    void Release(const uint256& owner)
+    void Release(const uint256& owner, Locks* snapshot = nullptr)
     {
         Begin();
         PlanCheck(Reserved(owner), "Unknown native reservation");
@@ -262,6 +315,7 @@ public:
         WalletCheck(Read(PlanKey(owner), holds));
         for (const auto& token : holds.tokens) {
             WalletCheck(Present(LockKey(token)) && !HeldByOther(token, owner) && Erase(LockKey(token)));
+            if (snapshot) WalletCheck(snapshot->erase(token) == 1);
             // A cancelled preview cannot release or sign a later identical intent.
             uint256 epoch;
             GetStrongRandBytes(epoch.begin(), 32);
@@ -352,8 +406,71 @@ struct Coin
     COutPoint point;
     CTxOut prev;
     HDPosition path;
-    uint256 token;
 };
+
+// This index contains only public matches for the active native version.
+// Never retain account membership, availability, wallet keys or mempool data.
+// All reads and updates are serialized by cs_main.
+using History = std::map<CScript, std::vector<COutPoint>>;
+static void Observe(History& history, const CTransaction& tx, bool pending, size_t& total)
+{
+    for (unsigned i = 0; i < tx.vout.size(); ++i) {
+        const auto& script = tx.vout[i].scriptPubKey;
+        if (script.size() != 34 || script[0] != NativeOpcode() || script[1] != 32) continue;
+        WalletCheck(++total <= (Large() ? 200000U : 100000U));
+        auto& points = history[script];
+        if (!pending && !tx.IsCoinBase()) points.emplace_back(tx.GetHash(), i);
+    }
+}
+
+struct IndexedBlock
+{
+    uint256 hash;
+    uint64_t bytes;
+    size_t total;
+    History matches;
+};
+
+static void ScanChain(History& history, size_t& reads, size_t& disconnected)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(mempool.cs);
+    static std::vector<IndexedBlock> blocks;
+    WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
+    while (!blocks.empty() && (int(blocks.size()) > chainActive.Height() ||
+           blocks.back().hash != chainActive[int(blocks.size())]->GetBlockHash())) {
+        blocks.pop_back();
+        ++disconnected;
+    }
+    uint64_t bytes = blocks.empty() ? 0 : blocks.back().bytes;
+    size_t total = blocks.empty() ? 0 : blocks.back().total;
+    for (int h = int(blocks.size())+1; h <= chainActive.Height(); ++h) {
+        CBlock block;
+        WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
+        ++reads;
+        bytes += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
+        WalletCheck(bytes <= 64*1024*1024);
+        IndexedBlock entry{chainActive[h]->GetBlockHash(), bytes, 0, {}};
+        for (const auto& tx : block.vtx) Observe(entry.matches, *tx, false, total);
+        entry.total = total;
+        blocks.push_back(std::move(entry));
+    }
+    for (const auto& block : blocks) {
+        for (const auto& pair : block.matches) {
+            auto& list = history[pair.first];
+            list.insert(list.end(), pair.second.begin(), pair.second.end());
+        }
+    }
+    std::vector<uint256> pending;
+    mempool.queryHashes(pending);
+    for (const auto& id : pending) {
+        const auto tx = mempool.get(id);
+        WalletCheck(bool(tx));
+        bytes += ::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION);
+        WalletCheck(bytes <= 64*1024*1024);
+        Observe(history, *tx, true, total);
+    }
+}
 
 struct View
 {
@@ -365,21 +482,9 @@ struct View
     std::vector<Coin> coins;
     CAmount confirmed = 0, available = 0, reserved = 0;
 
-    // Remember spent and pending programs as well as live coins, so issuance
-    // never depends solely on the UTXO set. Read each active block once.
-    using History = std::map<CScript, std::vector<COutPoint>>;
-    static void Observe(History& history, const CTransaction& tx, bool pending, size_t& total)
-    {
-        for (unsigned i = 0; i < tx.vout.size(); ++i) {
-            const auto& script = tx.vout[i].scriptPubKey;
-            if (script.size() != 34 || script[0] != NativeOpcode() || script[1] != 32) continue;
-            WalletCheck(++total <= 100000);
-            auto& points = history[script];
-            if (!pending && !tx.IsCoinBase()) points.emplace_back(tx.GetHash(), i);
-        }
-    }
+    size_t blocksRead = 0, disconnected = 0, expired = 0, plans = 0;
 
-    void Collect(const Account& account, ChangeDB& db, const uint256& owner,
+    void Collect(const Account& account, const ChangeDB::Locks& held, const uint256& owner,
                  const CScript& script, HDPosition path, const COutPoint& point)
     {
         const CCoins* chain = pcoinsTip->AccessCoins(point.hash);
@@ -390,14 +495,17 @@ struct View
         confirmed += prev.nValue;
         if (mempool.mapNextTx.find(point) != mempool.mapNextTx.end() ||
             pwalletMain->IsLockedCoin(point.hash, point.n) || !prev.nValue) return;
-        const auto token = account.Token("input", point.hash, point.n);
-        if (db.Unavailable(token, owner)) {
-            reserved += prev.nValue;
-            return;
+        if (!held.empty()) {
+            const auto lock = held.find(account.Token("input", point.hash, point.n));
+            if (lock != held.end() && (owner.IsNull() ||
+                CRYPTO_memcmp(owner.begin(), lock->second.begin(), 32) != 0)) {
+                reserved += prev.nValue;
+                return;
+            }
         }
-        WalletCheck(coins.size() < MAX_HD_COINS);
+        WalletCheck(coins.size() < (Large() ? 100000 : MAX_HD_COINS));
         available += prev.nValue;
-        coins.push_back({point, prev, path, token});
+        coins.push_back({point, prev, path});
     }
 
     explicit View(const Account& account, const uint256& owner = uint256(),
@@ -406,28 +514,11 @@ struct View
         AssertLockHeld(cs_main);
         AssertLockHeld(mempool.cs);
         History history;
-        size_t total = 0;
-        WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
-        uint64_t bytes = 0;
-        for (int h = 1; h <= chainActive.Height(); ++h) {
-            CBlock block;
-            WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
-            bytes += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
-            WalletCheck(bytes <= 64*1024*1024);
-            for (const auto& tx : block.vtx) Observe(history, *tx, false, total);
-        }
-        std::vector<uint256> pending;
-        mempool.queryHashes(pending);
-        for (const auto& id : pending) {
-            const auto tx = mempool.get(id);
-            WalletCheck(bool(tx));
-            bytes += ::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION);
-            WalletCheck(bytes <= 64*1024*1024);
-            Observe(history, *tx, true, total);
-        }
+        ScanChain(history, blocksRead, disconnected);
         ChangeDB db;
         CKeyingMaterial page;
         indexed = Dynamic() && db.LoadPage(account.Token("page", uint256()), page);
+        const auto held = db.Sweep(expired, plans);
         for (uint32_t branch : {0U, 1U}) {
             // The original 16 explicit receiving addresses may already have
             // been handed out even if no transaction has reached this node.
@@ -451,7 +542,7 @@ struct View
                 if (used) next[branch] = std::max(next[branch], i+1);
                 derived[branch] = i+1;
                 if (found != history.end())
-                    for (const auto& point : found->second) Collect(account, db, owner, script, path, point);
+                    for (const auto& point : found->second) Collect(account, held, owner, script, path, point);
             }
         }
         RequireCustody();
@@ -533,6 +624,9 @@ static UniValue Balance(const JSONRPCRequest& r)
     out.pushKV("confirmed_koinu", view.confirmed);
     out.pushKV("available_koinu", view.available);
     out.pushKV("reserved_koinu", view.reserved);
+    out.pushKV("blocks_read", int64_t(view.blocksRead));
+    out.pushKV("disconnected", int64_t(view.disconnected));
+    out.pushKV("expired_plans", int64_t(view.expired));
     out.pushKV("indexed", view.indexed);
     out.pushKV("derivations", int64_t(view.indexed ? 0 : view.derived[0]+view.derived[1]));
     out.pushKV("receive_scanned", int64_t(view.derived[0]));
@@ -691,8 +785,8 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         UniValue inputs(UniValue::VARR);
         for (const auto& coin : selected) {
             tx.vin.emplace_back(coin.point);
-            tokens.push_back(coin.token);
-            data << coin.prev << coin.path.branch << coin.path.index << db.Epoch(coin.token);
+            tokens.push_back(account.Token("input", coin.point.hash, coin.point.n));
+            data << coin.prev << coin.path.branch << coin.path.index << db.Epoch(tokens.back());
             UniValue row(UniValue::VOBJ);
             row.pushKV("txid", coin.point.hash.GetHex());
             row.pushKV("vout", int64_t(coin.point.n));
@@ -723,6 +817,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
         if (hold || send) CheckID(r.params[3], id);
         if (hold) {
             RequireCustody();
+            PlanCheck(view.plans < ChangeDB::MAX_PLANS, "Native reservation limit reached");
             db.Hold(owner, tokens, ttl);
             return UniValue(true);
         }
