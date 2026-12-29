@@ -557,6 +557,43 @@ static std::vector<IndexedBlock>& BlockIndex()
     return blocks;
 }
 
+// Public scripts and confirmed outpoints only. The block index owns
+// invalidation, including a disconnect followed by a failed disk read.
+struct PublicPrefix
+{
+    History entries;
+    size_t height = 0;
+
+    void Clear()
+    {
+        entries.clear();
+        height = 0;
+    }
+
+    void Extend(const std::vector<IndexedBlock>& blocks)
+    {
+        try {
+            for (; height < blocks.size(); ++height) {
+                for (const auto& pair : blocks[height].matches) {
+                    auto& list = entries[pair.first];
+                    list.insert(list.end(), pair.second.begin(), pair.second.end());
+                }
+            }
+        } catch (...) {
+            // A partially appended block must never be counted twice.
+            Clear();
+            throw;
+        }
+    }
+};
+
+static PublicPrefix& Prefix()
+{
+    AssertLockHeld(cs_main);
+    static PublicPrefix prefix;
+    return prefix;
+}
+
 // On disk, bytes and counts refer to this block only. In memory, totals
 // include the complete active prefix and are checked on every restoration.
 static bool SyncBlocks(size_t& reads, size_t& restored, size_t& disconnected, int limit)
@@ -567,6 +604,7 @@ static bool SyncBlocks(size_t& reads, size_t& restored, size_t& disconnected, in
     WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
     while (!blocks.empty() && (int(blocks.size()) > chainActive.Height() ||
            blocks.back().hash != chainActive[int(blocks.size())]->GetBlockHash())) {
+        if (Prefix().height >= blocks.size()) Prefix().Clear();
         blocks.pop_back();
         ++disconnected;
     }
@@ -597,19 +635,31 @@ static bool SyncBlocks(size_t& reads, size_t& restored, size_t& disconnected, in
     return end == chainActive.Height();
 }
 
-static void ScanChain(History& history, size_t& reads, size_t& restored, size_t& disconnected)
+// Keep mempool-only use of an address local to one locked snapshot.
+struct ScanHistory
+{
+    const History& confirmed = Prefix().entries;
+    History pending;
+    size_t reused = 0;
+
+    const std::vector<COutPoint>* Find(const CScript& script) const
+    {
+        const auto it = confirmed.find(script);
+        if (it != confirmed.end()) return &it->second;
+        const auto mem = pending.find(script);
+        return mem == pending.end() ? nullptr : &mem->second;
+    }
+};
+
+static void ScanChain(ScanHistory& history, size_t& reads, size_t& restored, size_t& disconnected)
 {
     AssertLockHeld(mempool.cs);
     WalletCheck(SyncBlocks(reads, restored, disconnected, 4096));
     const auto& blocks = BlockIndex();
     uint64_t bytes = blocks.empty() ? 0 : blocks.back().bytes;
     size_t total = blocks.empty() ? 0 : blocks.back().total;
-    for (const auto& block : blocks) {
-        for (const auto& pair : block.matches) {
-            auto& list = history[pair.first];
-            list.insert(list.end(), pair.second.begin(), pair.second.end());
-        }
-    }
+    history.reused = Prefix().height;
+    Prefix().Extend(blocks);
     std::vector<uint256> pending;
     mempool.queryHashes(pending);
     for (const auto& id : pending) {
@@ -617,7 +667,7 @@ static void ScanChain(History& history, size_t& reads, size_t& restored, size_t&
         WalletCheck(bool(tx));
         bytes += ::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION);
         WalletCheck(bytes <= 64*1024*1024);
-        Observe(history, *tx, true, total);
+        Observe(history.pending, *tx, true, total);
     }
 }
 
@@ -635,12 +685,11 @@ struct PageMatches
         const auto first = page.begin()+32+32*slot;
         return CScript() << opcodetype(opcode) << Bytes(first, first+32);
     }
-    Hits Match(const History& history, unsigned char opcode) const
+    Hits Match(const ScanHistory& history, unsigned char opcode) const
     {
         Hits result(2*RANGE, nullptr);
         for (uint32_t i = 0; i < result.size(); ++i) {
-            const auto it = history.find(Program(i, opcode));
-            if (it != history.end()) result[i] = &it->second;
+            result[i] = history.Find(Program(i, opcode));
         }
         return result;
     }
@@ -687,7 +736,7 @@ struct View
     {
         AssertLockHeld(cs_main);
         AssertLockHeld(mempool.cs);
-        History history;
+        ScanHistory history;
         ScanChain(history, blocksRead, restored, disconnected);
         ChangeDB db;
         const auto held = db.Sweep(expired, plans, commits);
@@ -696,7 +745,7 @@ struct View
 
     // The worker reuses one immutable history and reservation snapshot
     // across accounts while holding the same chain, wallet and pool locks.
-    View(const Account& account, const History& history, ChangeDB& db,
+    View(const Account& account, const ScanHistory& history, ChangeDB& db,
          const ChangeDB::Locks& held, const PageMatches& snapshot)
     {
         AssertLockHeld(cs_main);
@@ -705,7 +754,7 @@ struct View
     }
 
 private:
-    void Discover(const Account& account, const History& history, ChangeDB& db,
+    void Discover(const Account& account, const ScanHistory& history, ChangeDB& db,
                   const ChangeDB::Locks& held, const uint256& owner,
                   uint32_t receiveFloor, uint32_t changeFloor, const PageMatches* snapshot = nullptr)
     {
@@ -730,8 +779,7 @@ private:
                 if (!page.hits.empty()) {
                     points = page.hits.at(branch*RANGE+i);
                 } else {
-                    const auto found = history.find(script);
-                    if (found != history.end()) points = &found->second;
+                    points = history.Find(script);
                 }
                 const bool used = points || db.Used(account.Marker(script));
                 if (branch) {
@@ -761,20 +809,20 @@ class NativeScan
     std::string state;
     size_t reads = 0, restored = 0, disconnected = 0, height = 0;
     bool batch = false;
-    size_t matchWidth = 0;
+    size_t matchWidth = 0, historyReused = 0;
     std::vector<CAmount> confirmed;
 
     void ClearResult()
     {
         std::fill(confirmed.begin(), confirmed.end(), 0);
         confirmed.clear();
-        matchWidth = 0;
+        matchWidth = historyReused = 0;
         tip.SetNull();
     }
 
     void Run(UniValue number)
     {
-        size_t disk = 0, reused = 0, removed = 0, width = 0;
+        size_t disk = 0, reused = 0, removed = 0, width = 0, prefix = 0;
         uint256 best;
         std::vector<CAmount> amounts;
         bool complete = false;
@@ -790,8 +838,9 @@ class NativeScan
                     WalletCheck(disk+reused <= 8192);
                     if (complete && !cancel.load()) {
                         LOCK(mempool.cs);
-                        History history;
+                        ScanHistory history;
                         ScanChain(history, disk, reused, removed);
+                        prefix = history.reused;
                         ChangeDB db;
                         size_t expired, plans, commits;
                         const auto held = db.Sweep(expired, plans, commits);
@@ -841,6 +890,7 @@ class NativeScan
         if (state == "complete") {
             tip = best;
             matchWidth = width;
+            historyReused = prefix;
             confirmed.swap(amounts);
         }
     }
@@ -899,6 +949,7 @@ public:
                 for (const auto amount : confirmed) balances.push_back(int64_t(amount));
                 out.pushKV("balances_koinu", balances);
                 out.pushKV("match_width", int64_t(matchWidth));
+                out.pushKV("history_reused", int64_t(historyReused));
             } else {
                 out.pushKV("confirmed_koinu", confirmed.at(0));
             }
@@ -956,6 +1007,7 @@ static UniValue ClearBlocks(const JSONRPCRequest& r)
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     RequireCustody();
     ScanWorker().Reset();
+    Prefix().Clear();
     BlockIndex().clear();
     ChainDB().Clear();
     return UniValue(true);
@@ -1071,14 +1123,15 @@ static unsigned int VSize(size_t inputs, size_t outputs)
 struct Price
 {
     CAmount cap, rate = 0, extra = 0;
-    bool automatic, fewest = false, batch = false;
+    bool automatic, fewest = false, batch = false, shuffle = false;
 
     explicit Price(const UniValue& arg) : automatic(arg.isObject())
     {
         if (automatic) {
             if (arg.size() == 2 || arg.size() == 3) {
                 const auto& mode = arg["selection"];
-                batch = mode.isStr() && mode.get_str() == "private_batch";
+                shuffle = mode.isStr() && mode.get_str() == "shuffled_batch";
+                batch = shuffle || (mode.isStr() && mode.get_str() == "private_batch");
                 PlanCheck(batch || (mode.isStr() && mode.get_str() == "fewest_inputs"), "Unknown selection policy");
                 fewest = true;
                 if (arg.size() == 3) {
@@ -1242,7 +1295,7 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             if (view.indexed) WalletCheck(NativeKey(account.Child({1, i})).Script() == view.change[i]);
             address = Address(view.change[i]);
             changePosition = int(tx.vout.size());
-            if (price.batch) {
+            if (price.batch && !price.shuffle) {
                 // Account-scoped HMAC over a canonical draft. Retries of
                 // the same payment keep their slot without saving a nonce.
                 CDataStream draft(SER_NETWORK, PROTOCOL_VERSION);
@@ -1260,12 +1313,36 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             for (uint32_t j = Dynamic() ? 0 : i; j <= i; ++j)
                 marks.push_back(account.Marker(view.change[j]));
         }
+        UniValue positions(UniValue::VARR);
+        if (price.shuffle) {
+            // Bind the ordered draft even if two permutations produce the
+            // same transaction. Include change (if any) in the same draw.
+            CDataStream draft(SER_NETWORK, PROTOCOL_VERSION);
+            draft << tx << uint32_t(rows.size());
+            static const unsigned char tag[] = "dogecoin-pq:regtest:dip360-shuffle:v1";
+            uint256 digest;
+            CSHA256().Write(tag, sizeof(tag)).Write(
+                reinterpret_cast<const unsigned char*>(draft.data()), draft.size()).Finalize(digest.begin());
+            data << digest;
+            std::vector<std::pair<uint256, uint32_t>> order;
+            for (uint32_t i = 0; i < tx.vout.size(); ++i)
+                order.emplace_back(account.Token("output-order", digest, i), i);
+            std::sort(order.begin(), order.end());
+            const auto original = tx.vout;
+            std::vector<size_t> slots(order.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                tx.vout[i] = original[order[i].second];
+                slots[order[i].second] = i;
+            }
+            for (size_t i = 0; i < rows.size(); ++i) positions.push_back(int64_t(slots[i]));
+            if (change) changePosition = int(slots.back());
+        }
         const auto size = VSize(selected.size(), tx.vout.size());
         if (price.automatic) WalletCheck(fee >= CWallet::GetRequiredFee(tx, size) && fee <= price.cap);
         data << tx;
         // Preserve all original plan IDs and bind opt-in consent even
         // when both policies happen to choose identical inputs.
-        if (price.batch) data << uint8_t(2) << price.extra;
+        if (price.batch) data << uint8_t(price.shuffle ? 3 : 2) << price.extra;
         else if (price.fewest) data << uint8_t(1);
         static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-plan:v2";
         uint256 id;
@@ -1286,9 +1363,10 @@ static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
             out.pushKV("recipients", rows);
             out.pushKV("fee_koinu", fee);
             out.pushKV("vsize", int64_t(size));
-            out.pushKV("selection", std::string(price.batch ? "private_batch" :
+            out.pushKV("selection", std::string(price.shuffle ? "shuffled_batch" : price.batch ? "private_batch" :
                                                 price.fewest ? "fewest_inputs" : "exact_first"));
             if (price.batch) {
+                if (price.shuffle) out.pushKV("recipient_positions", positions);
                 out.pushKV("change_position", int64_t(changePosition));
                 out.pushKV("extra_fee_koinu", fee-price.Fee(selected.size(), tx.vout.size()));
                 out.pushKV("max_extra_fee_koinu", price.extra);

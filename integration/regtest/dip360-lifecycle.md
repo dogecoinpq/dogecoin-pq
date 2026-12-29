@@ -103,6 +103,23 @@ a preview. The [signed batch test](dip360_private_test.go) compares three
 single payments to a combined payment with the same recipient amounts,
 using independent equal-value inputs on a disposable chain.
 
+### Optional shuffled outputs
+
+Use `selection: "shuffled_batch"` in the same automatic fee object to
+permute recipients and any change together. It has the same limits as
+`private_batch`. The wallet sorts account-keyed HMAC tags for each slot of
+the ordered draft. Retries keep the same permutation, which can be the
+identity. The plan ID commits to the ordered request and the final wire
+transaction. Reordering the request requires a fresh preview even when
+the resulting transaction is identical.
+
+For this policy only, `recipient_positions[i]` is the zero-based output
+position of request row i. Check scripts, amounts, positions and the
+change slot before approving. Keep the mapping local. Shuffling reduces
+leakage of the request order. It cannot conceal amounts, common ownership,
+payment timing or the association between recipients. The [signed output
+test](dip360_shuffle_test.go) checks both change and a payment with an explicitly capped one-koinu surplus.
+
 ### Reserve and send
 
 1. Preview using `plandip360payment account recipients fee_koinu`.
@@ -188,7 +205,15 @@ RPC reports `blocks_read` and `disconnected` for that scan. By default, a restar
 rebuilds this public index. The encrypted address page remains on disk.
 No cached match establishes ownership, an unspent balance or a safe send.
 The wallet always rebuilds its mempool view and checks the current UTXO
-set and locks. A warm scan still processes the matches in memory.
+set and locks. A process-local map now appends confirmed public matches only for
+new blocks. No wallet membership or pending scripts enter this map. The
+matcher still checks the current address pages, output availability and
+gap rules on every pass. Completed account-array scans report
+`history_reused`, the number of already aggregated prefix blocks. This
+differs from disk reads and persisted block restores. A disconnect into
+the aggregated prefix, restart or explicit block clear resets the map.
+Rebuilding it uses verified blocks and can require zero disk reads.
+The extra map is bounded by the same history limits.
 
 Add `-pqdip360scale=1` alongside `-pqdip360dynamic=1` for the larger
 Regtest experiment. This raises the native spendable limit to 100,000
@@ -310,3 +335,24 @@ process. Restart and unlock it, reconnect A-B then B-C, and check common
 tips, all nine account balances and absence of the mined transaction from
 all three pools. Only peer links convey blocks. This measures local process
 and link recovery. It does not simulate power loss or independent machines.
+
+### Competing branches and rotating outages
+
+With the same isolated test configuration run
+
+```sh
+DOGEPQ_DIP360_SOAK=fork-smoke go test -race -count=1 -timeout=5m -v -run '^TestDIP360Soak$' ./integration/regtest
+DOGEPQ_DIP360_SOAK=forks go test -race -count=1 -timeout=42m -v -run '^TestDIP360Soak$' ./integration/regtest
+```
+
+The short run exercises three partitions. The 30-minute run repeats
+on the first payment and every 20 payments thereafter. B stays at the
+common ancestor while A and C mine different coinbases with the same
+admitted payment. One endpoint extends its block. The winning side
+alternates. After a clean restart fixes the durable height, force-exit a
+rotating test process, reopen it and index the short branch before
+reconnecting. Synchronize B to the winner and the other endpoint to B.
+Require the losing node to discard its old aggregate, disconnect exactly
+one block and agree on all balances with the other nodes. Block counts
+measure net chain growth. Scan counts include the extra short-branch scans.
+This exercises one host and the existing single-payment relay path.
