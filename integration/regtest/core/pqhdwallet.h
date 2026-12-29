@@ -162,7 +162,7 @@ static UniValue GetDualBalance(const JSONRPCRequest& request)
             if (prev.IsNull() || prev.scriptPubKey.size() != 68) continue;
             const auto match = scripts.find(ToByteVector(prev.scriptPubKey));
             if (match == scripts.end()) continue;
-            WalletCheck(rows.size() < 1024 && MoneyRange(prev.nValue) && prev.nValue <= MAX_MONEY-confirmed);
+            WalletCheck(rows.size() < MAX_HD_COINS && MoneyRange(prev.nValue) && prev.nValue <= MAX_MONEY-confirmed);
             if (!pruned) {
                 live = coins;
                 mempool.pruneSpent(id, live);

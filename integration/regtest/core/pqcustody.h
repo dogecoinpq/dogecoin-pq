@@ -11,6 +11,10 @@
 namespace pqregtest {
 constexpr uint32_t HD_ROOT = 256;
 constexpr uint32_t HD_INDEX = 257;
+constexpr uint32_t INDEX_SHARDS = 16;
+constexpr uint32_t SHARD_PATHS = 4096 / INDEX_SHARDS;
+constexpr size_t SHARD_BYTES = 4 + SHARD_PATHS * 32;
+constexpr size_t MAX_HD_COINS = 10000;
 constexpr size_t INDEX_BYTES = 4 + 4096 * 32;
 }
 
@@ -22,12 +26,13 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
                                       std::vector<unsigned char>& record) const
 {
     LOCK(cs_KeyStore);
-    const bool index = slot == pqregtest::HD_INDEX;
-    const int size = index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
+    const bool index = slot >= pqregtest::HD_INDEX;
+    const int size = slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
+                     index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);
     if (!pqregtest::DualEnabled() || !GetBoolArg("-pqwalletcustody", false) ||
         (slot >= pqregtest::HD_ROOT && !GetBoolArg("-pqhdwallet", false)) ||
         (index && !pqregtest::MultiEnabled()) ||
-        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_INDEX ||
+        !IsCrypted() || vMasterKey.size() != 32 || slot > pqregtest::HD_INDEX + pqregtest::INDEX_SHARDS ||
         (seal ? seed.size() != size_t(size) : (!seed.empty() || record.size() != size_t(size+28))))
         return false;
     static const unsigned char domain[] = "dogecoin-pq:regtest:wallet-slot:v1";
@@ -103,7 +108,7 @@ struct SealedSlot
     size_t size;
     Bytes record;
 
-    const char* Marker() const { return size == INDEX_BYTES+28 ? INDEX_MARKER : SLOT_MARKER; }
+    const char* Marker() const { return (size == INDEX_BYTES+28 || size == SHARD_BYTES+28) ? INDEX_MARKER : SLOT_MARKER; }
 
     template<typename Stream> void Serialize(Stream& stream) const
     {
