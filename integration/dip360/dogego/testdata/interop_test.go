@@ -1,5 +1,5 @@
 // Run as a named test file from the pinned DogeGo module. This test imports
-// its real wire package. Only the adapter below supplies the draft digest.
+// its real wire package. The adapter below is independent of the Regtest overlay.
 package interop
 
 import (
@@ -253,7 +253,7 @@ func TestDogeGoInterop(t *testing.T) {
 	if subtle.ConstantTimeCompare(a[:], b[:]) == 1 {
 		t.Fatal("witness mutation lost")
 	}
-	t.Logf("DogeGo wire: IDs, %d bytes, %d WU, %d vB, fee from supplied prevouts %d koinu; 2 legacy controls; CheckTransaction: bad-txns-witness-not-supported; adapter: 24+2 digests; no native PQ verification", size, weight, vsize, fee)
+	t.Logf("DogeGo wire: IDs, %d bytes, %d WU, %d vB, fee from supplied prevouts %d koinu; 2 legacy controls; CheckTransaction: bad-txns-witness-not-supported; adapter: 24+2 digests; stock path only", size, weight, vsize, fee)
 }
 
 func BenchmarkDogeGoRoundTrip(b *testing.B) {

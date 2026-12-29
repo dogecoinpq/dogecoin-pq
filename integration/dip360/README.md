@@ -3,8 +3,8 @@
 The [public transaction](../../vectors/dip360_interop.json) lets two
 implementations start with the same bytes, spent outputs and expected
 results. The fixture has synthetic outpoints and no private material.
-It cannot fund a payment. All checks run offline after fetching sources
-and dependencies.
+It cannot fund a payment. The fixture checks run offline after fetching sources and dependencies.
+The optional peer test uses a new, funded Regtest transaction on loopback.
 
 ## What can be compared
 
@@ -24,6 +24,43 @@ binds extra evidence to a legacy payment. No carrier tags or algorithm
 IDs are translated. The adapter supplies no signing or admission path.
 A future change in native support should prompt an explicit review of
 the pin and expected results.
+
+## DogeGo Regtest prototype
+
+The [experimental verifier](dogego/testdata/consensus/dip360_regtest.go)
+is copied into the temporary DogeGo consensus package and compiled with
+`dip360regtest`. It operates directly on DogeGo transaction and output
+types using the pinned module's CIRCL dependency. It does not import this
+repository's Go verifier or call the digest adapter. No stock admission
+function is changed. The original witness rejection remains a test.
+
+The supported subset is transaction version 2, native v3 programs,
+SIGHASH_ALL, ML-DSA-44 and ML-DSA-87, at most eight inputs and 28 units.
+It rejects other magic values, missing coins, mixed or stripped inputs,
+wrong commitments, amounts outside the money range and invalid signatures.
+A fresh base copy goes through the original duplicate, output and outpoint
+checks. Verification assumes a caller-provided unspent view. A magic value
+alone does not authenticate a chain. This is a transaction check, with no
+maturity, finality, block budget or fork choice logic.
+
+The [relay test](../regtest/dip360_dogego_test.go) starts the Core overlay
+and a separate [DogeGo test peer](dogego/testdata/peer_test.go). It funds
+two disposable outputs. The harness signs their spend and gives the peer
+only the signed bytes, local port and block anchors. The peer requires the
+matching witness and v3 service profile, downloads the funding block via
+P2P, checks its bytes against the RPC checksum, header ID and Merkle root,
+and builds its own coin view. After verification it advertises the txid
+and waits for Core to request the witness transaction. Core must accept
+the exact bytes in its mempool without RPC submission of the spend.
+
+After mining, a fresh peer fetches both blocks, checks linkage and verifies
+the included spend again. It independently recomputes the two-leaf witness
+root and the coinbase commitment. Changing either the reserved value or
+a signature must break that commitment. Core must show both new outputs
+and remove the spend from its pool. This exercises witness transport and transaction
+validation. The test peer has no persistent chain database, independent
+proof-of-work validation or production mempool. It is not a syncing full
+node. Neither a mainnet endpoint nor a pre-existing wallet is used.
 
 ## Fixture contract
 
@@ -56,7 +93,7 @@ scope. No mainnet, upstream registry or local transaction rules change.
 
 ## Reproduce
 
-From the repository root, use Go 1.25 or newer. The optional DogeGo
+From the repository root, use Go 1.25 or newer. The DogeGo
 check imports the pinned wire and consensus packages in a temporary
 module tree. It reads committed sources from the checkout and leaves
 both repositories unchanged. The first run may download dependencies
@@ -67,7 +104,7 @@ go test -count=1 -run 'TestCPPDigests|TestInteropTransaction' -bench=InteropVeri
 git clone --filter=blob:none --no-checkout https://github.com/DogeGo-org/dogego.git ../dogego
 git -C ../dogego sparse-checkout set --no-cone '/core/*' '!/core/extensions/' '!/core/ui/' '!/core/assets/'
 git -C ../dogego checkout --detach b254eba01df70de189f5686a8820f77e1150badf
-bash integration/dip360/dogego/check.sh ../dogego -cpu=1 -bench=RoundTrip
+bash integration/dip360/dogego/check.sh ../dogego -cpu=1 -bench='RoundTrip|DecodedVerify' -benchtime=1000x
 ```
 
 The [Linux runner](../regtest/core/run-linux.sh) builds the offline
@@ -81,14 +118,33 @@ make -C "$CORE_SRC" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/i
 "$CORE_SRC/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
 ```
 
+With the same Core build and DogeGo checkout, run the peer test and
+five paired benchmark rounds. Omit `DIP360_CORE_BENCH` for relay alone.
+The Linux runner accepts `DIP360_DOGEGO` pointing to the checkout to
+include these checks in a new build.
+
+```sh
+DOGECOIND_PQ="$CORE_SRC/dogecoind" DIP360_CORE_BENCH="$CORE_SRC/dip360-interop" \
+  bash integration/dip360/dogego/check.sh ../dogego --relay
+```
+
 ## Timing boundaries
+
+- CoreDecodedVerify and BenchmarkDogeGoDecodedVerify both start with
+  decoded transactions and prepared coin views. Both run context-free
+  checks, fee accounting, budget and commitment checks and two ML-DSA
+  verifications on the public fixture. Each round uses 1,000 timed
+  iterations on a single thread or Go logical processor, excluding P2P,
+  transaction decoding and disk I/O. Report the median and spread of
+  all five rounds. Go uses CGO disabled and normal compiler optimization.
+  Core uses OpenSSL. Toolchain differences preclude a speed ranking.
 
 - CoreRoundTrip and BenchmarkDogeGoRoundTrip decode, re-encode and
   compare full bytes. The Core path uses a mutable transaction.
 - CoreDecodedCheck checks an already decoded transaction and a prepared
   coin view. BenchmarkInteropVerify starts at wire bytes and includes
-  decoding, fee and budget checks. Both verify two signatures. There
-  is no DogeGo native verification time for a rejected envelope.
+  decoding, fee and budget checks. Both verify two signatures. Stock
+  DogeGo rejects the envelope before signature verification.
 - C++ reports nanoseconds per transaction over 1,000 iterations after
   warmup. Go uses the benchmark harness and reports allocations. Repeat
   on one host, record compiler settings and compare like operations.
