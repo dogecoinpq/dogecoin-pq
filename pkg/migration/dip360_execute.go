@@ -66,6 +66,16 @@ func refreshNative(c *NativeCheckpoint, live NativeLive) (bool, error) {
 		id   string
 		vout uint32
 	}
+	// A matching outpoint alone cannot establish the value and owner of
+	// a still-unspent input. Check these even at a confirmation barrier.
+	approved, err := nativeInputs(c.Inventory.Unspent)
+	if err != nil {
+		return false, ErrBatchReview
+	}
+	expected := make(map[point]Input, len(approved))
+	for _, in := range approved {
+		expected[point{in.TxID, in.Vout}] = in
+	}
 	set := make(map[point]bool)
 	if len(live.Unspent) > 0 {
 		rows, err := nativeInputs(live.Unspent)
@@ -73,7 +83,11 @@ func refreshNative(c *NativeCheckpoint, live NativeLive) (bool, error) {
 			return false, ErrBatchReview
 		}
 		for _, in := range rows {
-			set[point{in.TxID, in.Vout}] = true
+			p := point{in.TxID, in.Vout}
+			if expected[p] != in {
+				return false, ErrBatchReview
+			}
+			set[p] = true
 		}
 	}
 	changed := false
@@ -132,6 +146,80 @@ func observeNative(ctx context.Context, d NativeDriver, c *NativeCheckpoint) (Na
 	return live, ctx.Err()
 }
 
+// ReconcileDIP360Regtest updates authenticated observations without
+// requesting any signature or relay. It takes the same writer locks as
+// execution. Zero progress with nil error means an unsigned plan is ready
+// for separate review. Never treat an error as permission to resend.
+func ReconcileDIP360Regtest(ctx context.Context, r JournalRequest, key []byte,
+	observe func(context.Context, []string) (NativeLive, error)) (NativeProgress, error) {
+	if ctx == nil || observe == nil {
+		return NativeProgress{}, ErrNativeDriver
+	}
+	if err := ctx.Err(); err != nil {
+		return NativeProgress{}, err
+	}
+	release, err := claimNative(r)
+	if err != nil {
+		return NativeProgress{}, err
+	}
+	defer release()
+	pass, err := reconcileNative(ctx, r, key, NativeDriver{Observe: observe}, "")
+	if err != nil {
+		return NativeProgress{}, err
+	}
+	return pass.progress, nil
+}
+
+type nativePass struct {
+	checkpoint *NativeCheckpoint
+	status     *JournalStatus
+	live       NativeLive
+	progress   NativeProgress
+}
+
+// The caller owns both stores. Persist evidence of a lost confirmation
+// before stopping, so a later restart cannot silently forget the reorg.
+func reconcileNative(ctx context.Context, r JournalRequest, key []byte, d NativeDriver, parent string) (*nativePass, error) {
+	c, status, err := ResumeDIP360Regtest(r, key)
+	if err != nil {
+		return nil, err
+	}
+	if parent != "" && !sameID(parent, status.Head) {
+		return nil, ErrJournal
+	}
+	live, err := observeNative(ctx, d, c)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := refreshNative(c, live)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		status, err = appendNative(c, r, key, status.Head)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var progress NativeProgress
+	for _, row := range status.Report.Batches {
+		if row.LostConfirmation {
+			return nil, ErrBatchReview
+		}
+		switch row.State {
+		case "confirmed":
+			progress.Confirmed++
+		case "mempool":
+			progress.Waiting = true
+		case "untracked_review":
+		default:
+			return nil, ErrBatchReview
+		}
+	}
+	progress.Complete = status.Report.AllConfirmed
+	return &nativePass{c, status, live, progress}, nil
+}
+
 // ExecuteDIP360Regtest drives a reviewed, anchored journal up to the next
 // confirmation barrier. Invoke again on tip changes or restart. Only a newly
 // recorded signature from this invocation can reach Submit. A signed but
@@ -154,46 +242,15 @@ func executeNative(ctx context.Context, r JournalRequest, key []byte, d NativeDr
 		if err := ctx.Err(); err != nil {
 			return progress, err
 		}
-		c, status, err := ResumeDIP360Regtest(r, key)
+		pass, err := reconcileNative(ctx, r, key, d, "")
 		if err != nil {
-			return progress, err
+			return NativeProgress{}, err
 		}
-		live, err := observeNative(ctx, d, c)
-		if err != nil {
-			return progress, err
-		}
-		changed, err := refreshNative(c, live)
-		if err != nil {
-			return progress, err
-		}
-		if changed {
-			status, err = appendNative(c, r, key, status.Head)
-			if err != nil {
-				return progress, err
-			}
-		}
-		progress = NativeProgress{}
-		for _, row := range status.Report.Batches {
-			if row.LostConfirmation {
-				return progress, ErrBatchReview
-			}
-			switch row.State {
-			case "confirmed":
-				progress.Confirmed++
-			case "mempool":
-				progress.Waiting = true
-			case "untracked_review":
-			default:
-				return progress, ErrBatchReview
-			}
-		}
-		if status.Report.AllConfirmed {
-			progress.Complete = true
+		progress = pass.progress
+		if progress.Complete || progress.Waiting {
 			return progress, nil
 		}
-		if progress.Waiting {
-			return progress, nil
-		}
+		c, live, status := pass.checkpoint, pass.live, pass.status
 		i, raw, err := NextDIP360Regtest(*c, r.PlanID, live.Origin, live.Unspent)
 		if err != nil {
 			return progress, err
@@ -243,8 +300,28 @@ func executeNative(ctx context.Context, r JournalRequest, key []byte, d NativeDr
 			return progress, ErrSubmissionUnknown
 		}
 		sent, err := d.Submit(ctx, signed)
-		if err != nil || !sameID(sent, txid) {
+		if sent != "" && !sameID(sent, txid) {
 			return progress, ErrSubmissionUnknown
+		}
+		if err != nil || sent == "" {
+			// One observation, never another submission. Require the exact
+			// durable parent and positive evidence for this signed group.
+			if ctx.Err() != nil {
+				return progress, ErrSubmissionUnknown
+			}
+			observed, e := reconcileNative(ctx, r, key, d, saved.Head)
+			if e != nil {
+				return progress, ErrSubmissionUnknown
+			}
+			row := observed.status.Report.Batches[i]
+			if (row.State != "mempool" && row.State != "confirmed") || !sameID(observed.checkpoint.Observations[i].TxID, txid) {
+				return progress, ErrSubmissionUnknown
+			}
+			// Do not start another signature during exception handling. If
+			// already mined, advance the suffix on the next wake or poll.
+			result := observed.progress
+			result.Waiting = !result.Complete
+			return result, nil
 		}
 	}
 }

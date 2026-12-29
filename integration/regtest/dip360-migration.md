@@ -78,8 +78,32 @@ The driver verifies the signature and publishes the signed checkpoint
 against its expected parent. It rereads the journal and receipts, checks
 the tip and inputs again and only then submits. Call again on a tip change
 or restart. A confirmed prefix allows the next group to progress. Waiting
-indicates an observed mempool transaction. Complete is relative to the
-current chain. A lost confirmation stops automatic advancement.
+normally indicates an observed mempool transaction. Complete is relative
+to the current chain. A lost confirmation stops automatic advancement.
+
+### Reconcile a missing reply
+
+When Submit returns an empty ID or a transport error without a contradictory
+ID, a live executor makes at most one extra observation. It reopens the
+exact signed checkpoint and independent receipts under the same locks.
+It accepts only the expected transaction in the pool or confirmed on the
+active chain, with consistent input states across all groups. A wrong
+nonempty acknowledgement stops without an automatic lookup. Cancellation,
+an unknown signature, missing inputs, reorg or unavailable evidence cannot
+authorize another submission. Errors after submission return
+`ErrSubmissionUnknown`. Inspect both stores and node state.
+
+No new group is signed during this recovery pass. If the transaction was
+already mined and more groups remain, Waiting requests a fresh pass on
+the next poll or explicit notification. Notify a zero-poll job even if
+the tip has not advanced. A fully confirmed plan returns Complete.
+
+For observation without signing or submission use
+`ReconcileDIP360Regtest(ctx, request, key, observe)`. This operation
+takes both writer locks and may append authenticated changes, including
+loss of confirmation. It has no signing or broadcast callback. Repeating
+identical evidence does not grow the journal. Recheck the approved
+inventory and change ownership before starting or resuming execution.
 
 After a timeout, lost reply, cancellation or process exit, check the journal
 and node before doing anything else. A known transaction is reconciled
@@ -91,7 +115,8 @@ Stop at the existing 256-record or 128 MiB journal limits. Keep the approved
 plan and receipts independently protected against rollback.
 
 The [executor test](dip360_execute_test.go) exercises three groups, lost
-acknowledgement after admission, a disconnect and cancellation after signing.
+acknowledgement after admission, an incorrect acknowledgement, a disconnect,
+idempotent observation and cancellation after signing.
 
 ## Background execution
 
