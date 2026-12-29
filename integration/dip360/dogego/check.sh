@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Run isolated tests against a fixed, disposable source tree.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+pin=b254eba01df70de189f5686a8820f77e1150badf
+repo="${1:?pass the DogeGo checkout root}"
+[[ "$(git -C "$repo" rev-parse HEAD)" == "$pin" ]] || { echo "Unexpected DogeGo revision" >&2; exit 1; }
+shift
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+# Exclude untracked files, local module edits and bundled application assets.
+export GIT_INDEX_FILE="$work/index"
+git -C "$repo" -c core.sparseCheckout=false read-tree "$pin"
+git -C "$repo" ls-tree -r -z --name-only "$pin" -- core/{go.mod,go.sum,analytics,applog,chain,clock,consensus,mempool,pow,pqcrypto,primitives,secp256k1,store,third_party/go-falcon,version,wire} |
+  git -C "$repo" checkout-index -z --stdin --prefix="$work/"
+export DIP360_VECTORS="$(cd "$here/../../../vectors" && pwd)"
+cp "$here/testdata/consensus/dip360_regtest.go" "$work/core/consensus/"
+relay=false
+if [[ ${1:-} == --relay ]]; then
+  : "${DOGECOIND_PQ:?requires the Regtest overlay daemon}"
+  # The node package imports its UI even for a headless build. Select
+  # tracked dependencies from the pin, excluding extension distributions.
+  git -C "$repo" -c core.sparseCheckout=false ls-files -z -- \
+    core/{DIPs,autostart,blockstats,bloom,childproc,config,diskspace,docs,extensions,founder,httptls,ibdconvergence,launch,mempressure,mining,netfw,node,offlinegate,operational,p2p,pools,rpc,runner,signer,ui,wallet,walletmigration,zmqnotify} \
+    ':!core/extensions/catalog/*/dist/*' ':!core/node/*_test.go' |
+    git -C "$repo" checkout-index -z --stdin --prefix="$work/"
+  cp "$here/testdata/node/"dip360_*.go "$work/core/node/"
+  relay=true
+  shift
+fi
+unset GIT_INDEX_FILE
+(
+  export CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local
+  if [[ -n ${DIP360_GOMODCACHE:-} ]]; then export GOMODCACHE="$DIP360_GOMODCACHE"; fi
+  cd "$work/core"
+  tests=("$here/testdata/interop_test.go" "$here/testdata/native_test.go" "$here/testdata/peer_test.go")
+  go vet -mod=readonly -tags=dip360regtest "${tests[@]}"
+  go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
+  if "$relay"; then
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight; do
+      grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
+    done
+    go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
+    go test -mod=readonly -tags=dip360regtest -c -o "$work/peer" "${tests[@]}"
+  fi
+)
+if "$relay"; then
+  cd "$here/../../.."
+  if [[ -n ${DIP360_CORE_BENCH:-} ]]; then
+    for round in 1 2 3 4 5; do
+      echo "DIP360 matched round $round"
+      "$DIP360_CORE_BENCH" vectors/dip360_interop.json vectors/dip360_digest.json --bench | tee "$work/core.log"
+      "$work/peer" -test.run='^$' -test.cpu=1 -test.bench='^BenchmarkDogeGo(RoundTrip|DecodedVerify)$' -test.benchtime=1000x | tee "$work/go.log"
+      grep -Eq '^CoreDecodedVerify +1000 +[0-9]+ ns/op' "$work/core.log"
+      grep -Eq '^BenchmarkDogeGoDecodedVerify[[:space:]]+1000[[:space:]]+' "$work/go.log"
+    done
+  fi
+  DIP360_PEER="$work/peer" DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -count=1 -timeout=5m -v -run '^TestDIP360DogeGo(Relay|Chain)$' ./integration/regtest | tee "$work/relay.log"
+  grep -q '^--- PASS: TestDIP360DogeGoChain ' "$work/relay.log"
+  grep -q '^--- PASS: TestDIP360DogeGoRelay ' "$work/relay.log"
+fi

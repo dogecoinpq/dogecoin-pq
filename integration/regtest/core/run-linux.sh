@@ -48,6 +48,16 @@ if [[ ${1:-} == --deep-hour ]]; then
   grep -Fq 'DIP360 soak: nodes=3 duration=1h' "$work/soak.log"
   grep -q '^--- PASS: TestDIP360Soak ' "$work/soak.log"
 else
-  go test -race -count=1 -timeout=12m -v ./integration/regtest
+  fixture="$PWD/integration/dip360/core"
+  make -C "$work/src/src" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/interop.cpp" dip360-interop
+  if [[ -n ${DIP360_DOGEGO:-} ]]; then
+    DIP360_CORE_BENCH="$work/src/src/dip360-interop" bash integration/dip360/dogego/check.sh "$DIP360_DOGEGO" --relay
+  else
+    "$work/src/src/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
+  fi
+  go test -run '^TestInteropTransaction$' -cpu=1 -bench=InteropVerify -benchtime=1s -count=1 ./pkg/dip360
+  # One deadline covers the entire serial suite, including wallet recovery
+  # and node teardown. Keep the 25-minute CI job and per-RPC limits intact.
+  go test -race -count=1 -timeout=18m -v ./integration/regtest
   DOGEPQ_CPP_CHECKSIGPQ=1 go test -race -count=1 -v -run '^TestCppOpenSSLCheckSigPQ' ./pkg/checksigpq
 fi
