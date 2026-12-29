@@ -71,7 +71,11 @@ func TestDIP360Checkpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	if err = c.persist(dir); err != nil {
+	legacy, err := c.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(regStateFile, legacy, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(".dip360-state-interrupted", state, 0600); err != nil {
@@ -118,7 +122,7 @@ func TestDIP360Checkpoint(t *testing.T) {
 }
 
 func TestDIP360LongChainLimits(t *testing.T) {
-	if regSubsidy(149) != 500000*consensus.KoinuPerCoin || regSubsidy(150) != 250000*consensus.KoinuPerCoin {
+	if regSubsidy(149) != 500000*consensus.KoinuPerCoin || regSubsidy(150) != 250000*consensus.KoinuPerCoin || regSubsidy(899) != 15625*consensus.KoinuPerCoin || regSubsidy(900) != 10000*consensus.KoinuPerCoin {
 		t.Fatal("halving")
 	}
 	ids := make([][32]byte, regMaxHeight+1)

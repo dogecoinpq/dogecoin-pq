@@ -83,7 +83,7 @@ func regRestore(data []byte) (*regChain, error) {
 	tip, digest := p[:32], p[32:64]
 	le := binary.LittleEndian
 	height, count := le.Uint32(p[64:]), le.Uint32(p[68:])
-	if height > regMaxHeight || count > 32 {
+	if height > 256 || count > 32 {
 		return nil, errState
 	}
 	p = p[72:]
@@ -143,12 +143,8 @@ func regLoad() (*regChain, error) {
 
 // A failed write stops the session without acknowledging the mutation.
 // Only the final filename is authoritative, including after a hard kill.
-func (c *regChain) persist(dir *os.File) error {
-	data, err := c.snapshot()
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(".", ".dip360-state-*")
+func writeFloor(dir *os.File, data []byte) error {
+	f, err := os.CreateTemp(".", ".dip360-floor-*")
 	if err != nil {
 		return err
 	}
@@ -164,7 +160,7 @@ func (c *regChain) persist(dir *os.File) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(f.Name(), regStateFile); err != nil {
+	if err = os.Rename(f.Name(), regFloor); err != nil {
 		return err
 	}
 	return dir.Sync()
