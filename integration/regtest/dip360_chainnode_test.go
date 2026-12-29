@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/netip"
 	"os"
@@ -22,11 +23,11 @@ type chainCommand struct {
 	ID   string
 }
 type chainReply struct {
-	Height, Outputs, Detached, LastTxs int
-	Tip, Work, UTXO, Candidate         string
-	Pool                               []string
-	Received                           []byte
-	Error                              string
+	Height, Outputs, Detached, LastTxs, Downloaded int
+	Tip, Work, UTXO, Candidate                     string
+	Pool                                           []string
+	Received                                       []byte
+	Error                                          string
 }
 
 func chainDigestEqual(a, b string) bool {
@@ -41,7 +42,39 @@ func chainDigestEqual(a, b string) bool {
 
 // Core RPC is a postcondition oracle. Only a port, locally submitted spends
 // and mempool commands cross the controller pipe to the DogeGo node.
-func TestDIP360DogeGoChain(t *testing.T) {
+func TestDIP360DogeGoChain(t *testing.T)    { runDogeGoChain(t, 2) }
+func TestDIP360DogeGoRecovery(t *testing.T) { runDogeGoChain(t, 128) }
+
+func chainTxID(tx nativeTx) string {
+	h := hash256(tx.stripped)
+	slices.Reverse(h[:])
+	return hex.EncodeToString(h[:])
+}
+
+func chainChild(t *testing.T, coin nativeCoin, parent nativeTx, value uint64) nativeTx {
+	coin.point = [36]byte{}
+	h := hash256(parent.stripped)
+	copy(coin.point[:], h[:])
+	return nativeSpendValue(t, []nativeCoin{coin}, value, 1)
+}
+
+func chainPool(ids, want []string) bool {
+	a, b := slices.Clone(ids), slices.Clone(want)
+	slices.Sort(a)
+	slices.Sort(b)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !chainDigestEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func runDogeGoChain(t *testing.T, depth int) {
+	deep := depth > 100
 	path := os.Getenv("DIP360_CHAIN_NODE")
 	if path == "" {
 		t.Skip("requires DogeGo Regtest node")
@@ -56,28 +89,43 @@ func TestDIP360DogeGoChain(t *testing.T) {
 	transfer(t, a, b, history)
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path)
-	cmd.Dir = t.TempDir()
-	cmd.Env = []string{"GOMAXPROCS=2"}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
+	var cmd *exec.Cmd
+	var stdin io.WriteCloser
+	var send *json.Encoder
+	var recv *json.Decoder
+	launch := func() {
+		t.Helper()
+		child := exec.CommandContext(ctx, path)
+		child.Dir = dir
+		child.Env = []string{"GOMAXPROCS=2"}
+		in, err := child.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := child.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		child.Stderr = os.Stderr
+		if err = child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmd, stdin = child, in
+		send, recv = json.NewEncoder(in), json.NewDecoder(out)
 	}
-	cmd.Stderr = os.Stderr
-	if err = cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	launch()
 	defer func() {
-		stdin.Close()
-		if err := cmd.Wait(); err != nil {
-			t.Error("DogeGo node", err)
+		if cmd != nil {
+			stdin.Close()
+			if err := cmd.Wait(); err != nil {
+				t.Error("DogeGo node", err)
+			}
 		}
 	}()
-	send, recv := json.NewEncoder(stdin), json.NewDecoder(stdout)
 	ask := func(q chainCommand, want string) chainReply {
 		t.Helper()
 		if err := send.Encode(q); err != nil {
@@ -115,6 +163,29 @@ func TestDIP360DogeGoChain(t *testing.T) {
 			t.Fatalf("DogeGo/Core mismatch: heights %d/%d outputs %d/%d tip=%v UTXO=%v work %s/%s", r.Height, stat.Height, r.Outputs, stat.Txouts, chainDigestEqual(r.Tip, stat.BestBlock), chainDigestEqual(r.UTXO, stat.Hash), r.Work, chain.Chainwork)
 		}
 	}
+	restart := func(n *node, before chainReply) {
+		t.Helper()
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		stdin.Close()
+		if cmd.Wait() == nil {
+			t.Fatal("expected forced exit")
+		}
+		cmd = nil
+		launch()
+		restored := ask(chainCommand{Op: "status"}, "")
+		match(n, restored)
+		if !chainPool(restored.Pool, before.Pool) || restored.Downloaded != 0 {
+			t.Fatal("offline pool recovery")
+		}
+		synced := syncFrom(n)
+		match(n, synced)
+		if synced.Downloaded != 0 || !chainPool(synced.Pool, before.Pool) {
+			t.Fatal("redundant download")
+		}
+		t.Logf("offline recovery at %d, %d pool entries, no block redownload", restored.Height, len(restored.Pool))
+	}
 	submit := func(n *node, tx nativeTx) string {
 		t.Helper()
 		var id string
@@ -123,7 +194,7 @@ func TestDIP360DogeGoChain(t *testing.T) {
 	}
 	initial := syncFrom(a)
 	match(a, initial)
-	if initial.Height != 62 || initial.Detached != 0 || len(initial.Pool) != 0 {
+	if initial.Downloaded != 62 || initial.Height != 62 || initial.Detached != 0 || len(initial.Pool) != 0 {
 		t.Fatal("initial sync")
 	}
 	t.Log("DogeGo from genesis: 62 blocks, work, UTXO count and hash agree")
@@ -140,52 +211,90 @@ func TestDIP360DogeGoChain(t *testing.T) {
 			t.Fatal("polluted pool")
 		}
 	}
+	survivors := []nativeTx{second}
+	var invalidated []nativeTx
+	if deep {
+		child := chainChild(t, coins[1], second, 9*testCoin)
+		survivors = append(survivors, child, chainChild(t, coins[1], child, 8*testCoin))
+		invalidated = append(invalidated, chainChild(t, coins[0], first, 9*testCoin))
+		ask(chainCommand{Op: "admit", Raw: child.wire}, "missing, immature or nonfinal input")
+	}
 	firstID := submit(a, first)
 	got := ask(chainCommand{Op: "receive"}, "")
 	if !bytes.Equal(got.Received, first.wire) || len(got.Pool) != 1 || !chainDigestEqual(got.Pool[0], firstID) {
 		t.Fatal("Core to DogeGo")
 	}
 	ask(chainCommand{Op: "admit", Raw: conflict.wire}, "mempool conflict")
-	h := hash256(second.stripped)
-	slices.Reverse(h[:])
-	secondID := hex.EncodeToString(h[:])
-	if len(ask(chainCommand{Op: "admit", Raw: second.wire}, "").Pool) != 2 || inPool(t, a, secondID) {
-		t.Fatal("local admission")
+	secondID := chainTxID(second)
+	var survivorIDs []string
+	for _, tx := range survivors {
+		survivorIDs = append(survivorIDs, chainTxID(tx))
 	}
-	relay := func(n *node) {
-		ask(chainCommand{Op: "announce", ID: secondID}, "")
-		awaitNode(t, "DogeGo relay", func() bool { return inPool(t, n, secondID) })
-		var raw string
-		n.must(t, "getrawtransaction", &raw, secondID)
-		if raw != hex.EncodeToString(second.wire) {
-			t.Fatal("witness mismatch")
+	toRelay := append(slices.Clone(survivors), invalidated...)
+	want := []string{firstID}
+	for _, tx := range toRelay {
+		want = append(want, chainTxID(tx))
+		got = ask(chainCommand{Op: "admit", Raw: tx.wire}, "")
+		if !chainPool(got.Pool, want) || inPool(t, a, chainTxID(tx)) {
+			t.Fatal("local admission")
 		}
 	}
-	relay(a)
+	if deep {
+		bad := bytes.Clone(survivors[1].wire)
+		bad[survivors[1].sigStart] ^= 1
+		ask(chainCommand{Op: "admit", Raw: bad}, "DIP360 signature")
+		restart(a, got)
+	}
+	relay := func(n *node, txs []nativeTx) {
+		t.Helper()
+		for _, tx := range txs {
+			id := chainTxID(tx)
+			ask(chainCommand{Op: "announce", ID: id}, "")
+			awaitNode(t, "DogeGo relay", func() bool { return inPool(t, n, id) })
+			var raw string
+			n.must(t, "getrawtransaction", &raw, id)
+			if raw != hex.EncodeToString(tx.wire) {
+				t.Fatal("witness mismatch")
+			}
+		}
+	}
+	relay(a, toRelay)
 	mineBlocks(t, a, 1, 1)
 	confirmed := syncFrom(a)
 	match(a, confirmed)
-	if confirmed.LastTxs != 3 || len(confirmed.Pool) != 0 {
+	if confirmed.Downloaded != 1 || confirmed.LastTxs != 1+len(want) || len(confirmed.Pool) != 0 {
 		t.Fatal("multi-transaction witness block")
 	}
-	t.Log("Core to DogeGo and back: exact witness bytes, three-transaction commitment and pool eviction")
-	mineBlocks(t, a, 1, 1)
-	match(a, syncFrom(a))
+	t.Logf("Core to DogeGo and back: exact witness bytes, %d transactions, pool eviction", confirmed.LastTxs)
+	mineBlocks(t, a, depth-1, 1)
+	extended := syncFrom(a)
+	match(a, extended)
+	if extended.Downloaded != depth-1 {
+		t.Fatal("extension redownloaded shared history")
+	}
+	if deep {
+		restart(a, extended)
+	}
 	otherID := submit(b, conflict)
-	side := mineBlocks(t, b, 2, 1)
+	side := mineBlocks(t, b, depth, 1)
 	tie := syncFrom(b)
 	match(a, tie)
-	if tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
-		t.Fatal("equal-work reorg")
+	if tie.Downloaded != depth || tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[depth-1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
+		t.Fatalf("equal-work fork: downloaded %d, detached %d", tie.Downloaded, tie.Detached)
 	}
 	tip := mineBlocks(t, b, 1, 1)[0]
 	winner := syncFrom(b)
 	match(b, winner)
-	if winner.Detached != 2 || len(winner.Pool) != 1 || !chainDigestEqual(winner.Pool[0], secondID) {
-		t.Fatal("wrong fork or resurrected conflict")
+	if winner.Downloaded != 1 || winner.Detached != depth || !chainPool(winner.Pool, survivorIDs) {
+		t.Fatalf("fork switch: downloaded %d, detached %d, pool size %d", winner.Downloaded, winner.Detached, len(winner.Pool))
 	}
+	t.Logf("validated %d competing blocks at equal work, downloaded %d new block to switch", tie.Downloaded, winner.Downloaded)
 	ask(chainCommand{Op: "admit", Raw: first.wire}, "missing, immature or nonfinal input")
-	relay(b)
+	if deep {
+		ask(chainCommand{Op: "admit", Raw: invalidated[0].wire}, "missing, immature or nonfinal input")
+		restart(b, winner)
+	}
+	relay(b, survivors)
 	a.must(t, "addnode", nil, b.peer, "onetry")
 	awaitTip(t, a, tip)
 	match(a, winner)
@@ -198,8 +307,11 @@ func TestDIP360DogeGoChain(t *testing.T) {
 	last := syncFrom(b)
 	match(a, last)
 	match(b, last)
-	if last.Height != 66 || len(last.Pool) != 0 || inPool(t, a, secondID) {
+	if last.Downloaded != 1 || last.LastTxs != 1+len(survivors) || last.Height != 64+depth || len(last.Pool) != 0 || inPool(t, a, secondID) {
 		t.Fatal("reconfirmation")
 	}
-	t.Log("DogeGo/Core reorg: equal work retained, depth 2 replaced, conflict dropped, surviving payment relayed and mined, all UTXO hashes agree")
+	if deep {
+		restart(b, last)
+	}
+	t.Logf("DogeGo/Core reorg: depth %d replaced, %d surviving payments confirmed at %d, all UTXO hashes agree", depth, len(survivors), last.Height)
 }

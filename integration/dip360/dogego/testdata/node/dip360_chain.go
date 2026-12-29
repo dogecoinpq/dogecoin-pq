@@ -24,25 +24,28 @@ import (
 
 const (
 	regBits      = 0x207fffff
-	regMaxHeight = 96 // below the first Regtest subsidy halving
+	regMaxHeight = 256 // includes the first Regtest halving at 150
 	regMaxBlock  = 256 << 10
 )
 
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
-	ids    [][32]byte          // genesis first
-	blocks []*wire.ParsedBlock // genesis excluded
-	work   *big.Int
-	coins  *store.UtxoCache
-	pool   *mempool.Pool
+	ids     [][32]byte          // genesis first
+	blocks  []*wire.ParsedBlock // genesis excluded
+	work    *big.Int
+	coins   *store.UtxoCache
+	pool    *mempool.Pool
+	pending map[[36]byte]wire.TxOut        // unconfirmed outputs, never in the chain digest
+	ordered [][]byte                       // accepted parent before child
+	undo    []map[[36]byte]store.UtxoEntry // only coins spent from earlier blocks
 }
 
 func newRegChain() *regChain {
 	b, _ := hex.DecodeString("3d2160a3b5dc4a9d62e7e66a295f70313ac808440ef7400d6c0772171ce973a5")
 	slices.Reverse(b)
 	proof, _ := pow.BlockProofFromBits(regBits)
-	return &regChain{ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32)}
+	return &regChain{ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
 }
 
 // Core's generate RPC uses CAuxPow::initAuxPow with empty branches and
@@ -117,9 +120,14 @@ func regPoint(in wire.TxIn) [36]byte {
 	return k
 }
 
-// Resolve only from our own confirmed chain. No in-block or pool parents.
+// Pool admission and block validation use disjoint parent views. Only
+// prevalidated earlier DIP-360 transactions may contribute extra outputs.
 // Legacy inputs are restricted to the P2PKH funding path.
 func (c *regChain) spend(tx *wire.Tx) (int64, int, error) {
+	return c.resolve(tx, nil)
+}
+
+func (c *regChain) resolve(tx *wire.Tx, parents map[[36]byte]wire.TxOut) (int64, int, error) {
 	if tx == nil || consensus.IsCoinbaseTx(tx) || tx.LockTime != 0 || len(tx.Vin) > 8 {
 		return 0, 0, errors.New("unsupported spend")
 	}
@@ -133,6 +141,10 @@ func (c *regChain) spend(tx *wire.Tx) (int64, int, error) {
 	prev := make(map[[36]byte]wire.TxOut)
 	var fee int64
 	for _, in := range tx.Vin {
+		if out, ok := parents[regPoint(in)]; ok && tx.HasWitness() && in.Sequence == 0xffffffff {
+			prev[regPoint(in)] = out
+			continue
+		}
 		e, ok := c.coins.LookupOutpoint(in.PrevHash, in.PrevIdx)
 		if !ok || e.Coinbase && int64(len(c.ids))-e.Height < 60 || in.Sequence != 0xffffffff {
 			return 0, 0, errors.New("missing, immature or nonfinal input")
@@ -222,6 +234,8 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	if err := consensus.CheckTransaction(base, true); err != nil {
 		return err
 	}
+	parents := make(map[[36]byte]wire.TxOut)
+	undo := make(map[[36]byte]store.UtxoEntry)
 	spent := make(map[[36]byte]bool)
 	ids := make(map[[32]byte]bool)
 	units, err := regUnits(b.Txs[1:])
@@ -249,8 +263,11 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 				return errors.New("block double spend")
 			}
 			spent[k] = true
+			if coin, ok := c.coins.LookupOutpoint(in.PrevHash, in.PrevIdx); ok {
+				undo[k] = coin
+			}
 		}
-		fee, cost, err := c.spend(tx)
+		fee, cost, err := c.resolve(tx, parents)
 		if err != nil {
 			return err
 		}
@@ -259,11 +276,12 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 		}
 		units -= cost
 		fees += fee
+		regRemember(parents, tx)
 	}
 	if units != 0 {
 		return errors.New("unaccounted units")
 	}
-	reward := int64(500000*consensus.KoinuPerCoin) + fees
+	reward := regSubsidy(height) + fees
 	for _, o := range cb.Vout {
 		reward -= o.Value
 	}
@@ -284,6 +302,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))
 	c.blocks = append(c.blocks, b)
+	c.undo = append(c.undo, undo)
 	proof, err := pow.BlockProofFromBits(b.Header.Bits)
 	if err != nil {
 		return err
@@ -304,7 +323,7 @@ func (c *regChain) admit(raw []byte) error {
 	if err != nil || !bytes.Equal(raw, enc) || !tx.HasWitness() {
 		return errors.New("noncanonical or stripped")
 	}
-	if _, _, err := c.spend(tx); err != nil {
+	if _, _, err := c.resolve(tx, c.pending); err != nil {
 		return err
 	}
 	for _, in := range tx.Vin {
@@ -312,17 +331,72 @@ func (c *regChain) admit(raw []byte) error {
 			return errors.New("mempool conflict")
 		}
 	}
-	return c.pool.Add(raw)
+	if err := c.pool.Add(raw); err != nil {
+		return err
+	}
+	c.ordered = append(c.ordered, bytes.Clone(raw))
+	regRemember(c.pending, tx)
+	return nil
 }
 
-// Rebuild bounded history into a private UTXO view before switching tips.
+func regSubsidy(height int) int64 {
+	return int64(500000*consensus.KoinuPerCoin) >> (height / 150)
+}
+
+func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
+	if !tx.HasWitness() {
+		return
+	}
+	id := tx.TxHash()
+	for i, out := range tx.Vout {
+		outputs[regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})] = out
+	}
+}
+
+// Clone the bounded live set, then undo only the disconnected suffix.
+// Restore only pre-block coins, never a same-block parent spent by its child.
+func (c *regChain) stage(fork int) (*regChain, error) {
+	next := newRegChain()
+	next.ids = slices.Clone(c.ids[:fork+1])
+	next.blocks = slices.Clone(c.blocks[:fork])
+	next.undo = slices.Clone(c.undo[:fork])
+	next.work.Mul(next.work, big.NewInt(int64(fork+1))) // fixed target including genesis
+	for _, row := range c.coins.DumpRows() {
+		var h [32]byte
+		if n, err := hex.Decode(h[:], []byte(row.TxID)); err != nil || n != 32 {
+			return nil, errors.New("coin id")
+		}
+		slices.Reverse(h[:])
+		next.coins.RestoreMissingOutpoint(h, row.Vout, store.UtxoEntry{Height: row.Height, Coinbase: row.Coinbase, Value: row.Value, PkScript: row.PkScript})
+	}
+	if next.coins.Count() != c.coins.Count() {
+		return nil, errors.New("coin copy")
+	}
+	for i := len(c.blocks) - 1; i >= fork; i-- {
+		for _, tx := range c.blocks[i].Txs {
+			id := tx.TxHash()
+			for j := range tx.Vout {
+				next.coins.RemoveSpentOutpoint(id, uint32(j))
+			}
+		}
+		for k, e := range c.undo[i] {
+			next.coins.RestoreMissingOutpoint([32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:]), e)
+		}
+	}
+	return next, nil
+}
+
+// Do not revalidate or redownload the shared prefix.
 // Equal work keeps the current chain. Disconnected spends must qualify again.
 func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 	if fork < 0 || fork > len(c.blocks) || fork+len(branch) > regMaxHeight {
 		return 0, errors.New("fork range")
 	}
-	next := newRegChain()
-	for _, b := range append(slices.Clone(c.blocks[:fork]), branch...) {
+	next, err := c.stage(fork)
+	if err != nil {
+		return 0, err
+	}
+	for _, b := range branch {
 		if err := next.connect(b); err != nil {
 			return 0, fmt.Errorf("connect %d: %w", len(next.ids), err)
 		}
@@ -330,15 +404,17 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 	if next.work.Cmp(c.work) <= 0 {
 		return 0, nil
 	}
-	for _, raw := range c.pool.RawBlobs() {
-		_ = next.admit(raw)
-	}
+	// A detached parent may be needed by a still-unconfirmed child.
+	// Both lists are topologically ordered. Invalidated subtrees drop out.
 	for _, b := range c.blocks[fork:] {
 		for _, tx := range b.Txs[1:] {
 			if raw, err := tx.Serialize(); err == nil {
 				_ = next.admit(raw)
 			}
 		}
+	}
+	for _, raw := range c.ordered {
+		_ = next.admit(raw)
 	}
 	depth := len(c.blocks) - fork
 	*c = *next

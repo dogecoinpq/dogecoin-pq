@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
+	"syscall"
 	"time"
 
 	"dogego/mempool"
@@ -29,17 +31,20 @@ type regCommand struct {
 }
 
 type regReply struct {
-	Height, Outputs, Detached, LastTxs int
-	Tip, Work, UTXO, Candidate         string
-	Pool                               []string
-	Received                           []byte
-	Error                              string
+	Height, Outputs, Detached, LastTxs, Downloaded int
+	Tip, Work, UTXO, Candidate                     string
+	Pool                                           []string
+	Received                                       []byte
+	Error                                          string
 }
 
 type regSession struct {
 	*regChain
-	link      *MsgWriter
-	candidate [32]byte
+	link       *MsgWriter
+	candidate  [32]byte
+	downloaded int
+	sideFork   int
+	side       []*wire.ParsedBlock // at most one validated equal-work suffix, memory only
 }
 
 func (s *regSession) close() {
@@ -114,9 +119,23 @@ func (s *regSession) inv(cmd string, kind uint32, id [32]byte) error {
 	return s.link.Write(cmd, data)
 }
 
+// Keep recent tips dense, then step back exponentially through genesis.
+// Core disconnects peers with more than 101 locator entries.
+func regLocator(ids [][32]byte) [][32]byte {
+	var locator [][32]byte
+	for i, step := len(ids)-1, 1; ; i = max(0, i-step) {
+		locator = append(locator, ids[i])
+		if i == 0 {
+			return locator
+		}
+		if len(locator) >= 10 {
+			step *= 2
+		}
+	}
+}
+
 func (s *regSession) download() (int, error) {
-	locator := slices.Clone(s.ids)
-	slices.Reverse(locator)
+	locator := regLocator(s.ids)
 	data, err := wire.EncodeGetHeaders(70015, locator, [32]byte{})
 	if err != nil {
 		return 0, err
@@ -147,6 +166,21 @@ func (s *regSession) download() (int, error) {
 			return 0, errors.New("disconnected headers")
 		}
 		id := pow.BlockHashLE(h.Header80)
+		// Sparse locators can start below the actual fork. Do not request
+		// any block we already validated along the common prefix.
+		if len(branch) == 0 && fork+1 < len(s.ids) && id == s.ids[fork+1] {
+			prev = id
+			fork++
+			continue
+		}
+		// Reuse matching bodies if the peer extends the last tie. They
+		// pass through the same staged validation as fresh downloads.
+		j := fork + len(branch) - s.sideFork
+		if j >= 0 && j < len(s.side) && wire.VerifyBlockHeaderHash(s.side[j], id) == nil {
+			branch = append(branch, s.side[j])
+			prev = id
+			continue
+		}
 		if err := s.inv("getdata", wire.InvTypeWitnessBlock, id); err != nil {
 			return 0, err
 		}
@@ -168,11 +202,23 @@ func (s *regSession) download() (int, error) {
 		if err != nil || !bytes.Equal(enc, raw) {
 			return 0, errors.New("block framing")
 		}
+		s.downloaded++
 		branch = append(branch, pb)
 		prev = id
 	}
 	s.candidate = prev
-	return s.activate(fork, branch)
+	if len(branch) == 0 {
+		return 0, nil
+	}
+	tie := fork+len(branch) == len(s.blocks)
+	detached, err := s.activate(fork, branch)
+	if err == nil {
+		s.side = nil
+		if tie {
+			s.sideFork, s.side = fork, branch
+		}
+	}
+	return detached, err
 }
 
 func (s *regSession) receive() ([]byte, error) {
@@ -236,6 +282,10 @@ func (s *regSession) announce(id string) error {
 }
 
 func (s *regSession) do(q regCommand, r *regReply) error {
+	s.downloaded = 0
+	if q.Op == "status" {
+		return nil
+	}
 	var err error
 	if q.Op == "sync" {
 		if err = s.open(q.Port); err != nil {
@@ -270,9 +320,25 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 }
 
 // RunDIP360Regtest drives the single-owner node loop until EOF. All state
-// lives in this process. Sync stages whole branches before replacing it.
+// mutations are committed before a successful reply. The launcher supplies
+// a dedicated private working directory shared only across its restarts.
 func RunDIP360Regtest(in io.Reader, out io.Writer) error {
-	s := regSession{regChain: newRegChain()}
+	dir, err := os.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if info, err := dir.Stat(); err != nil || info.Mode().Perm()&0077 != 0 {
+		return errors.New("private working directory required")
+	}
+	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	chain, err := regLoad()
+	if err != nil {
+		return err
+	}
+	s := regSession{regChain: chain}
 	defer s.close()
 	scan := bufio.NewScanner(in)
 	scan.Buffer(nil, 512<<10)
@@ -283,9 +349,15 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			return err
 		}
 		var r regReply
+		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
 		if err := s.do(q, &r); err != nil {
 			r.Error = err.Error()
+		} else if priorTip != s.ids[len(s.ids)-1] || count != len(s.ordered) {
+			if err = s.persist(dir); err != nil {
+				return err
+			}
 		}
+		r.Downloaded = s.downloaded
 		r.Height = len(s.blocks)
 		if r.Height > 0 {
 			r.LastTxs = len(s.blocks[r.Height-1].Txs)

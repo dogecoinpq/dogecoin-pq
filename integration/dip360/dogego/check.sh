@@ -37,8 +37,10 @@ unset GIT_INDEX_FILE
   go vet -mod=readonly -tags=dip360regtest "${tests[@]}"
   go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
   if "$relay"; then
-    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight)$' ./node | tee "$work/state.log"
-    for name in StagedFork WitnessTree LegacyPreflight; do
+    go vet -mod=readonly -tags=dip360regtest ./node
+    go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|LongChainLimits)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight Checkpoint LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
@@ -57,7 +59,8 @@ if "$relay"; then
     done
   fi
   DIP360_PEER="$work/peer" DIP360_CHAIN_NODE="$work/chain-node" \
-    go test -race -count=1 -timeout=5m -v -run '^TestDIP360DogeGo(Relay|Chain)$' ./integration/regtest | tee "$work/relay.log"
+    go test -race -count=1 -timeout=5m -v -run '^TestDIP360DogeGo(Relay|Chain|Recovery)$' ./integration/regtest | tee "$work/relay.log"
   grep -q '^--- PASS: TestDIP360DogeGoChain ' "$work/relay.log"
+  grep -q '^--- PASS: TestDIP360DogeGoRecovery ' "$work/relay.log"
   grep -q '^--- PASS: TestDIP360DogeGoRelay ' "$work/relay.log"
 fi

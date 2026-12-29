@@ -81,23 +81,28 @@ func fundNativeSchemes(t *testing.T, miner *node, version byte, ids []byte) ([]s
 // Sign the external proposal format independently of the verifier. Each input
 // spends ten coins and returns nine to its own program in the same position.
 func nativeSpend(t *testing.T, coins []nativeCoin, kinds ...byte) nativeTx {
+	return nativeSpendValue(t, coins, 10*testCoin, kinds...)
+}
+
+func nativeSpendValue(t *testing.T, coins []nativeCoin, value uint64, kinds ...byte) nativeTx {
+	t.Helper()
 	le := binary.LittleEndian
 	view := make(map[dip360.OutPoint]dip360.Coin)
 	version := le.AppendUint32(nil, 2)
 	lock := make([]byte, 4)
 	sequence := le.AppendUint32(nil, 0xffffffff)
-	amount := le.AppendUint64(nil, 10*testCoin)
+	amount := le.AppendUint64(nil, value)
 	body := []byte{byte(len(coins))}
 	var points, amounts, scripts, seqs, outs []byte
 	for _, c := range coins {
-		view[c.point] = dip360.Coin{Koinu: 10 * testCoin, ScriptPubKey: c.script}
+		view[c.point] = dip360.Coin{Koinu: value, ScriptPubKey: c.script}
 		body = append(body, c.point[:]...)
 		body = append(append(body, 0), sequence...)
 		points = append(points, c.point[:]...)
 		amounts = append(amounts, amount...)
 		scripts = append(append(scripts, 34), c.script...)
 		seqs = append(seqs, sequence...)
-		outs = append(append(le.AppendUint64(outs, 9*testCoin), 34), c.script...)
+		outs = append(append(le.AppendUint64(outs, value-testCoin), 34), c.script...)
 	}
 	body = append(append(body, byte(len(coins))), outs...)
 	tx := nativeTx{stripped: bytes.Join([][]byte{version, body, lock}, nil)}
