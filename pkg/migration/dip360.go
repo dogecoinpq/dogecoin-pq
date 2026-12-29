@@ -1,11 +1,9 @@
 package migration
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"slices"
 	"strings"
 
@@ -24,7 +22,7 @@ type NativeMigration struct {
 	Keep, Fee                int64
 }
 
-// NativeReview contains public review data only. No key or signature is needed.
+// NativeReview links addresses and amounts. Keep it private.
 type NativeReview struct {
 	Tip                              string
 	Input                            Input
@@ -36,44 +34,20 @@ type NativeReview struct {
 // PreviewDIP360Regtest always leaves a legacy output. It does not interpret
 // dual scripts or assume that an address authenticates its recipient.
 func PreviewDIP360Regtest(r NativeMigration) (NativeReview, error) {
-	const dust = 1_000_000
-	const maximum = 10_000_000_000 * 100_000_000
-	c := r.Source
-	if r.Chain != "regtest" || len(r.Tip) != 64 || len(c.TxID) != 64 || len(c.Script) != 50 ||
-		c.Vout == nil || *c.Vout == math.MaxUint32 || !c.Spendable || !c.Solvable || c.Confirmations < 1 ||
-		(c.Safe != nil && !*c.Safe) || c.RedeemScript != "" || len(c.Amount) > 20 || len(c.Address) > 64 || len(r.Change) > 64 ||
-		r.Keep < dust || r.Fee <= 0 || r.Fee > 100_000_000 {
+	input, err := nativeInput(r.Source)
+	if err != nil || r.Chain != "regtest" || len(r.Tip) != 64 || input.Address == r.Change {
 		return NativeReview{}, ErrInventory
 	}
 	tip, err := hex.DecodeString(r.Tip)
 	if err != nil || [32]byte(tip) == [32]byte{} {
 		return NativeReview{}, ErrInventory
 	}
-	id, err := hex.DecodeString(c.TxID)
-	if err != nil || [32]byte(id) == [32]byte{} {
-		return NativeReview{}, ErrInventory
+	t := NativeTarget{r.Destination, r.RecipientID, r.Change, r.Keep}
+	if _, err := nativeOutput(r.Version, t, input.Value, r.Fee); err != nil {
+		return NativeReview{}, err
 	}
-	script, err := hex.DecodeString(c.Script)
-	change := legacyScript(r.Change)
-	if err != nil || !bytes.Equal(script, legacyScript(c.Address)) || change == nil || bytes.Equal(script, change) {
-		return NativeReview{}, ErrInventory
-	}
-	value, err := amount(c.Amount)
-	if err != nil || value > maximum || r.Keep > value-r.Fee-dust {
-		return NativeReview{}, ErrInventory
-	}
-	program, err := address.DecodeDIP360Regtest(r.Destination, r.Version)
-	if err != nil {
-		return NativeReview{}, ErrInventory
-	}
-	dest := append([]byte{0x50 + r.Version, 32}, program[:]...)
-	pin := sha256.Sum256(append([]byte("dogecoin-pq:regtest:dip360-recipient:v1\x00"), dest...))
-	recipient := hex.EncodeToString(pin[:])
-	if !sameID(recipient, r.RecipientID) {
-		return NativeReview{}, ErrInventory
-	}
-	review := NativeReview{Tip: hex.EncodeToString(tip), Input: Input{hex.EncodeToString(id), *c.Vout, c.Address, value},
-		Destination: strings.ToLower(r.Destination), RecipientID: recipient, Change: r.Change, Transfer: value - r.Fee - r.Keep, Keep: r.Keep, Fee: r.Fee}
+	review := NativeReview{Tip: hex.EncodeToString(tip), Input: input, Destination: strings.ToLower(r.Destination),
+		RecipientID: strings.ToLower(r.RecipientID), Change: r.Change, Transfer: input.Value - r.Fee - r.Keep, Keep: r.Keep, Fee: r.Fee}
 	raw, err := json.Marshal(review)
 	if err != nil {
 		return NativeReview{}, err
