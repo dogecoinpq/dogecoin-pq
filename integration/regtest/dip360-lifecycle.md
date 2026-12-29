@@ -77,6 +77,34 @@ two exact inputs cost 2,007 vB. One larger input with change costs 1,073
 vB. The test signs and independently verifies both alternatives on separate
 disposable chains. Actual savings depend on the available coins and fee rate.
 
+### Batch pricing and change
+
+For two to eight distinct recipients pass an automatic quote object such as
+`{"max_fee_koinu":100000000,"selection":"private_batch"}`. This uses the
+same bounded search, prioritizing fewer signatures, then lower paid fees
+and smaller change. Default and `fewest_inputs` plans keep their original
+ordering. Batching exposes the association between recipients. Only group
+payments whose owners accept that disclosure.
+
+For this policy the wallet inserts change at an account-keyed position
+computed from the input outpoints, ordered payments, change script, amount
+and path index. The local preview returns `change_position` (zero based,
+or -1 for no change). The payment order excluding change is preserved.
+The preview contains sensitive wallet metadata. Never publish it. A stable
+slot across restarts does not hide round amounts, script reuse or timing.
+The same change path burn and recovery rules still apply.
+
+An optional positive `max_extra_fee_koinu` explicitly permits a small
+remainder to be paid as an additional fee. Without it no surplus is paid.
+The extra amount must fit the additional 43-vB output cost at the quoted
+rate and the total fee must fit `max_fee_koinu`. Review `extra_fee_koinu`
+and the total. A change of either cap, the mode or output order invalidates
+a preview. The [signed batch test](dip360_private_test.go) compares three
+single payments to a combined payment with the same recipient amounts,
+using independent equal-value inputs on a disposable chain.
+
+### Reserve and send
+
 1. Preview using `plandip360payment account recipients fee_koinu`.
    A preview alone holds nothing. The local v2 plan ID binds the exact
    transaction, input values and paths, account, tip, fee policy and
@@ -223,8 +251,13 @@ a transfer.
 * Alternatively pass an array of one to eight distinct unsigned account
   numbers, for example `startdip360scan [11,7,9]` over JSON-RPC. The worker
   shares one history, mempool view and reservation sweep at one tip. It
-  processes accounts sequentially under the final locks. Larger batches
-  can hold those locks longer. Only complete results include an ordered
+  matches authenticated public address pages against immutable history
+  in groups of up to four concurrent tasks. `match_width` reports the
+  largest group dispatched, or zero for sequential lookup. A singleton
+  or unindexed account uses the normal lookup. Wallet keys, address gap
+  decisions, database access, the coin view and final balance checks remain
+  on the coordinator. Larger batches can hold the final locks longer.
+  Only complete results include an ordered
   `balances_koinu` array. Keep the request order locally. A scalar request
   still returns `confirmed_koinu`. Failure or cancellation publishes no
   partial balances. A completed sweep is not undone.
@@ -259,3 +292,21 @@ This measures continuity and correctness, not peak throughput.
 ```sh
 DOGEPQ_DIP360_SOAK=1 go test -race -count=1 -timeout=26m -v -run '^TestDIP360Soak$' ./integration/regtest
 ```
+
+
+### Three-node outage exercise
+
+With the wallet overlay and only disposable Regtest data, run
+
+```sh
+DOGEPQ_DIP360_SOAK=faults go test -race -count=1 -timeout=28m -v -run '^TestDIP360Soak$' ./integration/regtest
+```
+
+For at least 15 minutes, partition the A-B-C loopback network on the first
+payment and every 20 payments thereafter. After all three pools admit the
+transaction, isolate B, mine on A and verify B and C still have the previous
+tip. Stop B cleanly to pin its durable height, reopen it and kill that test
+process. Restart and unlock it, reconnect A-B then B-C, and check common
+tips, all nine account balances and absence of the mined transaction from
+all three pools. Only peer links convey blocks. This measures local process
+and link recovery. It does not simulate power loss or independent machines.

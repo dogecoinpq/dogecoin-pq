@@ -31,6 +31,7 @@ func durableWallet(t *testing.T) (*node, string) {
 type nativeScanResult struct {
 	State, BestBlock     string
 	Height, Disconnected int
+	Width                int     `json:"match_width"`
 	Read                 int     `json:"blocks_read"`
 	Restored             int     `json:"blocks_restored"`
 	Balances             []int64 `json:"balances_koinu"`
@@ -43,7 +44,7 @@ func scanResult(t *testing.T, n *node, id string) nativeScanResult {
 	awaitNode(t, "native async scan", func() bool {
 		result = nativeScanResult{}
 		n.must(t, "getdip360scan", &result, id)
-		if result.State != "complete" && (result.Balances != nil || result.Confirmed != nil || result.BestBlock != "") {
+		if result.State != "complete" && (result.Width != 0 || result.Balances != nil || result.Confirmed != nil || result.BestBlock != "") {
 			t.Fatal("partial result")
 		}
 		return result.State != "running"
@@ -57,8 +58,13 @@ func TestDIP360Soak(t *testing.T) {
 	nodes := make([]*node, 3)
 	accounts := []int{7, 8, 9}
 	var recipients [3][3]hdNativeRecipient
+	var bridgePass string
 	for i := range nodes {
-		nodes[i], _ = durableWallet(t)
+		n, pass := durableWallet(t)
+		nodes[i] = n
+		if i == 1 {
+			bridgePass = pass
+		}
 		for j, account := range accounts {
 			if j > 0 {
 				nodes[i].must(t, "indexdip360hd", nil, account)
@@ -73,9 +79,11 @@ func TestDIP360Soak(t *testing.T) {
 		nodes[i].must(t, "addnode", nil, nodes[i-1].peer, "onetry")
 		awaitTip(t, nodes[i], tip)
 	}
+	faults := os.Getenv("DOGEPQ_DIP360_SOAK") == "faults"
+	var recoveries int
 	var duration time.Duration
 	switch os.Getenv("DOGEPQ_DIP360_SOAK") {
-	case "1":
+	case "1", "faults":
 		duration = 15 * time.Minute
 	case "extended":
 		duration = 20 * time.Minute
@@ -109,7 +117,42 @@ func TestDIP360Soak(t *testing.T) {
 		for _, peer := range nodes {
 			awaitNode(t, "soak mempool convergence", func() bool { return inPool(t, peer, id) })
 		}
-		tip = mineBlocks(t, nodes[(rounds+2)%3], 1, 1)[0]
+		if faults && rounds%20 == 0 {
+			// Partition after admission. A mines the transaction while
+			// neither other node can receive the block. B is the only bridge.
+			b := nodes[1]
+			b.must(t, "setnetworkactive", nil, false)
+			for _, peer := range nodes {
+				awaitNode(t, "isolated peer", func() bool {
+					var count int
+					peer.must(t, "getconnectioncount", &count)
+					return count == 0
+				})
+			}
+			previous := tip
+			tip = mineBlocks(t, nodes[0], 1, 1)[0]
+			for _, peer := range nodes[1:] {
+				var local string
+				peer.must(t, "getbestblockhash", &local)
+				if local != previous {
+					t.Fatal("partition did not isolate block")
+				}
+			}
+			address := b.peer
+			// Pin the last durable height first, then force a process exit.
+			b = restartWallet(t, b, 62+rounds, false)
+			b = restartWallet(t, b, 62+rounds, true)
+			b.peer = address
+			b.must(t, "walletpassphrase", nil, bridgePass, 3600)
+			nodes[1] = b
+			b.must(t, "addnode", nil, nodes[0].peer, "onetry")
+			awaitTip(t, b, tip)
+			nodes[2].must(t, "addnode", nil, b.peer, "onetry")
+			awaitTip(t, nodes[2], tip)
+			recoveries++
+		} else {
+			tip = mineBlocks(t, nodes[(rounds+2)%3], 1, 1)[0]
+		}
 		handles := make([]string, 3)
 		for i, peer := range nodes {
 			awaitTip(t, peer, tip)
@@ -124,9 +167,12 @@ func TestDIP360Soak(t *testing.T) {
 			if i == to {
 				want[dest] = value
 			}
-			if s.State != "complete" || s.BestBlock != tip || s.Confirmed != nil || !slices.Equal(s.Balances, want) || s.Height != 63+rounds || inPool(t, peer, id) {
+			if s.State != "complete" || s.Width != 3 || s.BestBlock != tip || s.Confirmed != nil || !slices.Equal(s.Balances, want) || s.Height != 63+rounds || inPool(t, peer, id) {
 				t.Fatalf("round %d peer %d failed convergence: %s height=%d", rounds, i, s.State, s.Height)
 			}
+		}
+		if faults && rounds%20 == 0 {
+			t.Logf("bridge recovery %d at payment %d: isolated, restarted, reconnected, all balances agree", recoveries, rounds+1)
 		}
 		rounds++
 		if rounds == 1 || rounds%20 == 0 {
@@ -136,5 +182,8 @@ func TestDIP360Soak(t *testing.T) {
 			time.Sleep(max(0, 4*time.Second-time.Since(roundStart)))
 		}
 	}
-	t.Logf("DIP360 soak: nodes=3 duration=%s payments=%d blocks=%d async_scans=%d balance_checks=%d", time.Since(start).Round(time.Millisecond), rounds, rounds, rounds*3, rounds*9)
+	if faults && recoveries != (rounds+19)/20 {
+		t.Fatal("missed bridge recovery")
+	}
+	t.Logf("DIP360 soak: nodes=3 duration=%s payments=%d blocks=%d async_scans=%d balance_checks=%d recoveries=%d", time.Since(start).Round(time.Millisecond), rounds, rounds, rounds*3, rounds*9, recoveries)
 }
