@@ -24,6 +24,9 @@ static bool NativeWalletEnabled()
 
 // Two branches of 128 programs and a root/account binding, distinct
 // from the random seed range and native HD root for both versions.
+// One wrapping slot per height and native version, separate from roots.
+static uint32_t NativeChainBase() { return NATIVE_BASE + 65536 + (NativeBase()-NATIVE_BASE)*32; }
+constexpr size_t MAX_NATIVE_RECORD = 44 + 200000*72;
 constexpr size_t NATIVE_INDEX_BYTES = 32 + 2*128*32;
 constexpr uint32_t HD_ROOT = 256;
 constexpr uint32_t HD_INDEX = 257;
@@ -68,13 +71,18 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
     LOCK(cs_KeyStore);
     const bool nativeIndex = slot == pqregtest::NativeBase()+1024 &&
                              GetBoolArg("-pqdip360dynamic", false) && GetBoolArg("-pqhdwallet", false);
-    const bool native = nativeIndex || (slot >= pqregtest::NativeBase() && slot < pqregtest::NativeBase()+256) ||
+    const bool chain = slot > pqregtest::NativeChainBase() && slot <= pqregtest::NativeChainBase()+4096 &&
+                       GetBoolArg("-pqhdwallet", false) && GetBoolArg("-pqdip360dynamic", false) &&
+                       GetBoolArg("-pqdip360persist", false);
+    const size_t chainBytes = seal ? seed.size() : (record.size() >= 28 ? record.size()-28 : 0);
+    if (chain && (chainBytes < 44 || chainBytes > pqregtest::MAX_NATIVE_RECORD)) return false;
+    const bool native = chain || nativeIndex || (slot >= pqregtest::NativeBase() && slot < pqregtest::NativeBase()+256) ||
                         (slot == pqregtest::NativeBase()+512 && GetBoolArg("-pqhdwallet", false));
     const bool index = slot >= pqregtest::HD_INDEX;
     const bool checkpoint = (slot >= pqregtest::CHECKPOINT_BASE &&
                              slot < pqregtest::CHECKPOINT_BASE+pqregtest::ORIGINAL_CHECKPOINTS) ||
                             slot >= pqregtest::CheckpointSlotID(pqregtest::ORIGINAL_CHECKPOINTS);
-    const int size = nativeIndex ? int(pqregtest::NATIVE_INDEX_BYTES) :
+    const int size = chain ? int(chainBytes) : nativeIndex ? int(pqregtest::NATIVE_INDEX_BYTES) :
                      native ? 32 : checkpoint ? int(pqregtest::CHECKPOINT_BYTES) :
                      slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
                      index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);

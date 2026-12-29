@@ -138,7 +138,7 @@ and report local timings without a machine-specific speed requirement.
 The native wallet retains a process-local vector of active block hashes,
 cumulative resource counts and public native script matches. Each scan
 walks back to a common hash and reads only the missing suffix. The balance
-RPC reports `blocks_read` and `disconnected` for that scan. A restart
+RPC reports `blocks_read` and `disconnected` for that scan. By default, a restart
 rebuilds this public index. The encrypted address page remains on disk.
 No cached match establishes ownership, an unspent balance or a safe send.
 The wallet always rebuilds its mempool view and checks the current UTXO
@@ -157,8 +157,10 @@ disconnect recovery. These are local wallet limits only.
 
 Before selection, the wallet reads both the plan and input-lock namespaces
 and verifies a one-to-one mapping of tokens to their expected owners. It
-closes the cursors before retiring expired plans. Each release and its
-input epoch updates commit together. The balance field `expired_plans`
+closes the cursors before retiring expired plans. A sweep commits groups of up to 64 plans,
+including the corresponding input epoch updates, in synchronous transactions.
+The field `expiry_commits` counts these transactions. A failure aborts the
+current group. Earlier groups remain committed. Rescan before retrying. The balance field `expired_plans`
 counts plans retired by that scan across the wallet. An unexpired,
 indefinite or orphan-anchored reservation remains held. The bound is
 4,096 native reservations per wallet. At the limit, cancel or reconcile
@@ -174,3 +176,57 @@ a coordinated rewrite of both namespaces or rollback of the entire wallet.
 It does not authenticate the public block database. Keep private backups,
 receipt storage and RPC access protected. Large scans and synchronous
 cleanup hold node locks and can delay other requests.
+
+## Durable public matches and asynchronous scans
+
+On a disposable dynamic wallet, add `-pqdip360persist=1` to opt in.
+Each indexed height has a separate authenticated wallet record. The wallet
+wrapper binds the native version and height through disjoint wrapping slots.
+The encrypted record carries the block hash, resource counts and **all**
+matching native programs and public outpoints for the selected version.
+No account membership, private keys, unconfirmed outputs or spendability
+decisions are stored in these records. Heights, ciphertext sizes and write
+timing remain observable. Old off-chain entries can remain until replaced
+or cleared. Account address pages and input locks use separate namespaces.
+
+On restart the scanner authenticates records, compares each hash with the
+active chain and reapplies cumulative resource limits. Missing records and
+fork mismatches require a disk block read. Invalid ciphertext stops the
+scan. `blocks_restored` counts accepted records and `blocks_read` counts
+block reads. Index updates use the wallet database's normal write policy.
+A power loss may lose recent cache writes. The node needs its full local
+block files to rebuild missing data. Never use a cached result to authorize
+a transfer.
+
+* Unlock and call `startdip360scan account`. It returns an opaque handle.
+  One worker per process refreshes the shared public index in slices of
+  16 blocks, releasing node locks between slices. The final balance scan
+  still takes chain, wallet and mempool locks and can retire expired holds.
+* Poll `getdip360scan handle`. Only a completed job exposes a tip hash and
+  confirmed balance snapshot. It can become stale immediately. Recheck the
+  tip, spendability and payment preview before use. Startup, wallet lock,
+  a new scan or clearing the cache invalidates old handles.
+* `canceldip360scan handle` requests cooperative cancellation. An already
+  completed result can win the race. A cancelled job never rolls back
+  completed cache writes or reservation expiry. Wait for a terminal state
+  before clearing the index. RPC shutdown cancels and joins the worker.
+* After inspecting any database failure, `cleardip360blocks` discards the
+  selected version's public block cache only. Each transaction covers at most
+  64 heights. If clearing fails, earlier batches stay deleted. Retry the clear
+  after resolving the error. The operation leaves issued addresses,
+  key material, address pages and reservations intact.
+
+The [persistence test](dip360_durable_test.go) covers clean and forced
+restart, a different branch at the same height, lock invalidation, damaged
+records, explicit rebuild and grouped expiry (including 129 timed holds and one
+indefinite hold across restart). The [three-node test](dip360_soak_test.go)
+rotates the sender, recipient and miner over loopback P2P links and checks
+three asynchronous balances and mempool convergence after every block.
+The default runs three rounds. With DOGECOIND_NATIVE_WALLET set to the
+wallet-enabled overlay, use the following for at least 15 minutes of
+sustained exercise after funding. Each round has a four-second minimum.
+This measures continuity and correctness, not peak throughput.
+
+```sh
+DOGEPQ_DIP360_SOAK=1 go test -race -count=1 -timeout=26m -v -run '^TestDIP360Soak$' ./integration/regtest
+```
