@@ -652,28 +652,22 @@ public:
         for (auto& worker : joining) worker.join();
     }
 
-    UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice,
-                   CKeyingMaterial saved = {}, uint32_t autoSlot = CHECKPOINT_TOTAL)
+private:
+    // Construct and authenticate the entire request before replacing handles.
+    // The caller holds both wallet locks, so no worker can persist during launch.
+    UniValue Launch(const std::vector<std::shared_ptr<Job>>& pending)
     {
-        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
-        RequireCustody();
+        AssertLockHeld(pwalletMain->cs_wallet);
         WatchLock();
         std::lock_guard<std::mutex> guard(mutex);
         PlanCheck(!busy && !closing, "Scan unavailable or already running");
-        const bool automatic = autoSlot != CHECKPOINT_TOTAL;
-        PlanCheck(!automatic || (autoSlot >= CHECKPOINT_SLOTS && autoSlot < CHECKPOINT_TOTAL &&
-                  accounts.size() <= CHECKPOINT_TOTAL-autoSlot && slice >= 16), "Invalid autosave range");
         for (auto& worker : workers) worker.join();
         workers.clear();
-        workers.reserve(accounts.size());
+        workers.reserve(pending.size());
         Clear();
         UniValue ids(UniValue::VARR);
         try {
-            for (uint32_t account : accounts) {
-                auto job = std::make_shared<Job>(account, shard, slice, autoSlot);
-                if (automatic) ++autoSlot;
-                job->fromDisk = !saved.empty();
-                job->saved.swap(saved);
+            for (const auto& job : pending) {
                 WalletCheck(jobs.emplace(job->id, job).second);
                 ids.push_back(HexStr(job->id));
                 workers.emplace_back(&DiscoveryWorker::Run, this, job);
@@ -684,6 +678,61 @@ public:
             throw;
         }
         return ids;
+    }
+
+public:
+    UniValue Start(const std::vector<uint32_t>& accounts, uint32_t shard, uint32_t slice,
+                   CKeyingMaterial saved = {}, uint32_t autoSlot = CHECKPOINT_TOTAL)
+    {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        RequireCustody();
+        const bool automatic = autoSlot != CHECKPOINT_TOTAL;
+        PlanCheck(!automatic || (autoSlot >= CHECKPOINT_SLOTS && autoSlot < CHECKPOINT_TOTAL &&
+                  accounts.size() <= CHECKPOINT_TOTAL-autoSlot && slice >= 16), "Invalid autosave range");
+        std::vector<std::shared_ptr<Job>> pending;
+        for (uint32_t account : accounts) {
+            auto job = std::make_shared<Job>(account, shard, slice, autoSlot);
+            if (automatic) ++autoSlot;
+            job->fromDisk = !saved.empty();
+            job->saved.swap(saved);
+            pending.push_back(job);
+        }
+        return Launch(pending);
+    }
+
+    UniValue RestoreBatch(const UniValue& rows)
+    {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        RequireCustody();
+        PlanCheck(rows.isArray() && rows.size() && rows.size() <= SCAN_WORKERS, "Expected one to four records");
+        std::set<uint32_t> seenSlots, seenAccounts;
+        std::vector<std::shared_ptr<Job>> pending;
+        const CKeyingMaterial profile = LoadProfile();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& row = rows[i];
+            PlanCheck(row.isArray() && row.size() == 4 && row[0].isStr(), "Expected mode, slot, account and shard");
+            const bool automatic = row[0].get_str() == "auto";
+            const uint32_t slot = PathNumber(row[1]), account = PathNumber(row[2]);
+            const uint32_t shard = row[3].isNull() ? INDEX_SHARDS : PathNumber(row[3]);
+            PlanCheck((automatic || row[0].get_str() == "manual") &&
+                      slot < (automatic ? SCAN_WORKERS : CHECKPOINT_SLOTS) &&
+                      (row[3].isNull() || shard < INDEX_SHARDS), "Invalid restore scope");
+            const uint32_t key = slot + (automatic ? CHECKPOINT_SLOTS : 0);
+            PlanCheck(seenSlots.insert(key).second && seenAccounts.insert(account).second, "Duplicate slot or account");
+            auto data = IndexDB().Restore(key);
+            WalletCheck(data.size() == CHECKPOINT_BYTES && ReadBE32(data.data()) == account &&
+                        ReadBE32(data.data()+4) == shard);
+            const uint32_t slice = ReadBE32(data.data()+8), height = ReadBE32(data.data()+12);
+            WalletCheck(slice >= (automatic ? 16U : 1U) && slice <= 4096 && height && height <= 4096);
+            const uint32_t begin = shard == INDEX_SHARDS ? 0 : shard*SHARD_PATHS;
+            const uint256 first = RecipientID(DualKey(profile, account, begin/2048, begin%2048).Script());
+            WalletCheck(CRYPTO_memcmp(first.begin(), data.data()+16, 32) == 0);
+            auto job = std::make_shared<Job>(account, shard, slice, automatic ? key : CHECKPOINT_TOTAL);
+            job->fromDisk = true;
+            job->saved.swap(data);
+            pending.push_back(job);
+        }
+        return Launch(pending);
     }
 
     void CheckIdle(uint32_t slot)
@@ -1082,6 +1131,12 @@ static UniValue RestoreCheckpoint(const JSONRPCRequest& request, bool automatic)
     return ids[0];
 }
 
+static UniValue RestoreBatch(const JSONRPCRequest& request)
+{
+    CheckHDRequest(request, 1, "restoredualbatch records");
+    return Scanner().RestoreBatch(request.params[0]);
+}
+
 static UniValue RestoreScan(const JSONRPCRequest& request) { return RestoreCheckpoint(request, false); }
 static UniValue RestoreAuto(const JSONRPCRequest& request) { return RestoreCheckpoint(request, true); }
 
@@ -1404,6 +1459,7 @@ static void RegisterSelection(CRPCTable& table)
     RPCServer::OnStopped([] { Scanner().Shutdown(); });
     static const CRPCCommand commands[] = {
         {"regtest", "startdualautoscan", &StartAuto, false, {"accounts","blocks_per_slice","shard_or_null"}},
+        {"regtest", "restoredualbatch", &RestoreBatch, false, {"records"}},
         {"regtest", "restoredualautoscan", &RestoreAuto, false, {"slot"}},
         {"regtest", "discarddualautoscan", &DiscardAuto, false, {"slot"}},
         {"regtest", "startdualbatch", &StartBatch, false, {"accounts","blocks_per_slice","shard_or_null"}},

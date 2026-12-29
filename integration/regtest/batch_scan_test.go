@@ -307,6 +307,7 @@ func checkDurableScans(t *testing.T, bin string, w *node, pass, parent string, h
 	opts.restore = damaged
 	broken := startNode(t, bin, opts)
 	broken.must(t, "walletpassphrase", nil, pass, 300)
+	expectWalletError(t, broken, -4, "restoredualbatch", [][]any{{"auto", 0, 7, 1}, {"auto", 1, 8, 1}})
 	for i := 0; i < 2; i++ {
 		expectWalletError(t, broken, -4, restore, i)
 		expectWalletError(t, broken, -4, loadAuto, i)

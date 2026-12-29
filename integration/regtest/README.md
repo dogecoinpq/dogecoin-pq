@@ -422,8 +422,8 @@ derives a fresh index.
   and tip before using results. Jobs save independently. An interrupted
   batch can leave slots at different heights or from different runs.
   After process failure, restart Core with the same data directory including
-  its database logs. Wait for chain recovery, unlock and restore each slot
-  separately. Handles from the old process are invalid. Only committed
+  its database logs. Wait for chain recovery, unlock and restore individually
+  or with the batch command below. Handles from the old process are invalid. Only committed
   records are recoverable. A missing slot requires a new scan. A shorter or
   divergent chain discards the cached prefix. This does not test power loss.
   Automatic slots 0–1 retain their original mapping. Slots 2–3 use 390–391.
@@ -433,6 +433,24 @@ derives a fresh index.
   prefix available. A later save can overwrite it. Manual and automatic
   slots have independent encryption keys. Neither ordinary batch scans nor
   manual saves write automatic records.
+
+#### Restore several accounts together
+
+Pass one array to `restoredualbatch`. For example,
+`[["auto",3,4,1],["manual",0,21,null]]` requests automatic slot 3 for
+account 4, shard 1 and manual slot 0 for all paths of account 21.
+Supply one to four records. Identify each expected account and scope
+independently of the wallet file. Slots are numbered within each mode.
+Repeated accounts or repeated slots within a mode are rejected.
+
+The unlocked wallet authenticates every requested record, checks account,
+shard and HD binding, then launches the jobs in request order. Missing,
+damaged or mismatched records leave existing handles intact. A successful
+launch replaces old handles. Poll each new ID independently. Automatic
+jobs retain their original save slots. Manual jobs may pause again.
+A failure after launch does not undo a sibling's completed saves. Check
+each result against the live tip. Do not treat a scan as permission to
+migrate funds.
 
 Deletion cannot erase old backups or database logs.
 Each fixed-size encrypted record in internal slots 290–293 and 390–391 uses the

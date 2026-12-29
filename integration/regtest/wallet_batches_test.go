@@ -116,7 +116,7 @@ func TestSequentialWalletBatches(t *testing.T) {
 		if i == 0 {
 			review(1, false)
 		}
-		mineBlocks(t, n, 1, 1)
+		mined := mineBlocks(t, n, 1, 1)[0]
 		for j := 0; j <= i; j++ {
 			obs := &c.Observations[j]
 			var tx struct{ Confirmations int64 }
@@ -137,8 +137,39 @@ func TestSequentialWalletBatches(t *testing.T) {
 		save(i == 1)
 		// Carry the confirmation flag into the next observation.
 		*c.Observations[i].WasConfirmed = true
+		if i == 0 {
+			// A previously confirmed batch must be reconciled again after a disconnect.
+			n.must(t, "invalidateblock", nil, mined)
+			first := &c.Observations[0]
+			var live struct{ Confirmations int64 }
+			n.must(t, "gettransaction", &live, first.TxID)
+			if live.Confirmations != 0 || !inPool(t, n, first.TxID) {
+				t.Fatal("expected disconnected spend back in pool")
+			}
+			*first.Confirmations = 0
+			*first.InPool = true
+			save(false)
+			review(0, false)
+			review(1, false)
+			n.must(t, "reconsiderblock", nil, mined)
+			first = &c.Observations[0]
+			n.must(t, "gettransaction", &live, first.TxID)
+			if live.Confirmations != 1 || inPool(t, n, first.TxID) {
+				t.Fatal("batch did not reconfirm")
+			}
+			*first.Confirmations = live.Confirmations
+			*first.InPool = false
+			save(false)
+			next := p.Batches[1].Inputs[0]
+			lock := []map[string]any{{"txid": next.TxID, "vout": next.Vout}}
+			n.must(t, "lockunspent", nil, false, lock)
+			review(1, false)
+			n.must(t, "lockunspent", nil, true, lock)
+			review(1, true)
+			t.Log("lost confirmation blocked advancement and replay, locked suffix refused after reconfirmation")
+		}
 	}
 	review(0, false)
 	review(1, false)
-	t.Log("two wallet batches confirmed independently across four journal reopens; early and repeated previews refused")
+	t.Log("two wallet batches confirmed independently across six journal reopens; early and repeated previews refused")
 }
