@@ -1,0 +1,93 @@
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -36,4 +36,5 @@
+ #include "util.h"
+ #include "pqdual.h"
++#include "pqdip360.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -1467,4 +1468,6 @@
+         if (!Consensus::CheckTxInputs(Params(), tx, state, inputs, GetSpendHeight(inputs)))
+             return false;
++        if (!dip360::Check(tx, inputs, state, flags, fScriptChecks))
++            return false;
+         if (!pqregtest::CheckDual(tx, inputs, state, flags, fScriptChecks))
+             return false;
+@@ -1815,4 +1818,7 @@
+         return error("%s: Consensus::CheckBlock: %s", __func__, FormatStateMessage(state));
+     }
++
++    if (dip360::Enabled() && !dip360::WithinBudget(block))
++        return state.Invalid(false, REJECT_INVALID, "bad-dip360-block-budget");
+
+     // verify that the view's current state corresponds to the previous block
+@@ -3005,6 +3011,6 @@
+ bool IsWitnessEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+ {
+-    // Dogecoin: Disable SegWit
+-    return false;
++    // Only this disposable Regtest profile accepts native witnesses.
++    return dip360::Enabled();
+     // LOCK(cs_main);
+     // return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE);
+@@ -3165,5 +3171,6 @@
+     //   multiple, the last one is used.
+     bool fHaveWitness = false;
+-    if (VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE) {
++    if (dip360::Enabled() ||
++        VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE) {
+         int commitpos = GetWitnessCommitmentIndex(block);
+         if (commitpos != -1) {
+--- a/src/miner.h
++++ b/src/miner.h
+@@ -152,4 +152,5 @@
+     uint64_t nBlockTx;
+     uint64_t nBlockSigOpsCost;
++    unsigned int nDIP360Units;
+     CAmount nFees;
+     CTxMemPool::setEntries inBlock;
+--- a/src/miner.cpp
++++ b/src/miner.cpp
+@@ -20,4 +20,5 @@
+ #include "policy/policy.h"
+ #include "pow.h"
++#include "pqdip360.h"
+ #include "primitives/transaction.h"
+ #include "script/standard.h"
+@@ -120,4 +121,5 @@
+     nBlockWeight = 4000;
+     nBlockSigOpsCost = 400;
++    nDIP360Units = 0;
+     fIncludeWitness = false;
+
+@@ -175,5 +177,5 @@
+     // TODO: replace this with a call to main to assess validity of a mempool
+     // transaction (which in most cases can be a no-op).
+-    fIncludeWitness = IsWitnessEnabled(pindexPrev, consensus) && fMineWitnessTx;
++    fIncludeWitness = IsWitnessEnabled(pindexPrev, consensus) && (fMineWitnessTx || dip360::Enabled());
+
+     addPriorityTxs();
+@@ -263,6 +265,9 @@
+ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& package)
+ {
++    unsigned int pending = nDIP360Units;
+     uint64_t nPotentialBlockSize = nBlockSize; // only used with fNeedSizeAccounting
+     BOOST_FOREACH (const CTxMemPool::txiter it, package) {
++        if (fIncludeWitness && !dip360::Charge(it->GetTx(), pending))
++            return false;
+         if (!IsFinalTx(it->GetTx(), nHeight, nLockTimeCutoff))
+             return false;
+@@ -282,4 +287,6 @@
+ bool BlockAssembler::TestForBlock(CTxMemPool::txiter iter)
+ {
++    unsigned int pending = nDIP360Units;
++    if (fIncludeWitness && !dip360::Charge(iter->GetTx(), pending)) return false;
+     if (nBlockWeight + iter->GetTxWeight() >= nBlockMaxWeight) {
+         // If the block is so close to full that no more txs will fit
+@@ -334,4 +341,6 @@
+ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
+ {
++    if (fIncludeWitness && !dip360::Charge(iter->GetTx(), nDIP360Units))
++        throw std::runtime_error("inconsistent DIP-360 template budget");
+     pblock->vtx.emplace_back(iter->GetSharedTx());
+     pblocktemplate->vTxFees.push_back(iter->GetFee());

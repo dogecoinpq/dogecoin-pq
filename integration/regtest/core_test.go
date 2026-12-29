@@ -104,6 +104,7 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
+	dipVersion                         int
 	pq, dual, listen, standard         bool
 	wallet                             bool
 	nativePreview, custody, hdPayments bool
@@ -207,6 +208,12 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	}
 	if opts.dual {
 		cmd.Args = append(cmd.Args, "-pqdual=1")
+	}
+	if opts.dipVersion != 0 {
+		cmd.Args = append(cmd.Args, "-pqdip360=1")
+		if opts.dipVersion == 2 {
+			cmd.Args = append(cmd.Args, "-pqdip360v2=1")
+		}
 	}
 	if opts.pq {
 		cmd.Args = append(cmd.Args, "-pqregtest=1")

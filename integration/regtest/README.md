@@ -59,6 +59,39 @@ and network context. Both ordinary decoders still reject the extended bytes.
 A shared funding block and matching digest do not establish P2P relay, validity
 of a PQ spend under stock rules, or any consensus activation mechanism.
 
+## Opt-in native DIP-360 witness experiment
+
+The [overlay](core/dip360.patch) applies after the two existing Core patches.
+Use a **fresh disposable Regtest data directory per profile**. Passing
+`-pqregtest=1 -pqdip360=1` selects only native OP_3 programs with 32-byte
+commitments. Adding `-pqdip360v2=1` selects OP_2 instead. Neither setting
+uses local Tx v3, the dual-spend wallet or the checksigpq registry.
+See [draft assumptions and digest vectors](../../docs/upstream-interop.md#raw-native-spend-experiment).
+The test uses ordinary transaction version 2 and nonstandard Regtest policy.
+
+* Every non-coinbase transaction carrying witness data must spend only the
+  selected native programs. The verifier checks actual prevouts, rejects
+  missing witnesses for either reserved program, and requires all signatures.
+  Witness commitments and ordinary Core chain and value checks remain in force.
+* The fixture charges 3, 5 and 20 units per ML-DSA-44, ML-DSA-87 and
+  SLH-DSA-SHA2-128s input respectively. **28 units per block** fits exactly
+  one of each for a boundary test. This deliberately small fixture has no
+  hardware calibration or proposed deployment value. It only meters this
+  profile. Core's existing size, weight and legacy limits remain separate.
+* The mempool checks each transaction. Mining checks packages and priority
+  entries against remaining space. Block connection independently preflights
+  all witness stacks and sums costs before invoking a PQ provider.
+  The [test](dip360_test.go) submits independent AuxPoW blocks, checks
+  witness commitment and signature failures, reconnects a valid block and
+  verifies that nine pending spends requiring 29 units span two blocks.
+
+Run `integration/regtest/core/run-linux.sh` with the documented build dependencies,
+or set `DOGECOIND_PQ` to the patched executable and run
+`go test -race -count=1 -v ./integration/regtest -run '^TestDIP360'`.
+This tests local RPC submission. Standard relay, peer negotiation, mixed
+witness types, public activation, wallet support and interoperability with
+another implementation's signed transactions remain outside this profile.
+
 ## Native dual-signature spend
 
 The same Linux runner executes `TestDualAdmissionAndRelay`. This test enables
