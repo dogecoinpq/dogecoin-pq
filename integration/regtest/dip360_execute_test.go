@@ -78,6 +78,9 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 			if sends == 1 {
 				return "", errors.New("lost reply")
 			}
+			if sends == 2 {
+				return "wrong acknowledgement", nil
+			}
 			return id, nil
 		},
 	}
@@ -94,18 +97,44 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 		transfer(t, n, legacy, []string{b})
 		return b
 	}
-	run(migration.ErrSubmissionUnknown)
+	if p := run(nil); !p.Waiting || p.Confirmed != 0 || signs != 1 || sends != 1 {
+		t.Fatal("lost acknowledgement did not reconcile")
+	}
+	_, before, err := migration.ResumeDIP360Regtest(r, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want error) migration.NativeProgress {
+		t.Helper()
+		got, err := migration.ReconcileDIP360Regtest(ctx, r, key, driver.Observe)
+		if !errors.Is(err, want) {
+			t.Fatal("reconciliation", err)
+		}
+		return got
+	}
+	if !check(nil).Waiting {
+		t.Fatal("expected mempool evidence")
+	}
+	_, after, err := migration.ResumeDIP360Regtest(r, key)
+	if err != nil || after.Count != before.Count {
+		t.Fatal("duplicate evidence appended")
+	}
 	for i := 0; i < 2; i++ {
 		if !run(nil).Waiting || sends != 1 || signs != 1 {
 			t.Fatal("duplicate after lost reply")
 		}
 	}
 	first := mine()
-	if p := run(nil); !p.Waiting || p.Confirmed != 1 || sends != 2 {
+	if p := check(nil); p.Waiting || p.Confirmed != 1 || signs != 1 || sends != 1 {
+		t.Fatal("observation signed the suffix")
+	}
+	run(migration.ErrSubmissionUnknown)
+	if p := check(nil); !p.Waiting || p.Confirmed != 1 || sends != 2 {
 		t.Fatal("next group not submitted")
 	}
 	n.must(t, "invalidateblock", nil, first)
 	legacy.must(t, "invalidateblock", nil, first)
+	check(migration.ErrBatchReview)
 	run(migration.ErrBatchReview)
 	n.must(t, "reconsiderblock", nil, first)
 	legacy.must(t, "reconsiderblock", nil, first)
@@ -115,6 +144,7 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 	mine()
 	run(migration.ErrSubmissionUnknown)
 	ctx = context.Background()
+	check(migration.ErrBatchReview)
 	run(migration.ErrBatchReview)
 	if signs != 3 || sends != 2 {
 		t.Fatal("blind replay")
@@ -133,5 +163,5 @@ func exerciseDriver(t *testing.T, n, legacy *node, r migration.JournalRequest, k
 	}
 	const total = 3*fixtureAmount/testCoin - 33
 	hdNativeBalance(t, n, 4, total, total)
-	t.Logf("DIP360 executor historical_1_14_6=%t: 3 signed groups, lost reply, rollback, post-sign cancellation and no automatic replay", historical)
+	t.Logf("DIP360 executor historical_1_14_6=%t: 3 signed groups, lost reply resolved automatically, wrong acknowledgement stopped, reorg and unseen signature required review, no replay", historical)
 }

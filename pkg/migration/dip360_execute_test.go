@@ -40,6 +40,24 @@ func TestNativeExecutorGuards(t *testing.T) {
 		Submit:  func(context.Context, string) (string, error) { t.Fatal("submitted invalid bytes"); return "", nil },
 	}
 	original := live
+	if got, err := ReconcileDIP360Regtest(t.Context(), r, key, d.Observe); err != nil || got != (NativeProgress{}) {
+		t.Fatal("unexpected initial progress", err)
+	}
+	unavailable := func(context.Context, []string) (NativeLive, error) {
+		return NativeLive{}, errors.New("sensitive node detail")
+	}
+	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, unavailable); err != ErrNativeDriver {
+		t.Fatal("observer details escaped")
+	}
+	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, nil); err != ErrNativeDriver {
+		t.Fatal("missing observer")
+	}
+	live.Unspent = append([]Coin(nil), inv.Unspent...)
+	live.Unspent[0].Amount = []byte("0.00000001")
+	if _, err := ReconcileDIP360Regtest(t.Context(), r, key, d.Observe); err != ErrBatchReview {
+		t.Fatal("changed amount")
+	}
+	live = original
 	for _, change := range []func(){
 		func() { live.Chain = "main" },
 		func() { live.Origin = strings.Repeat("01", 32) },
