@@ -86,6 +86,11 @@ func exerciseJob(t *testing.T, n, legacy *node, r migration.JournalRequest, key 
 			return id, err
 		}}
 	legacy.must(t, "walletpassphrase", nil, pass, 180)
+	crashAfterAdmission(t, r, key, driver)
+	snapshot, status, err := migration.ResumeDIP360Regtest(r, key)
+	if err != nil || status.Count != 2 || !status.Anchored || !inPool(t, n, snapshot.Observations[0].TxID) {
+		t.Fatal("missing admitted transaction or signed record")
+	}
 	start := func(interval time.Duration) *migration.NativeJob {
 		input := bytes.Clone(key)
 		j, err := migration.StartDIP360Job(t.Context(), r, input, driver, interval)
@@ -148,5 +153,5 @@ func exerciseJob(t *testing.T, n, legacy *node, r migration.JournalRequest, key 
 	}
 	const total = 3*fixtureAmount/testCoin - 22
 	hdNativeBalance(t, n, 4, total, total)
-	t.Logf("DIP360 background historical_1_14_6=%t: stopped at first barrier, reopened journal, poll, failure preserved progress and tip wake, two signatures and two submissions", historical)
+	t.Logf("DIP360 background historical_1_14_6=%t: child killed after admission, competing writers blocked, reopened journal, poll, failure preserved progress and tip wake, two signatures and two submissions", historical)
 }

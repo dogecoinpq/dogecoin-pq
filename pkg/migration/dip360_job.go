@@ -9,13 +9,14 @@ import (
 	"time"
 )
 
-var ErrNativeBusy = errors.New("migration: plan already executing in this process")
+var ErrNativeBusy = errors.New("migration: plan or store already in use")
 
 // A process-local guard covers the synchronous API and the worker, including
 // the wait between confirmations. Disk publication still checks the parent.
 var nativeJobs sync.Map
 
-func claimNative(id string) (func(), error) {
+func claimNative(r JournalRequest) (func(), error) {
+	id := r.PlanID
 	if len(id) != 64 {
 		return nil, ErrCheckpoint
 	}
@@ -27,7 +28,12 @@ func claimNative(id string) (func(), error) {
 	if _, loaded := nativeJobs.LoadOrStore(plan, struct{}{}); loaded {
 		return nil, ErrNativeBusy
 	}
-	return func() { nativeJobs.Delete(plan) }, nil
+	unlock, err := lockNativeStores(r)
+	if err != nil {
+		nativeJobs.Delete(plan)
+		return nil, err
+	}
+	return func() { unlock(); nativeJobs.Delete(plan) }, nil
 }
 
 // NativeJobStatus contains no addresses, identifiers or transaction bytes.
@@ -63,7 +69,7 @@ func StartDIP360Job(parent context.Context, r JournalRequest, key []byte, d Nati
 	if r.Head != "anchored" || r.Anchor == "" || r.Directory == "" || r.Append != nil || r.Restore != "" || len(key) != 32 {
 		return nil, ErrJournal
 	}
-	release, err := claimNative(r.PlanID)
+	release, err := claimNative(r)
 	if err != nil {
 		return nil, err
 	}

@@ -137,7 +137,7 @@ func observeNative(ctx context.Context, d NativeDriver, c *NativeCheckpoint) (Na
 // recorded signature from this invocation can reach Submit. A signed but
 // unseen transaction always requires independent reconciliation on resume.
 func ExecuteDIP360Regtest(ctx context.Context, r JournalRequest, key []byte, d NativeDriver) (NativeProgress, error) {
-	release, err := claimNative(r.PlanID)
+	release, err := claimNative(r)
 	if err != nil {
 		return NativeProgress{}, err
 	}

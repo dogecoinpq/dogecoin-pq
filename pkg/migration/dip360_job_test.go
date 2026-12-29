@@ -53,6 +53,18 @@ func TestNativeJobLifecycle(t *testing.T) {
 	if !j.Status().Running {
 		t.Fatal("missing active pass")
 	}
+	if _, err := JournalDIP360Regtest(r, key); err != nil {
+		t.Fatal("anchored read", err)
+	}
+	inspect := r
+	inspect.Head = "inspect"
+	if _, err := JournalDIP360Regtest(inspect, key); err != ErrAnchor {
+		t.Fatal("untrusted native inspection", err)
+	}
+	inspect.Anchor = ""
+	if _, err := JournalDIP360Regtest(inspect, key); err != ErrAnchor {
+		t.Fatal("unanchored native inspection", err)
+	}
 	r.PlanID = strings.ToUpper(r.PlanID)
 	if _, err := StartDIP360Job(t.Context(), r, key, d, 0); err != ErrNativeBusy {
 		t.Fatal("duplicate job")
@@ -84,4 +96,45 @@ func TestNativeJobLifecycle(t *testing.T) {
 	if retry.Status().Err != ErrNativeDriver {
 		t.Fatal("unsanitized driver exit")
 	}
+}
+
+func TestNativeStoreOwnership(t *testing.T) {
+	a := JournalRequest{Directory: journalDir(t), Anchor: journalDir(t), PlanID: strings.Repeat("12", 32)}
+	b := JournalRequest{Directory: journalDir(t), Anchor: a.Anchor, PlanID: strings.Repeat("13", 32)}
+	release, err := claimNative(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	if _, err := claimNative(b); err != ErrNativeBusy {
+		t.Fatal("shared receipts", err)
+	}
+	// A failed claim of the receipt store must also release the journal.
+	b.Anchor = journalDir(t)
+	other, err := claimNative(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+	b.Directory = a.Directory
+	if _, err := claimNative(b); err != ErrNativeBusy {
+		t.Fatal("shared journal", err)
+	}
+	b.Directory = a.Anchor
+	b.Head = strings.Repeat("ab", 32)
+	if _, err := JournalDIP360Regtest(b, make([]byte, 32)); err != ErrNativeBusy {
+		t.Fatal("pinned enrollment", err)
+	}
+	release()
+	release = nil
+	b.Directory = a.Directory
+	other, err = claimNative(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
 }
