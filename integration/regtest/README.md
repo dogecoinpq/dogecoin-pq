@@ -115,6 +115,35 @@ checks. The over-budget proposal must exit before this interval. Compare
 medians and maxima on each runner, retain bytes and input counts alongside
 units, and never use elapsed time as a pass criterion or a consensus rule.
 
+### Optional multidimensional block limits
+
+On a **fresh** native Regtest network add `-pqdip360limits=1` at every
+node. Version messages then also require temporary bit 26. Do not switch
+profiles on an existing data directory. With this option off the original
+28-unit rule remains unchanged.
+
+| Resource for non-coinbase native spends | Inclusive fixture ceiling |
+|---|---:|
+| Algorithm verification units | 28 |
+| Transactions | 6 |
+| Inputs | 8 |
+| Serialized witness stacks | 34,000 bytes |
+
+Count the CompactSize item count, each length and each payload per input.
+For example, ML-DSA-44 costs 3,742 stack bytes and ML-DSA-87 costs 7,229.
+The transaction marker, flag and coinbase nonce stay in Core's regular
+weight accounting. Charge all dimensions together before updating counters.
+Mempool checks apply to each candidate individually. Mining checks each
+package or priority entry against current block usage. Block connection
+preflights the full block independently of the miner.
+
+The [boundary tests](dip360_limits_test.go) isolate each resource. Nine
+ML-DSA-44 inputs fit the unit and byte ceilings. Five ML-DSA-87 inputs
+fit the unit and input ceilings. Seven small transactions fit the other
+three ceilings. Each must still fail. These small values exercise independent
+paths observed in the proposal measurements. They do not specify a public
+activation or a time bound for any machine.
+
 ## Native dual-signature spend
 
 The same Linux runner executes `TestDualAdmissionAndRelay`. This test enables
@@ -220,6 +249,63 @@ It verifies both signed transactions independently with the Go draft
 verifier. It also tests version isolation, locked inputs, wrong recipient
 IDs, reorgs and corrupted records. Run with `DOGECOIND_NATIVE_WALLET`
 pointing to the patched binary. Only synthetic Regtest coins are used.
+
+### Deterministic native witness wallet on Regtest
+
+The [HD experiment](core/pqnativehd.h) adds `-pqhdwallet` to the native
+wallet flags above. This is an isolated research profile. It does not
+change P2PQH, existing random slots, the dual wallet or stock Core RPCs.
+
+1. Unlock a disposable encrypted wallet, call `initdip360hd` once and
+   back up the wallet **after** initialization. Each selected version gets
+   a fresh 32-byte root at its native slot base plus 512. There is no seed
+   export, import or conversion from previous wallets. Keep the version,
+   account numbers and issued paths with the backup.
+2. Use `getdip360hdrecipient account branch index` for the address, script
+   and independently confirmable recipient ID. Account is a uint32.
+   Use branch 0 for receipts and reserve branch 1 for automatic change.
+   Each branch supports indices 0 through 15. A caller must track issuance.
+3. Run `getdip360hdbalance account` after syncing the active chain. Discovery
+   scans both branches, including spent change history. It excludes
+   coinbase and unconfirmed receipts. Locked and pending inputs are
+   unavailable. This synchronous scan holds the chain lock and fails
+   closed beyond 4,096 blocks, 64 MiB of blocks plus mempool transactions
+   or 10,000 available coins. Use only on small disposable networks.
+4. Call `plandip360payment account recipients fee_koinu` with one to eight
+   ordered `[address, recipient_id, integer_koinu]` rows and an explicit
+   positive fee within the wallet ceiling. Verify the payee IDs separately.
+   Review the selected inputs, amounts, fee, change and tip. The planner
+   checks all singles and up to 4,096 descending subset candidates, with
+   at most eight inputs. It prefers exact matches, then fewer inputs,
+   then smaller change. The search can miss a feasible subset. Dust is
+   never silently donated. Core still decides fee and relay policy.
+5. Pass the same arguments plus the returned `plan_id` to
+   `senddip360hdpayment`. The plan binds the tip, account, input amounts,
+   scripts and paths, fee and ordered unsigned transaction. Send replans
+   under lock, signs every input with SIGHASH_ALL and submits to Core.
+   Preview does not reserve inputs. A synchronous, non-overwriting keyed
+   change marker commits before submission. A failed broadcast can
+   consume an index. Payments needing change fail if all 16 are used.
+   A backup predating a marker cannot recover it if that payment is
+   absent from both the active chain and mempool. Avoid concurrent
+   senders or reusing old backups as independent wallets.
+
+The [derivation](core/pqhdderive.h) uses HKDF-SHA256 with no explicit salt
+and 32 output bytes. Info is ASCII `dogecoin-pq:regtest:dip360-hd:v1`,
+a zero byte, the version byte (2 or 3), the external ML-DSA-44 selector
+(1), then account, branch and index as big-endian uint32 values.
+The [Go and OpenSSL test](../../pkg/address/dip360_oracle_test.go) compares
+the public keys for both versions using ephemeral test roots.
+
+For this experiment we select `rdpq` from the
+[discussion's Regtest options](https://github.com/dogecoin/dogecoin/discussions/4139).
+The [Bech32m vectors](../../vectors/dip360_regtest.json) are local fixtures,
+not published upstream vectors. Encode one version word and the 32-byte
+external program converted to 52 words with zero padding. Reject other
+HRPs, mixed case, zero programs and the inactive version. The
+[round trip](dip360_hd_test.go) covers real relay, Go verification,
+restoring a pre-funding backup, spending recovered change and restoring
+a newer backup on an earlier tip.
 
 ### Encrypted native dual custody on Regtest
 

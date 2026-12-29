@@ -1,4 +1,4 @@
-// DIP-PQ-0005 profile 2. Also compiled by the standalone test oracle.
+// Separate dual and experimental native Regtest profiles. Also compiled by the standalone test oracle.
 #ifndef DOGECOIN_PQ_HD_DERIVE_H
 #define DOGECOIN_PQ_HD_DERIVE_H
 
@@ -22,6 +22,20 @@ inline bool HDExtractExpand(const unsigned char* input, const unsigned char* sal
         EVP_PKEY_CTX_set1_hkdf_key(ctx.get(), input, 32) == 1 &&
         EVP_PKEY_CTX_add1_hkdf_info(ctx.get(), info, infoSize) == 1 &&
         EVP_PKEY_derive(ctx.get(), out, &n) == 1 && n == 32;
+}
+
+// Private derivation only. The version and ML-DSA-44 selector are explicit.
+inline bool NativeComponent(const unsigned char* root, uint8_t version, uint32_t account,
+                            uint32_t branch, uint32_t index, unsigned char* out)
+{
+    if ((version != 2 && version != 3) || branch > 1) return false;
+    static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-hd:v1";
+    std::vector<unsigned char> info(domain, domain + sizeof(domain));
+    info.insert(info.end(), {version, 1});
+    for (uint32_t field : {account, branch, index})
+        for (int shift = 24; shift >= 0; shift -= 8)
+            info.push_back(static_cast<unsigned char>(field >> shift));
+    return HDExtractExpand(root, nullptr, 0, info.data(), info.size(), out);
 }
 
 inline bool DualProfileSeed(const unsigned char* root, unsigned char* out)

@@ -30,7 +30,30 @@ class NativeKey
 {
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
     Bytes pub;
+
+    void Init(CKeyingMaterial& seed)
+    {
+        WalletCheck(seed.size() == 32);
+        const auto& scheme = *dip360::Scheme(1);
+        OSSL_PARAM params[] = {OSSL_PARAM_construct_octet_string("seed", seed.data(), seed.size()),
+                               OSSL_PARAM_construct_end()};
+        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
+            EVP_PKEY_CTX_new_from_name(nullptr, scheme.name, nullptr), EVP_PKEY_CTX_free);
+        EVP_PKEY* raw = nullptr;
+        WalletCheck(ctx && EVP_PKEY_keygen_init(ctx.get()) == 1 &&
+                    EVP_PKEY_CTX_set_params(ctx.get(), params) == 1 && EVP_PKEY_generate(ctx.get(), &raw) == 1);
+        key.reset(raw);
+        pub.resize(scheme.key);
+        size_t n = pub.size();
+        WalletCheck(EVP_PKEY_get_raw_public_key(key.get(), pub.data(), &n) == 1 && n == pub.size());
+    }
 public:
+    explicit NativeKey(CKeyingMaterial seed)
+    {
+        RequireCustody();
+        Init(seed);
+    }
+
     explicit NativeKey(const UniValue& number, bool create = false)
     {
         AssertLockHeld(pwalletMain->cs_wallet);
@@ -46,18 +69,7 @@ public:
             db.Load(slot, sealed);
             WalletCheck(pwalletMain->CryptRegtestSlot(false, slot, seed, sealed));
         }
-        const auto& scheme = *dip360::Scheme(1);
-        OSSL_PARAM params[] = {OSSL_PARAM_construct_octet_string("seed", seed.data(), seed.size()),
-                               OSSL_PARAM_construct_end()};
-        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
-            EVP_PKEY_CTX_new_from_name(nullptr, scheme.name, nullptr), EVP_PKEY_CTX_free);
-        EVP_PKEY* raw = nullptr;
-        WalletCheck(ctx && EVP_PKEY_keygen_init(ctx.get()) == 1 &&
-                    EVP_PKEY_CTX_set_params(ctx.get(), params) == 1 && EVP_PKEY_generate(ctx.get(), &raw) == 1);
-        key.reset(raw);
-        pub.resize(scheme.key);
-        size_t n = pub.size();
-        WalletCheck(EVP_PKEY_get_raw_public_key(key.get(), pub.data(), &n) == 1 && n == pub.size());
+        Init(seed);
         if (create) {
             WalletCheck(pwalletMain->CryptRegtestSlot(true, slot, seed, sealed));
             db.Store(slot, sealed);
@@ -73,14 +85,14 @@ public:
         return CScript() << opcodetype(NativeOpcode()) << ToByteVector(commitment);
     }
 
-    void Sign(CMutableTransaction& tx, const CTxOut& prev) const
+    void Sign(CMutableTransaction& tx, const CTxOut& prev, uint32_t index = 0) const
     {
         AssertLockHeld(cs_main);
         RequireCustody();
-        auto& stack = tx.vin[0].scriptWitness.stack;
+        auto& stack = tx.vin.at(index).scriptWitness.stack;
         stack = {{1}, pub, {1}}; // SIGHASH_ALL, public key, ML-DSA-44
         const CTransaction draft(tx);
-        const uint256 digest = dip360::Summary(draft, *pcoinsTip).Digest(draft, 0, prev);
+        const uint256 digest = dip360::Summary(draft, *pcoinsTip).Digest(draft, index, prev);
         Bytes sig(dip360::Scheme(1)->sig);
         size_t n = sig.size();
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
@@ -211,9 +223,15 @@ static UniValue SendNativePayment(const JSONRPCRequest& request)
     return sendrawtransaction(submit);
 }
 
+} // namespace pqregtest
+
+#include "wallet/pqnativehd.h"
+
+namespace pqregtest {
 static void RegisterNativeWallet(CRPCTable& table)
 {
     if (!NativeWalletEnabled()) return;
+    if (GetBoolArg("-pqhdwallet", false)) RegisterNativeHD(table);
     static const CRPCCommand commands[] = {
         {"regtest", "createdip360key", &CreateNativeKey, false, {"slot"}},
         {"regtest", "getdip360recipient", &GetNativeRecipient, true, {"slot"}},
