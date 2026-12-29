@@ -52,5 +52,7 @@ else
   make -C "$work/src/src" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/interop.cpp" dip360-interop
   "$work/src/src/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
   go test -run '^TestInteropTransaction$' -cpu=1 -bench=InteropVerify -benchtime=1s -count=1 ./pkg/dip360
-  go test -race -count=1 -timeout=12m -v ./integration/regtest
+  # One deadline covers the entire serial suite, including wallet recovery
+  # and node teardown. Keep the 25-minute CI job and per-RPC limits intact.
+  go test -race -count=1 -timeout=18m -v ./integration/regtest
 fi
