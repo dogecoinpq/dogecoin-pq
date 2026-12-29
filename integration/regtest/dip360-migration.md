@@ -92,3 +92,30 @@ plan and receipts independently protected against rollback.
 
 The [executor test](dip360_execute_test.go) exercises three groups, lost
 acknowledgement after admission, a disconnect and cancellation after signing.
+
+## Background execution
+
+[StartDIP360Job](../../pkg/migration/dip360_job.go) starts the same approved
+execution loop in a goroutine. Use a cancellable context, one trusted driver
+per plan and one writer across all machines. The process guard rejects a
+second job or direct executor for the same plan, including while waiting
+for confirmations. It cannot coordinate separate processes or different
+plans spending the same inputs. Callbacks must have deadlines and honor
+cancellation. Never call a blocking wait on the job from its own callbacks.
+
+The first pass starts immediately. Notify after both nodes have caught up.
+Notifications coalesce. A zero interval disables polling. Otherwise the
+minimum is one second, measured from the end of each pass. Status exposes
+only the last successful progress, counters, running/finished flags and sanitized
+errors. A snapshot can go stale. Any error, including an uncertain relay,
+ends the job without a retry. Wait for Done and inspect Status before
+taking further action.
+
+Stop requests cancellation. Wait for Done before locking the signer or
+closing connections. In-flight callbacks must return first. A signed
+checkpoint may still be committed after cancellation. The worker clears
+its own journal key copy on exit. Protect the caller's copy separately.
+After restart explicitly start a new job with the approved ID, key and
+anchored stores. No restarted job may infer permission to resubmit an
+unseen signed transaction. The [node test](dip360_job_test.go) stops
+at the first confirmation barrier and exercises both polling and tip events.

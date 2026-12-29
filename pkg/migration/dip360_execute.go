@@ -123,6 +123,9 @@ func observeNative(ctx context.Context, d NativeDriver, c *NativeCheckpoint) (Na
 		}
 	}
 	live, err := d.Observe(ctx, ids)
+	if ctx.Err() != nil {
+		return NativeLive{}, ctx.Err()
+	}
 	if err != nil {
 		return NativeLive{}, ErrNativeDriver
 	}
@@ -134,6 +137,15 @@ func observeNative(ctx context.Context, d NativeDriver, c *NativeCheckpoint) (Na
 // recorded signature from this invocation can reach Submit. A signed but
 // unseen transaction always requires independent reconciliation on resume.
 func ExecuteDIP360Regtest(ctx context.Context, r JournalRequest, key []byte, d NativeDriver) (NativeProgress, error) {
+	release, err := claimNative(r.PlanID)
+	if err != nil {
+		return NativeProgress{}, err
+	}
+	defer release()
+	return executeNative(ctx, r, key, d)
+}
+
+func executeNative(ctx context.Context, r JournalRequest, key []byte, d NativeDriver) (NativeProgress, error) {
 	var progress NativeProgress
 	if d.Observe == nil || d.Sign == nil || d.Submit == nil {
 		return progress, ErrNativeDriver
@@ -190,6 +202,9 @@ func ExecuteDIP360Regtest(ctx context.Context, r JournalRequest, key []byte, d N
 			return progress, err
 		}
 		signed, err := d.Sign(ctx, raw)
+		if err != nil && signed == "" && ctx.Err() != nil {
+			return progress, ctx.Err()
+		}
 		if err != nil || len(signed) > 4096 {
 			return progress, ErrNativeDriver
 		}
@@ -198,6 +213,7 @@ func ExecuteDIP360Regtest(ctx context.Context, r JournalRequest, key []byte, d N
 			return progress, ErrNativeDriver
 		}
 		id := legacyDigest(wire)
+		clear(wire)
 		slices.Reverse(id[:])
 		txid := hex.EncodeToString(id[:])
 		c.Observations[i].SignedHex, c.Observations[i].TxID = signed, txid
