@@ -163,6 +163,41 @@ network, disk, UTXO lookup and chain processing. The [Core v2 block
 experiment](../integration/regtest/block_budget_test.go) measures a
 different path. No timing result changes a consensus constant.
 
+### Screening a constrained node
+
+Run the native benchmark above and keep its complete output in a file.
+For a separate portability experiment, build the test binary once on the
+build host. For example, Linux arm64 uses the following commands.
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -tags purego -c -o portable.test ./pkg/txv3
+```
+
+Copy the binary to a matching disposable test machine. For 32-bit ARMv7
+use GOARCH=arm and GOARM=7 at build time. Run on the target, saving the
+complete output. Analyze it on the build host with Python 3.
+
+```sh
+GOMAXPROCS=1 GOMEMLIMIT=32MiB GODEBUG=cpu.all=off ./portable.test \
+  -test.run '^$' -test.bench '^BenchmarkBlockInputVerification$' \
+  -test.benchtime=300ms -test.count=3 -test.cpu=1 > portable.log
+python3 tools/verification_budget.py --budget-ms 100 < portable.log
+```
+
+The memory setting is a soft Go runtime target. Feature switches affect
+optional optimizations where supported. These settings do not emulate
+another processor, clock rate, power draw or thermal environment. Record
+the hardware, build flags, Go version and operating conditions separately.
+Keep one run per file. Compare native and constrained runs on each device.
+
+The tool requires at least three samples per cell with equal counts across
+all ten cells. Each sample is a batch average. It reports medians and
+divides an illustrative allowance (100 ms in CI) by the slowest observed
+average per charged unit, rounding that time up to whole nanoseconds.
+An unusually slow run can dominate the estimate. It is neither a tail
+latency bound nor a throughput target. No timing threshold controls CI.
+These local v3 units must never be applied to DIP-360.
+
 ### Isolated DIP-360 witness check
 
 [VerifyBatch](../pkg/dip360/verify.go) implements the decoded witness layer
