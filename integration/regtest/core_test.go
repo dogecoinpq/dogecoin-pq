@@ -104,7 +104,7 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
-	dipLimits                          bool
+	dipLimits, dipDynamic              bool
 	strippedRPC, benchLog              bool
 	dipVersion                         int
 	pq, dual, listen, standard         bool
@@ -216,6 +216,9 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	}
 	if opts.dual {
 		cmd.Args = append(cmd.Args, "-pqdual=1")
+	}
+	if opts.dipDynamic {
+		cmd.Args = append(cmd.Args, "-pqdip360dynamic=1")
 	}
 	if opts.dipLimits {
 		cmd.Args = append(cmd.Args, "-pqdip360limits=1")

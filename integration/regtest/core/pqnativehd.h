@@ -8,6 +8,9 @@
 namespace pqregtest {
 namespace nativehd {
 constexpr uint32_t WINDOW = 16;
+constexpr uint32_t RANGE = 128;
+static bool Dynamic() { return GetBoolArg("-pqdip360dynamic", false); }
+static uint32_t Limit() { return Dynamic() ? RANGE : WINDOW; }
 static const std::string ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 static uint32_t Step(uint32_t sum, uint8_t symbol)
@@ -90,7 +93,7 @@ public:
 
     CKeyingMaterial Child(HDPosition path) const
     {
-        PlanCheck(path.branch <= 1 && path.index < WINDOW, "Outside native account window");
+        PlanCheck(path.branch <= 1 && path.index < Limit(), "Outside native account window");
         CKeyingMaterial seed(32);
         WalletCheck(NativeComponent(root.data(), NativeOpcode()-0x50, number, path.branch, path.index, seed.data()));
         return seed;
@@ -107,21 +110,111 @@ public:
                               msg.data(), msg.size(), id.begin(), 32, &n) && n == 32);
         return id;
     }
+
+    // Local DB identifiers are scoped to this root and account. Store no
+    // raw outpoints, plan IDs or destination scripts in reservation records.
+    uint256 Token(const char* label, const uint256& id, uint32_t index = 0) const
+    {
+        CDataStream data(SER_GETHASH, 0);
+        data << std::string(label) << number << id << index;
+        static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-state:v1";
+        Bytes msg(domain, domain+sizeof(domain));
+        msg.insert(msg.end(), data.begin(), data.end());
+        uint256 key;
+        size_t len = 0;
+        WalletCheck(EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, root.data(), root.size(),
+                              msg.data(), msg.size(), key.begin(), 32, &len) && len == 32);
+        return key;
+    }
 };
 
 class ChangeDB : public InputDB
 {
-public:
-    // Only DB_NOTFOUND means free. Database errors must abort planning.
-    bool Used(const uint256& id) { return Present(std::make_pair(std::string("dpqchange1"), id)); }
-    void Reserve(const uint256& id)
+    struct Holds {
+        std::vector<uint256> tokens;
+        template <typename Stream> void Serialize(Stream& s) const { s << tokens; }
+        template <typename Stream> void Unserialize(Stream& s)
+        {
+            const uint64_t n = ReadCompactSize(s);
+            WalletCheck(n && n <= 8);
+            tokens.resize(n);
+            for (auto& token : tokens) s >> token;
+            WalletCheck(s.empty());
+        }
+    };
+    using Key = std::pair<std::string,uint256>;
+    static Key Mark(const uint256& id) { return {"dpqchange1", id}; }
+    static Key LockKey(const uint256& id) { return {"dpqhold1", id}; }
+    static Key EpochKey(const uint256& id) { return {"dpqepoch1", id}; }
+    static Key PlanKey(const uint256& id) { return {"dpqintent1", id}; }
+    void Begin()
     {
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
-        WalletCheck(activeTxn && Write(std::make_pair(std::string("dpqchange1"), id), uint8_t(1), false));
+        WalletCheck(activeTxn);
+    }
+    void Commit()
+    {
         WalletCheck(TxnCommit());
         IncrementUpdateCounter();
     }
+public:
+    bool Used(const uint256& id) { return Present(Mark(id)); }
+    void Burn(const std::vector<uint256>& ids)
+    {
+        Begin();
+        for (const auto& id : ids)
+            if (!Used(id)) WalletCheck(Write(Mark(id), uint8_t(1), false));
+        Commit();
+    }
+    uint256 Epoch(const uint256& id)
+    {
+        uint256 epoch;
+        if (Present(EpochKey(id))) WalletCheck(Read(EpochKey(id), epoch) && !epoch.IsNull());
+        return epoch;
+    }
+    bool HeldByOther(const uint256& id, const uint256& owner)
+    {
+        if (!Present(LockKey(id))) return false;
+        uint256 stored;
+        WalletCheck(Read(LockKey(id), stored) && !stored.IsNull());
+        return owner.IsNull() || CRYPTO_memcmp(owner.begin(), stored.begin(), 32) != 0;
+    }
+    bool Reserved(const uint256& owner) { return Present(PlanKey(owner)); }
+    void Hold(const uint256& owner, const std::vector<uint256>& tokens)
+    {
+        Begin();
+        WalletCheck(!owner.IsNull() && !tokens.empty() && tokens.size() <= 8);
+        PlanCheck(!Reserved(owner), "Payment already reserved");
+        for (const auto& token : tokens) WalletCheck(Write(LockKey(token), owner, false));
+        WalletCheck(Write(PlanKey(owner), Holds{tokens}, false));
+        Commit();
+    }
+    void Release(const uint256& owner)
+    {
+        Begin();
+        PlanCheck(Reserved(owner), "Unknown native reservation");
+        Holds holds;
+        WalletCheck(Read(PlanKey(owner), holds));
+        for (const auto& token : holds.tokens) {
+            WalletCheck(!HeldByOther(token, owner) && Erase(LockKey(token)));
+            // A cancelled preview cannot release or sign a later identical intent.
+            uint256 epoch;
+            GetStrongRandBytes(epoch.begin(), 32);
+            WalletCheck(!epoch.IsNull() && Write(EpochKey(token), epoch));
+        }
+        WalletCheck(Erase(PlanKey(owner)));
+        Commit();
+    }
 };
+
+static uint256 ReadPlan(const UniValue& value)
+{
+    PlanCheck(value.isStr() && value.get_str().size() == 64 && IsHex(value.get_str()), "Expected plan ID");
+    const auto bytes = ParseHex(value.get_str());
+    uint256 id;
+    std::copy(bytes.begin(), bytes.end(), id.begin());
+    return id;
+}
 
 static UniValue Init(const JSONRPCRequest& r)
 {
@@ -146,7 +239,11 @@ static UniValue Recipient(const JSONRPCRequest& r)
     NativeRequest(r, 3, "getdip360hdrecipient account branch index");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     Account account(r.params[0]);
-    const CScript script = NativeKey(account.Child({PathNumber(r.params[1]), PathNumber(r.params[2])})).Script();
+    // Keep the original read-only lookup contract. Higher addresses are
+    // issued durably, never by jumping directly to an unrecorded path.
+    HDPosition path{PathNumber(r.params[1]), PathNumber(r.params[2])};
+    const CScript script = NativeKey(account.Child(path)).Script();
+    PlanCheck(path.index < WINDOW || ChangeDB().Used(account.Marker(script)), "Use sequential native issuance");
     UniValue out(UniValue::VOBJ);
     out.pushKV("address", Address(script));
     out.pushKV("script", HexStr(script));
@@ -159,60 +256,60 @@ struct Coin
     COutPoint point;
     CTxOut prev;
     HDPosition path;
+    uint256 token;
 };
 
 struct View
 {
     std::map<CScript, HDPosition> paths;
-    CScript change[WINDOW];
-    bool seen[WINDOW] = {};
+    CScript change[RANGE];
+    bool seen[RANGE] = {};
+    uint32_t next[2] = {}, derived[2] = {};
     std::vector<Coin> coins;
-    CAmount confirmed = 0, available = 0;
+    CAmount confirmed = 0, available = 0, reserved = 0;
 
-    void Observe(const CTransaction& tx, bool pending)
+    // Remember spent and pending programs as well as live coins, so issuance
+    // never depends solely on the UTXO set. Read each active block once.
+    using History = std::map<CScript, std::vector<COutPoint>>;
+    static void Observe(History& history, const CTransaction& tx, bool pending, size_t& total)
     {
-        CCoins chain, live;
-        bool loaded = false;
         for (unsigned i = 0; i < tx.vout.size(); ++i) {
-            const CTxOut& prev = tx.vout[i];
-            const auto it = paths.find(prev.scriptPubKey);
-            if (it == paths.end()) continue;
-            const HDPosition path = it->second;
-            if (path.branch) seen[path.index] = true;
-            if (pending || tx.IsCoinBase()) continue;
-            const auto& id = tx.GetHash();
-            if (!loaded) {
-                if (!pcoinsTip->GetCoins(id, chain)) {
-                    // A fully spent transaction still consumes its change paths.
-                    pending = true;
-                    continue;
-                }
-                live = chain;
-                mempool.pruneSpent(id, live);
-                loaded = true;
-            }
-            if (!chain.IsAvailable(i)) continue;
-            WalletCheck(chain.vout[i] == prev && MoneyRange(prev.nValue) && prev.nValue <= MAX_MONEY-confirmed);
-            confirmed += prev.nValue;
-            if (!live.IsAvailable(i) || pwalletMain->IsLockedCoin(id, i) || !prev.nValue) continue;
-            WalletCheck(coins.size() < MAX_HD_COINS);
-            available += prev.nValue;
-            coins.push_back({COutPoint(id, i), prev, path});
+            const auto& script = tx.vout[i].scriptPubKey;
+            if (script.size() != 34 || script[0] != NativeOpcode() || script[1] != 32) continue;
+            WalletCheck(++total <= 100000);
+            auto& points = history[script];
+            if (!pending && !tx.IsCoinBase()) points.emplace_back(tx.GetHash(), i);
         }
     }
 
-    explicit View(const Account& account)
+    void Collect(const Account& account, ChangeDB& db, const uint256& owner,
+                 const CScript& script, HDPosition path, const COutPoint& point)
+    {
+        const CCoins* chain = pcoinsTip->AccessCoins(point.hash);
+        if (!chain || !chain->IsAvailable(point.n)) return;
+        const auto& prev = chain->vout[point.n];
+        WalletCheck(!chain->IsCoinBase() && prev.scriptPubKey == script && MoneyRange(prev.nValue) &&
+                    prev.nValue <= MAX_MONEY-confirmed);
+        confirmed += prev.nValue;
+        if (mempool.mapNextTx.find(point) != mempool.mapNextTx.end() ||
+            pwalletMain->IsLockedCoin(point.hash, point.n) || !prev.nValue) return;
+        const auto token = account.Token("input", point.hash, point.n);
+        if (db.HeldByOther(token, owner)) {
+            reserved += prev.nValue;
+            return;
+        }
+        WalletCheck(coins.size() < MAX_HD_COINS);
+        available += prev.nValue;
+        coins.push_back({point, prev, path, token});
+    }
+
+    explicit View(const Account& account, const uint256& owner = uint256(),
+                  uint32_t receiveFloor = 0, uint32_t changeFloor = 0)
     {
         AssertLockHeld(cs_main);
         AssertLockHeld(mempool.cs);
-        for (uint32_t branch : {0U, 1U}) {
-            for (uint32_t i = 0; i < WINDOW; ++i) {
-                HDPosition path{branch, i};
-                CScript script = NativeKey(account.Child(path)).Script();
-                WalletCheck(paths.emplace(script, path).second);
-                if (branch) change[i] = script;
-            }
-        }
+        History history;
+        size_t total = 0;
         WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
         uint64_t bytes = 0;
         for (int h = 1; h <= chainActive.Height(); ++h) {
@@ -220,7 +317,7 @@ struct View
             WalletCheck(ReadBlockFromDisk(block, chainActive[h], Params().GetConsensus(h)));
             bytes += ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
             WalletCheck(bytes <= 64*1024*1024);
-            for (const auto& tx : block.vtx) Observe(*tx, false);
+            for (const auto& tx : block.vtx) Observe(history, *tx, false, total);
         }
         std::vector<uint256> pending;
         mempool.queryHashes(pending);
@@ -229,11 +326,81 @@ struct View
             WalletCheck(bool(tx));
             bytes += ::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION);
             WalletCheck(bytes <= 64*1024*1024);
-            Observe(*tx, true);
+            Observe(history, *tx, true, total);
+        }
+        ChangeDB db;
+        for (uint32_t branch : {0U, 1U}) {
+            // The original 16 explicit receiving addresses may already have
+            // been handed out even if no transaction has reached this node.
+            if (Dynamic()) next[branch] = branch ? changeFloor : std::max(WINDOW, receiveFloor);
+            for (uint32_t i = 0; i < Limit() && i < next[branch]+WINDOW; ++i) {
+                HDPosition path{branch, i};
+                CScript script = NativeKey(account.Child(path)).Script();
+                WalletCheck(paths.emplace(script, path).second);
+                const auto found = history.find(script);
+                const bool used = found != history.end() || db.Used(account.Marker(script));
+                if (branch) {
+                    change[i] = script;
+                    seen[i] = used;
+                }
+                if (used) next[branch] = std::max(next[branch], i+1);
+                derived[branch] = i+1;
+                if (found != history.end())
+                    for (const auto& point : found->second) Collect(account, db, owner, script, path, point);
+            }
         }
         RequireCustody();
     }
 };
+
+static UniValue Range(const JSONRPCRequest& r, bool issue)
+{
+    NativeRequest(r, issue ? 1 : 3, issue ? "getnewdip360hdrecipient account" :
+                  "recoverdip360hd account receive_count change_count");
+    LOCK(cs_main);
+    LOCK(pwalletMain->cs_wallet);
+    LOCK(cs_nWalletUnlockTime);
+    LOCK(mempool.cs);
+    Account account(r.params[0]);
+    const uint32_t floor = issue ? 0 : PathNumber(r.params[1]);
+    const uint32_t change = issue ? 0 : PathNumber(r.params[2]);
+    PlanCheck(floor <= RANGE && change <= RANGE, "Native recovery count exceeds limit");
+    View view(account, uint256(), floor, change);
+    const uint32_t receive = view.next[0] + (issue ? 1 : 0);
+    PlanCheck(receive <= RANGE, "Native receive range exhausted");
+    std::vector<uint256> marks;
+    UniValue out(UniValue::VOBJ);
+    for (uint32_t branch : {0U, 1U}) {
+        const auto count = std::max(view.next[branch], branch ? change : receive);
+        for (uint32_t i = 0; i < count; ++i) {
+            const CScript script = NativeKey(account.Child({branch, i})).Script();
+            marks.push_back(account.Marker(script));
+            if (issue && !branch && i+1 == receive) {
+                out.pushKV("address", Address(script));
+                out.pushKV("script", HexStr(script));
+                out.pushKV("recipient_id", HexStr(NativeID(script)));
+                out.pushKV("index", int64_t(i));
+            }
+        }
+        out.pushKV(branch ? "change_count" : "receive_count", int64_t(count));
+    }
+    RequireCustody();
+    ChangeDB().Burn(marks);
+    return out;
+}
+
+static UniValue Issue(const JSONRPCRequest& r) { return Range(r, true); }
+static UniValue Recover(const JSONRPCRequest& r) { return Range(r, false); }
+
+static UniValue Release(const JSONRPCRequest& r)
+{
+    NativeRequest(r, 2, "releasedip360payment account plan_id");
+    LOCK(cs_main);
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    Account account(r.params[0]);
+    ChangeDB().Release(account.Token("plan", ReadPlan(r.params[1])));
+    return UniValue(true);
+}
 
 static UniValue Balance(const JSONRPCRequest& r)
 {
@@ -248,6 +415,11 @@ static UniValue Balance(const JSONRPCRequest& r)
     out.pushKV("bestblock", chainActive.Tip()->GetBlockHash().GetHex());
     out.pushKV("confirmed_koinu", view.confirmed);
     out.pushKV("available_koinu", view.available);
+    out.pushKV("reserved_koinu", view.reserved);
+    out.pushKV("receive_scanned", int64_t(view.derived[0]));
+    out.pushKV("change_scanned", int64_t(view.derived[1]));
+    out.pushKV("next_receive", int64_t(view.next[0]));
+    out.pushKV("next_change", int64_t(view.next[1]));
     return out;
 }
 
@@ -259,9 +431,47 @@ static CAmount Amount(const UniValue& value)
     return n;
 }
 
+// The native envelope has fixed-width ML-DSA-44 stacks. Count the two
+// witness marker/flag bytes once, and round the whole weight up to vbytes.
+static unsigned int VSize(size_t inputs, size_t outputs)
+{
+    return 10 + 41*inputs + 43*outputs + (2 + 3742*inputs + 3)/4;
+}
+
+struct Price
+{
+    CAmount cap, rate = 0;
+    bool automatic;
+
+    explicit Price(const UniValue& arg) : automatic(arg.isObject())
+    {
+        if (automatic) {
+            PlanCheck(arg.size() == 1, "Expected max_fee_koinu");
+            cap = Amount(arg["max_fee_koinu"]);
+        } else cap = Amount(arg);
+        PlanCheck(cap <= maxTxFee, "Fee exceeds wallet limit");
+    }
+
+    void Quote()
+    {
+        if (!automatic) return;
+        const int64_t mb = GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE);
+        WalletCheck(mb > 0 && uint64_t(mb) <= SIZE_MAX/1000000);
+        rate = std::max({CWallet::minTxFee.GetFeePerK(), minRelayTxFeeRate.GetFeePerK(),
+                         payTxFee.GetFeePerK(), mempool.GetMinFee(size_t(mb)*1000000).GetFeePerK()});
+        WalletCheck(rate > 0 && rate <= (INT64_MAX-999)/VSize(8, 9));
+    }
+
+    CAmount Fee(size_t inputs, size_t outputs) const
+    {
+        return automatic ? (rate*VSize(inputs, outputs)+999)/1000 : cap;
+    }
+};
+
 // Evaluate all singles and descending prefixes, then a bounded subset search.
 // Prefer exact matches, fewer signatures and smaller change, in that order.
-static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, CAmount& change)
+static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, size_t recipients,
+                                const Price& price, CAmount& fee, CAmount& change)
 {
     std::sort(coins.begin(), coins.end(), [](const Coin& a, const Coin& b) {
         return a.prev.nValue == b.prev.nValue ? a.point < b.point : a.prev.nValue > b.prev.nValue;
@@ -269,11 +479,18 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, CAmoun
     std::vector<Coin> best, current;
     auto consider = [&](CAmount sum) {
         if (sum < target) return false;
-        const CAmount left = sum-target;
-        if (left && left < std::max(CWallet::discardThreshold, nDustLimit)) return false;
+        const CAmount remainder = sum-target;
+        CAmount cost = price.Fee(current.size(), recipients);
+        if (remainder != cost) {
+            cost = price.Fee(current.size(), recipients+1);
+            if (remainder <= cost || remainder-cost < std::max(CWallet::discardThreshold, nDustLimit)) return false;
+        }
+        if (cost > price.cap) return false;
+        const CAmount left = remainder-cost;
         if (best.empty() || std::make_tuple(left != 0, current.size(), left) <
                             std::make_tuple(change != 0, best.size(), change)) {
             best = current;
+            fee = cost;
             change = left;
         }
         return true;
@@ -299,16 +516,17 @@ static std::vector<Coin> Select(std::vector<Coin>& coins, CAmount target, CAmoun
     return best;
 }
 
-static UniValue Payment(const JSONRPCRequest& r, bool send)
+static UniValue Payment(const JSONRPCRequest& r, bool send, bool hold = false)
 {
-    NativeRequest(r, send ? 4 : 3, send ? "senddip360hdpayment account recipients fee_koinu plan_id" :
+    NativeRequest(r, (send || hold) ? 4 : 3, hold ? "reservedip360payment account recipients fee_koinu plan_id" :
+                                         send ? "senddip360hdpayment account recipients fee_koinu plan_id" :
                                          "plandip360payment account recipients fee_koinu");
     const auto& rows = r.params[1];
-    const CAmount fee = Amount(r.params[2]);
-    PlanCheck(rows.isArray() && rows.size() && rows.size() <= 8 && fee <= maxTxFee, "Invalid payment or fee");
+    Price price(r.params[2]);
+    PlanCheck(rows.isArray() && rows.size() && rows.size() <= 8, "Invalid payment or fee");
     CMutableTransaction tx;
     tx.nVersion = 2;
-    CAmount target = fee;
+    CAmount target = 0;
     std::set<CScript> destinations;
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& row = rows[i];
@@ -322,48 +540,63 @@ static UniValue Payment(const JSONRPCRequest& r, bool send)
         target += amount;
     }
     LOCK(cs_main);
+    uint256 owner;
+    bool consume = false;
     {
         LOCK(pwalletMain->cs_wallet);
         LOCK(cs_nWalletUnlockTime);
         LOCK(mempool.cs);
         Account account(r.params[0]);
-        View view(account);
+        ChangeDB db;
+        if (send || hold) owner = account.Token("plan", ReadPlan(r.params[3]));
+        consume = send && db.Reserved(owner);
+        View view(account, consume ? owner : uint256());
+        price.Quote();
         for (const auto& dest : destinations)
             PlanCheck(!view.paths.count(dest), "Unexpected same-account destination");
-        CAmount change = 0;
-        const auto selected = Select(view.coins, target, change);
+        CAmount fee = 0, change = 0;
+        const auto selected = Select(view.coins, target, rows.size(), price, fee, change);
+        std::vector<uint256> tokens;
         CDataStream data(SER_GETHASH, 0);
         const uint256 tip = chainActive.Tip()->GetBlockHash();
-        data << tip << account.number << fee;
+        data << tip << account.number << fee << price.cap << price.rate << uint32_t(selected.size());
         UniValue inputs(UniValue::VARR);
         for (const auto& coin : selected) {
             tx.vin.emplace_back(coin.point);
-            data << coin.prev << coin.path.branch << coin.path.index;
+            tokens.push_back(coin.token);
+            data << coin.prev << coin.path.branch << coin.path.index << db.Epoch(coin.token);
             UniValue row(UniValue::VOBJ);
             row.pushKV("txid", coin.point.hash.GetHex());
             row.pushKV("vout", int64_t(coin.point.n));
             row.pushKV("value_koinu", coin.prev.nValue);
             inputs.push_back(row);
         }
-        ChangeDB db;
-        uint256 marker;
+        std::vector<uint256> marks;
         std::string address;
         if (change) {
-            for (uint32_t i = 0; i < WINDOW; ++i) {
-                if (view.seen[i]) continue;
-                marker = account.Marker(view.change[i]);
-                if (db.Used(marker)) continue;
-                address = Address(view.change[i]);
-                tx.vout.emplace_back(change, view.change[i]);
-                break;
-            }
-            PlanCheck(!address.empty(), "Native change window exhausted");
+            uint32_t i = Dynamic() ? view.next[1] : 0;
+            while (i < view.derived[1] && view.seen[i]) ++i;
+            PlanCheck(i < view.derived[1], "Native change window exhausted");
+            address = Address(view.change[i]);
+            tx.vout.emplace_back(change, view.change[i]);
+            // Persist the entire discovered prefix even if a subsequent
+            // reorg removes every transaction that extended the window.
+            for (uint32_t j = Dynamic() ? 0 : i; j <= i; ++j)
+                marks.push_back(account.Marker(view.change[j]));
         }
+        const auto size = VSize(selected.size(), tx.vout.size());
+        if (price.automatic) WalletCheck(fee >= CWallet::GetRequiredFee(tx, size) && fee <= price.cap);
         data << tx;
-        static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-plan:v1";
+        static const unsigned char domain[] = "dogecoin-pq:regtest:dip360-plan:v2";
         uint256 id;
         CSHA256().Write(domain, sizeof(domain)).Write(reinterpret_cast<const unsigned char*>(data.data()),
                                                      data.size()).Finalize(id.begin());
+        if (hold || send) CheckID(r.params[3], id);
+        if (hold) {
+            RequireCustody();
+            db.Hold(owner, tokens);
+            return UniValue(true);
+        }
         if (!send) {
             UniValue out(UniValue::VOBJ);
             out.pushKV("plan_id", HexStr(id));
@@ -371,11 +604,12 @@ static UniValue Payment(const JSONRPCRequest& r, bool send)
             out.pushKV("inputs", inputs);
             out.pushKV("recipients", rows);
             out.pushKV("fee_koinu", fee);
+            out.pushKV("vsize", int64_t(size));
+            out.pushKV("rate_koinu_per_kvb", price.rate);
             out.pushKV("change_koinu", change);
             out.pushKV("change_address", address);
             return out;
         }
-        CheckID(r.params[3], id);
         for (size_t i = 0; i < selected.size(); ++i) {
             const auto& coin = selected[i];
             NativeKey key(account.Child(coin.path));
@@ -384,14 +618,23 @@ static UniValue Payment(const JSONRPCRequest& r, bool send)
         }
         RequireCustody();
         // Never roll this back on relay failure or reorg.
-        if (change) db.Reserve(marker);
+        WalletCheck(GetVirtualTransactionSize(CTransaction(tx)) == size);
+        if (change) db.Burn(marks);
     }
     JSONRPCRequest submit;
     submit.params = UniValue(UniValue::VARR);
     submit.params.push_back(EncodeHexTx(tx));
-    return sendrawtransaction(submit);
+    const auto result = sendrawtransaction(submit);
+    // On crash or failed admission the durable hold survives. A successful
+    // submission transfers protection to Core's mempool under cs_main.
+    if (consume) {
+        LOCK(pwalletMain->cs_wallet);
+        ChangeDB().Release(owner);
+    }
+    return result;
 }
 
+static UniValue Hold(const JSONRPCRequest& r) { return Payment(r, false, true); }
 static UniValue Plan(const JSONRPCRequest& r) { return Payment(r, false); }
 static UniValue Send(const JSONRPCRequest& r) { return Payment(r, true); }
 } // namespace nativehd
@@ -399,6 +642,8 @@ static UniValue Send(const JSONRPCRequest& r) { return Payment(r, true); }
 static void RegisterNativeHD(CRPCTable& table)
 {
     static const CRPCCommand commands[] = {
+        {"regtest", "reservedip360payment", &nativehd::Hold, false, {"account","recipients","fee_koinu","plan_id"}},
+        {"regtest", "releasedip360payment", &nativehd::Release, false, {"account","plan_id"}},
         {"regtest", "initdip360hd", &nativehd::Init, false, {}},
         {"regtest", "getdip360hdrecipient", &nativehd::Recipient, true, {"account","branch","index"}},
         {"regtest", "getdip360hdbalance", &nativehd::Balance, true, {"account"}},
@@ -406,6 +651,13 @@ static void RegisterNativeHD(CRPCTable& table)
         {"regtest", "senddip360hdpayment", &nativehd::Send, false, {"account","recipients","fee_koinu","plan_id"}}
     };
     for (const auto& command : commands) table.appendCommand(command.name, &command);
+    if (nativehd::Dynamic()) {
+        static const CRPCCommand dynamic[] = {
+            {"regtest", "getnewdip360hdrecipient", &nativehd::Issue, false, {"account"}},
+            {"regtest", "recoverdip360hd", &nativehd::Recover, false, {"account","receive_count","change_count"}}
+        };
+        for (const auto& command : dynamic) table.appendCommand(command.name, &command);
+    }
 }
 } // namespace pqregtest
 #endif
