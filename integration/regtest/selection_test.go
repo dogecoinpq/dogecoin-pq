@@ -148,7 +148,7 @@ func TestAutomaticDualPayment(t *testing.T) {
 		t.Skip("requires the wallet-enabled Regtest overlay")
 	}
 	old := startNode(t, bin, options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true})
-	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex", "startdualscan", "getdualscan", "canceldualscan"} {
+	for _, method := range []string{"discoverdualhd", "plandualpayment", "signdualplan", "releasedualinputs", "getdualreservation", "retiredualinputs", "cleardualindex", "startdualscan", "getdualscan", "canceldualscan", "startdualbatch", "resumedualscan"} {
 		expectWalletError(t, old, -32601, method)
 	}
 	opts := options{wallet: true, pq: true, dual: true, custody: true, hdPayments: true, multiDual: true}
@@ -297,11 +297,12 @@ func TestAutomaticDualPayment(t *testing.T) {
 	expectWalletError(t, alice, -8, sign, 7, requests, cap, p.ID)
 	const status, retire = "getdualreservation", "retiredualinputs"
 	type snapshot struct {
-		State  string
-		Tip    string `json:"bestblock"`
-		Depth  int    `json:"confirmations"`
-		Retire bool   `json:"can_retire"`
-		Txid   string
+		Archive int `json:"archive_bytes"`
+		State   string
+		Tip     string `json:"bestblock"`
+		Depth   int    `json:"confirmations"`
+		Retire  bool   `json:"can_retire"`
+		Txid    string
 	}
 	inspect := func(n *node, want string, depth int) snapshot {
 		t.Helper()
@@ -376,6 +377,37 @@ func TestAutomaticDualPayment(t *testing.T) {
 	repaired.must(t, "walletpassphrase", nil, pass, 300)
 	expectWalletError(t, repaired, -4, "discoverdualhd", 7)
 	expectWalletError(t, repaired, -4, plan, 7, requests, cap)
+	// The damaged value can occur anywhere in the database. Only its
+	// scoped job should fail, while both full-account operations above fail.
+	failures := 0
+	for shard := 0; shard < 16; shard++ {
+		var jobs []string
+		repaired.must(t, "startdualbatch", &jobs, []int{7}, 4096, shard)
+		awaitNode(t, "scoped authentication", func() bool {
+			var page scanPage
+			repaired.must(t, "getdualscan", &page, jobs[0], 0)
+			switch page.State {
+			case "running":
+				return false
+			case "failed":
+				failures++
+				if page.Outputs != nil || page.Confirmed != nil {
+					t.Fatal("failed shard exposed results")
+				}
+			case "complete":
+				if page.Pages != 1 || page.Shard == nil || *page.Shard != shard || page.Source != "wallet" {
+					t.Fatal("unexpected scoped index load")
+				}
+			default:
+				t.Fatal("unexpected shard state")
+			}
+			return true
+		})
+	}
+	if failures != 1 {
+		t.Fatalf("expected one damaged page, got %d", failures)
+	}
+	t.Log("one damaged shard rejected independently, 15 authenticated pages readable")
 	repaired.must(t, "cleardualindex", nil)
 	checkSource(discover(t, repaired, 7, total, 0), "derived", len(history))
 	if inspect(repaired, "held", 0) != initial {
@@ -451,16 +483,48 @@ func TestAutomaticDualPayment(t *testing.T) {
 	expectWalletError(t, alice, -8, retire, p.ID, fifth.Tip, true)
 	expectWalletError(t, alice, -8, retire, p.ID, sixth.Tip, false)
 	alice.must(t, retire, nil, p.ID, sixth.Tip, true)
-	inspect(alice, "retired", 6)
+	if archived := inspect(alice, "retired", 6); archived.Archive != 112 || archived.Txid != sixth.Txid {
+		t.Fatal("expected two inputs with one shared parent and the original spend")
+	}
+	t.Log("two-input retirement payload compressed from 141 to 112 bytes, excluding DB keys")
 	// Restore the retired wallet on a longer fork without that transaction.
 	// The legacy signer must see the holds even before discovery runs.
 	alice.must(t, "backupwallet", nil, backupName)
+	// An invalid repeat mask must fail closed on restore. The separate
+	// forward guards still protect the inputs even with an unreadable plan.
+	archive, err := os.ReadFile(filepath.Join(alice.backupDir, backupName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spendID := wireID(t, sixth.Txid)
+	prefix := append([]byte{0, 1, 2, 2}, spendID[:]...)
+	posArchive := bytes.Index(archive, prefix)
+	if posArchive < 0 {
+		t.Fatal("missing versioned archive")
+	}
+	archive[posArchive+3] |= 1
+	corrupt := &node{backupDir: t.TempDir(), stopped: true}
+	if err := os.WriteFile(filepath.Join(corrupt.backupDir, backupName), archive, 0600); err != nil {
+		t.Fatal(err)
+	}
+	clear(archive)
+	badOpts := saved
+	badOpts.restore = corrupt
+	badArchive := startNode(t, bin, badOpts)
+	transfer(t, alice, badArchive, history)
+	badArchive.must(t, "walletpassphrase", nil, pass, 300)
+	expectWalletError(t, badArchive, -4, status, p.ID)
+	expectWalletError(t, badArchive, -4, release, p.ID, true)
+	discover(t, badArchive, 7, total, 0)
+	t.Log("invalid archive mask refused without freeing inputs")
 	fork := startNode(t, bin, saved)
 	transfer(t, alice, fork, history)
 	mineBlocks(t, fork, 7, 1)
 	fork.must(t, "walletpassphrase", nil, pass, 300)
 	expectWalletError(t, fork, -8, "signdualpayment", parent, 0, []int{7, 0, 257}, r1.Script, r1.ID, migrated, testCoin)
-	inspect(fork, "held", 0)
+	if restored := inspect(fork, "held", 0); restored.Archive != 112 || restored.Txid != sixth.Txid {
+		t.Fatal("lost archived inputs on alternate chain")
+	}
 	discover(t, fork, 7, total, 0)
 	expectWalletError(t, fork, -8, plan, 7, requests, cap)
 	fork.must(t, release, nil, p.ID, true)
@@ -479,6 +543,12 @@ func TestAutomaticDualPayment(t *testing.T) {
 	alternate := mineBlocks(t, clone, 1, 1)
 	transfer(t, clone, bob, alternate)
 	checkReads(discover(t, bob, 41, 0, 0), 1)
+	// Leave both jobs paused. The test harness requires a clean Core exit.
+	var paused []string
+	fork.must(t, "startdualbatch", &paused, []int{7, 8}, 1, 0)
+	for _, id := range paused {
+		waitScan(t, fork, id, "paused")
+	}
 	t.Logf("restored sparse HD account, verified two dual inputs, two payments and change; %d bytes <= %d, %d koinu fee; stock block and reorg confirmed", len(raw), p.Limit, p.Fee)
 }
 
