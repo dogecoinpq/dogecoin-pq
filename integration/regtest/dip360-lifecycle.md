@@ -33,8 +33,8 @@ issuing addresses or changing reservations.
   permanently consume slots. Check the account and counts before use.
   Resolve outstanding plans and compare active history before any send.
 
-The scan reads each active block once under lock. The existing 4,096-block
-and 64 MiB limits still apply. There is a 100,000 matching-version output
+The node reads new blocks under the chain lock. The existing 4,096-block
+and 64 MiB limits still apply. By default there is a 100,000 matching-version output
 history cap and a 10,000 available coin cap. At send, the dynamic wallet
 records the entire change prefix before broadcast. Reorgs, failed relay
 and restart do not erase it. A stale backup cannot infer an unpublished,
@@ -97,8 +97,8 @@ observable. Account numbers, balances, txids and issuance counters are
 absent from the page.
 
 The balance RPC reports `indexed` and the number of uncached program
-`derivations`. The 16-path gap rule is unchanged. Every query still reads
-active blocks, mempool and locks. Input and change scripts are independently
+`derivations`. The 16-path gap rule is unchanged. Every query checks the active
+chain, mempool and locks. Input and change scripts are independently
 derived before signing. A damaged page blocks discovery and selection.
 Use `cleardip360index account` to discard just the page, then check uncached
 discovery and rebuild it. Issuance marks, reservations and keys are separate.
@@ -119,16 +119,58 @@ resolve timed records before downgrading the wallet.
 * At or beyond the deadline on a descendant branch, reconciliation returns
   `expired` and atomically releases all inputs, rotating their plan markers.
   Later lookups return unknown. Scans, including balance and preview, also
-  reap expired holds on otherwise spendable inputs. These operations can
+  reap expired holds across native accounts. These operations can
   write wallet state. An observed release survives a chain rewind. There
   is no background timer or assumption about unobserved historical tips.
 * Timed holds survive admission. If inputs return before expiry they stay
   protected even if the disconnected payment is absent from the mempool.
-  Reconcile by ID to retire a spent or mempool reservation at expiry.
+  A scan also retires expired records for spent or pending inputs.
   A hold never extends validity of the original tip-bound preview.
   Releasing it cannot cancel an already signed transaction.
 
 The [node tests](dip360_index_test.go) cover restart, corrupt-page recovery,
 expiry, anchor loss, a disconnected payment, 10,000 available outputs on
-16 programs and rejection at 10,001. They compare exact balances and plans
+16 programs and rejection at 10,001 in default mode. They compare exact balances and plans
 and report local timings without a machine-specific speed requirement.
+
+## Incremental block index and larger inventories
+
+The native wallet retains a process-local vector of active block hashes,
+cumulative resource counts and public native script matches. Each scan
+walks back to a common hash and reads only the missing suffix. The balance
+RPC reports `blocks_read` and `disconnected` for that scan. A restart
+rebuilds this public index. The encrypted address page remains on disk.
+No cached match establishes ownership, an unspent balance or a safe send.
+The wallet always rebuilds its mempool view and checks the current UTXO
+set and locks. A warm scan still processes the matches in memory.
+
+Add `-pqdip360scale=1` alongside `-pqdip360dynamic=1` for the larger
+Regtest experiment. This raises the native spendable limit to 100,000
+and the matching-version history limit to 200,000 including pending
+outputs. The 4,096-block, 64 MiB and eight-input payment limits stay in
+force. An over-limit request fails without returning a partial balance.
+The large fixture exercises 50 transactions of 2,000 outputs on 16 scripts,
+cold and warm scans, restart, stable selection, rejection at 100,001 and
+disconnect recovery. These are local wallet limits only.
+
+## Reservation consistency and security review
+
+Before selection, the wallet reads both the plan and input-lock namespaces
+and verifies a one-to-one mapping of tokens to their expected owners. It
+closes the cursors before retiring expired plans. Each release and its
+input epoch updates commit together. The balance field `expired_plans`
+counts plans retired by that scan across the wallet. An unexpired,
+indefinite or orphan-anchored reservation remains held. The bound is
+4,096 native reservations per wallet. At the limit, cancel or reconcile
+existing plans before reserving more. An older wallet beyond this bound
+must first reduce its outstanding count by ID.
+
+The [chain and integrity tests](dip360_chain_test.go) replace blocks at
+equal height and extend the alternate branch beyond the deadline. They
+also damage each direction of the reservation mapping in separate synthetic
+backups. Inconsistent links stop discovery and planning. Restore a trusted
+copy and reconcile independently before spending. This check cannot detect
+a coordinated rewrite of both namespaces or rollback of the entire wallet.
+It does not authenticate the public block database. Keep private backups,
+receipt storage and RPC access protected. Large scans and synchronous
+cleanup hold node locks and can delay other requests.
