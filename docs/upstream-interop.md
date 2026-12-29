@@ -162,3 +162,32 @@ safety margin and full block measurements. These warm Go timings exclude
 network, disk, UTXO lookup and chain processing. The [Core v2 block
 experiment](../integration/regtest/block_budget_test.go) measures a
 different path. No timing result changes a consensus constant.
+
+### Isolated DIP-360 witness check
+
+[VerifyBatch](../pkg/dip360/verify.go) implements the decoded witness layer
+of [discussion 4139](https://github.com/dogecoin/dogecoin/discussions/4139).
+Select exactly one of the original OP_2 envelope and the subsequent OP_3
+suggestion. Both experiments use the author's follow-up pure signature
+mode with empty context. Treat the original three algorithm costs (3, 5,
+20) as provisional for both. Never use them as local v3 weights.
+
+The caller supplies the spent script and independently derived signing
+scope, counts and 32-byte digest. The verifier checks native framing, exact
+lengths, algorithm, explicit hash type, SINGLE output availability, external
+key commitment and real signature. It accounts for the whole batch before
+signature verification and rejects reserved IDs. Success covers these
+inputs only. The caller must ensure the digest covers the transaction and
+prevouts, include every relevant input once and enforce block weight.
+No network, key issuance or script interpreter calls this package.
+
+Run `go test -count=1 ./pkg/dip360`. The signed examples use synthetic
+domain-separated messages. The two original encoding fixtures exercise
+commitment checks with deliberately invalid signatures. Full upstream
+spend interoperability still requires pinned signed transactions.
+
+The CI test job runs the eight-input Go benchmark above without race
+instrumentation. Match the logged Go version, sample count and CPU
+setting when comparing hardware. Record architecture and runner class.
+Use the relative costs within each machine. Hosted runner timings are
+observations and do not select protocol parameters.
