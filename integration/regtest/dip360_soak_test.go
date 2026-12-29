@@ -56,6 +56,16 @@ func scanResult(t *testing.T, n *node, id string) nativeScanResult {
 // Three independent wallets with only A-B-C P2P links. All transactions and
 // blocks cross real sockets. Longer runs use fresh disposable chains as well.
 func TestDIP360Soak(t *testing.T) {
+	mode := os.Getenv("DOGEPQ_DIP360_SOAK")
+	deep := mode == "deep-hour" || mode == "deep-smoke"
+	smoke := mode == "fork-smoke" || mode == "deep-smoke"
+	forkDepth := 1
+	pace := 4 * time.Second
+	if deep {
+		forkDepth = 12
+		// Bound fee consumption on the disposable 10-coin chain.
+		pace = 10 * time.Second
+	}
 	nodes := make([]*node, 3)
 	accounts := []int{7, 8, 9}
 	var recipients [3][3]hdNativeRecipient
@@ -64,6 +74,9 @@ func TestDIP360Soak(t *testing.T) {
 		n, pass := durableWallet(t)
 		nodes[i] = n
 		passes[i] = pass
+		if mode == "deep-hour" {
+			n.must(t, "walletpassphrase", nil, pass, 7200)
+		}
 		for j, account := range accounts {
 			if j > 0 {
 				nodes[i].must(t, "indexdip360hd", nil, account)
@@ -78,13 +91,14 @@ func TestDIP360Soak(t *testing.T) {
 		nodes[i].must(t, "addnode", nil, nodes[i-1].peer, "onetry")
 		awaitTip(t, nodes[i], tip)
 	}
-	mode := os.Getenv("DOGEPQ_DIP360_SOAK")
 	faults := mode == "faults"
-	forks := mode == "forks" || mode == "fork-smoke"
+	forks := mode == "forks" || deep || smoke
 	height := 62
 	var recoveries, branchScans int
 	var duration time.Duration
 	switch mode {
+	case "deep-hour":
+		duration = time.Hour
 	case "forks":
 		duration = 30 * time.Minute
 	case "1", "faults":
@@ -105,23 +119,39 @@ func TestDIP360Soak(t *testing.T) {
 		target := recipients[to][dest]
 		n := nodes[from]
 		var quote pricedNative
-		n.must(t, "plandip360payment", &quote, account, [][]any{{target.Address, target.ID, value / 2}}, price)
-		// Requote with one output and no change at the observed floor.
-		fee := (quote.Rate*1030 + 999) / 1000
+		n.must(t, "plandip360payment", &quote, account, [][]any{{target.Address, target.ID, value / 3}}, price)
+		// Requote at the observed floor. Deep runs send two distinct
+		// outputs to the next wallet, then spend both on the next hop.
+		inputs, outputs := 1, 1
+		policy := price
+		if deep {
+			outputs = 2
+			if rounds > 0 {
+				inputs = 2
+			}
+			policy = map[string]any{"max_fee_koinu": testCoin, "selection": "shuffled_batch"}
+		}
+		vsize := int64(10 + 41*inputs + 43*outputs + (2+3742*inputs+3)/4)
+		fee := (quote.Rate*vsize + 999) / 1000
 		value -= fee
 		rows := [][]any{{target.Address, target.ID, value}}
-		var p pricedNative
-		n.must(t, "plandip360payment", &p, account, rows, price)
-		if len(p.Inputs) != 1 || p.Change != 0 || p.VSize != 1030 || p.Fee != fee || fee <= 0 {
-			t.Fatal("unexpected input or change")
+		if deep {
+			second := hdNative(t, nodes[to], 3, accounts[dest], 0, 1)
+			rows[0][2] = value / 2
+			rows = append(rows, []any{second.Address, second.ID, value - value/2})
 		}
-		n.must(t, "reservedip360payment", nil, account, rows, price, p.ID, 2)
+		var p pricedNative
+		n.must(t, "plandip360payment", &p, account, rows, policy)
+		if len(p.Inputs) != inputs || p.Change != 0 || p.VSize != vsize || p.Fee != fee || fee <= 0 {
+			t.Fatal("unexpected input, fee or change")
+		}
+		n.must(t, "reservedip360payment", nil, account, rows, policy, p.ID, 2)
 		var id string
-		n.must(t, "senddip360hdpayment", &id, account, rows, price, p.ID)
+		n.must(t, "senddip360hdpayment", &id, account, rows, policy, p.ID)
 		for _, peer := range nodes {
 			awaitNode(t, "soak mempool convergence", func() bool { return inPool(t, peer, id) })
 		}
-		fork := forks && (rounds%20 == 0 || mode == "fork-smoke")
+		fork := forks && (rounds%20 == 0 || smoke)
 		loser := -1
 		if fork || faults && rounds%20 == 0 {
 			// Partition after admission. A and C cannot exchange blocks while
@@ -140,14 +170,14 @@ func TestDIP360Soak(t *testing.T) {
 				// payment with different coinbases. Rotate the process lost.
 				winner := 2 * (recoveries % 2)
 				loser = 2 - winner
-				long := mineBlocks(t, nodes[winner], 2, 1)
+				long := mineBlocks(t, nodes[winner], forkDepth+1, 1)
 				var address string
 				var short []string
 				nodes[loser].must(t, "getnewaddress", &address)
-				nodes[loser].must(t, "generatetoaddress", &short, 1, address, 1000000, 1)
+				nodes[loser].must(t, "generatetoaddress", &short, forkDepth, address, 1000000, 1)
 				var ancestor string
 				b.must(t, "getbestblockhash", &ancestor)
-				if ancestor != tip || len(short) != 1 || short[0] == long[0] || inPool(t, nodes[loser], id) || inPool(t, nodes[winner], id) {
+				if ancestor != tip || len(short) != forkDepth || short[0] == long[0] || inPool(t, nodes[loser], id) || inPool(t, nodes[winner], id) {
 					t.Fatal("missing competing payment branches")
 				}
 				for _, branch := range []struct {
@@ -160,26 +190,26 @@ func TestDIP360Soak(t *testing.T) {
 						t.Fatal("payment missing from competing block")
 					}
 				}
-				tip = long[1]
+				tip = long[forkDepth]
 				victim := recoveries % 3
 				depth := height
 				switch victim {
 				case winner:
-					depth += 2
+					depth += forkDepth + 1
 				case loser:
-					depth++
+					depth += forkDepth
 				}
 				old := nodes[victim]
 				restarted := restartWallet(t, old, depth, false)
 				restarted = restartWallet(t, restarted, depth, true)
 				restarted.peer = old.peer
-				restarted.must(t, "walletpassphrase", nil, passes[victim], 3600)
+				restarted.must(t, "walletpassphrase", nil, passes[victim], 7200)
 				nodes[victim] = restarted
 				var handle string
 				nodes[loser].must(t, "startdip360scan", &handle, accounts)
 				local := scanResult(t, nodes[loser], handle)
 				branchScans++
-				if local.State != "complete" || local.Height != height+1 || local.BestBlock != short[0] {
+				if local.State != "complete" || local.Height != height+forkDepth || local.BestBlock != short[forkDepth-1] {
 					t.Fatal("short branch not indexed")
 				}
 				b = nodes[1]
@@ -190,7 +220,7 @@ func TestDIP360Soak(t *testing.T) {
 				awaitTip(t, b, tip)
 				nodes[loser].must(t, "addnode", nil, b.peer, "onetry")
 				awaitTip(t, nodes[loser], tip)
-				height++
+				height += forkDepth
 			} else {
 				previous := tip
 				tip = mineBlocks(t, nodes[0], 1, 1)[0]
@@ -232,7 +262,7 @@ func TestDIP360Soak(t *testing.T) {
 			if i == to {
 				want[dest] = value
 			}
-			if i == loser && (s.Disconnected != 1 || s.Reused != 0) {
+			if i == loser && (s.Disconnected != forkDepth || s.Reused != height-forkDepth-1) {
 				t.Fatal("stale branch retained", s.Disconnected, s.Reused)
 			}
 			if s.State != "complete" || s.Width != 3 || s.BestBlock != tip || s.Confirmed != nil || !slices.Equal(s.Balances, want) || s.Height != height || inPool(t, peer, id) {
@@ -240,7 +270,7 @@ func TestDIP360Soak(t *testing.T) {
 			}
 		}
 		if fork {
-			t.Logf("fork recovery %d at payment %d: restarted peer %d, peer %d replaced losing block, balances agree", recoveries, rounds+1, (recoveries-1)%3, loser)
+			t.Logf("fork recovery %d at payment %d: restarted peer %d, peer %d disconnected %d and reused %d, balances agree", recoveries, rounds+1, (recoveries-1)%3, loser, forkDepth, height-forkDepth-1)
 		} else if faults && rounds%20 == 0 {
 			t.Logf("bridge recovery %d at payment %d: isolated, restarted, reconnected, all balances agree", recoveries, rounds+1)
 		}
@@ -249,10 +279,10 @@ func TestDIP360Soak(t *testing.T) {
 			t.Logf("DIP360 soak progress: rounds=%d elapsed=%s", rounds, time.Since(start).Round(time.Second))
 		}
 		if duration > 0 {
-			time.Sleep(max(0, 4*time.Second-time.Since(roundStart)))
+			time.Sleep(max(0, pace-time.Since(roundStart)))
 		}
 	}
-	if (faults || mode == "forks") && recoveries != (rounds+19)/20 || mode == "fork-smoke" && recoveries != 3 {
+	if (faults || forks && !smoke) && recoveries != (rounds+19)/20 || smoke && recoveries != 3 {
 		t.Fatal("missed fault recovery")
 	}
 	t.Logf("DIP360 soak: nodes=3 duration=%s payments=%d blocks=%d async_scans=%d balance_checks=%d recoveries=%d", time.Since(start).Round(time.Millisecond), rounds, height-62, rounds*3+branchScans, rounds*9, recoveries)

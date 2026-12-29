@@ -210,10 +210,15 @@ new blocks. No wallet membership or pending scripts enter this map. The
 matcher still checks the current address pages, output availability and
 gap rules on every pass. Completed account-array scans report
 `history_reused`, the number of already aggregated prefix blocks. This
-differs from disk reads and persisted block restores. A disconnect into
-the aggregated prefix, restart or explicit block clear resets the map.
+differs from disk reads and persisted block restores. A disconnect removes only the
+materialized suffix. For each detached block the wallet checks and
+removes its exact trailing outpoints. Per-script block counts retain
+earlier uses, including coinbase-only appearances with no spendable
+outpoints. A block read by a scan that has not yet aggregated it has
+nothing to undo. A failed invariant check discards the aggregate and
+stops the scan. Restart and explicit clear also reset the aggregate.
 Rebuilding it uses verified blocks and can require zero disk reads.
-The extra map is bounded by the same history limits.
+The maps are bounded by the same history limits but consume extra memory.
 
 Add `-pqdip360scale=1` alongside `-pqdip360dynamic=1` for the larger
 Regtest experiment. This raises the native spendable limit to 100,000
@@ -352,7 +357,41 @@ admitted payment. One endpoint extends its block. The winning side
 alternates. After a clean restart fixes the durable height, force-exit a
 rotating test process, reopen it and index the short branch before
 reconnecting. Synchronize B to the winner and the other endpoint to B.
-Require the losing node to discard its old aggregate, disconnect exactly
+Require the losing node to retain the common prefix, disconnect exactly
 one block and agree on all balances with the other nodes. Block counts
 measure net chain growth. Scan counts include the extra short-branch scans.
 This exercises one host and the existing single-payment relay path.
+
+### Deep branch replacement and wallet batches
+
+The [cross-wallet test](dip360_cross_test.go) disconnects B before A
+submits an eight-input batch to eight addresses on B and C. C indexes
+a 12-block branch without the payment. A builds 13 blocks including
+the payment. Restart and force-exit B, reconnect over loopback P2P and
+verify every recipient slot, change, fee, common tip and repeat balances.
+C must retain the 62-block prefix and remove exactly 12 blocks.
+
+Run the additional rotating outage exercises on disposable nodes only.
+
+```sh
+DOGEPQ_DIP360_SOAK=deep-smoke go test -race -count=1 -timeout=6m -v -run '^TestDIP360Soak$' ./integration/regtest
+DOGEPQ_DIP360_SOAK=deep-hour go test -race -count=1 -timeout=78m -v -run '^TestDIP360Soak$' ./integration/regtest
+```
+
+The short exercise rotates through three process exits. The hour run
+injects an outage on the first batch and every 20 batches thereafter.
+Each payment creates two shuffled outputs for the next wallet. The next
+hop spends both. Both branches mine the same payment, using distinct
+coinbases and depths 12 and 13. Assert that the losing endpoint rolls
+back 12 blocks and reuses the exact common prefix. The hour run paces
+batches at least ten seconds apart to bound fee consumption and extends
+the unlock window for the temporary wallets. These tests simulate
+network partitions and process loss on one host, not physical power loss.
+
+The separate [stability workflow](../../.github/workflows/dip360-soak.yml)
+runs on same-repository pull requests changing the soak test or that
+workflow, and supports manual dispatch once on the default branch.
+It builds disposable nodes with the same pinned inputs as the normal
+Linux integration suite. Run `bash integration/regtest/core/run-linux.sh --deep-hour`
+in the same build environment to reproduce it. A missing, skipped or
+short run fails the job. The default integration command stays unchanged.

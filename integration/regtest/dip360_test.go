@@ -170,6 +170,15 @@ func nativeRoot(level [][32]byte) [32]byte {
 // Build height 63 independently of Core's package selector so a validator
 // sees well-formed blocks even when their aggregate cost exceeds its budget.
 func nativeBlock(t *testing.T, parent []byte, txs []nativeTx) []byte {
+	return nativeFixtureBlock(t, parent, txs, 63, nil)
+}
+
+// Heights 63 and 64 need a one-byte script number. A zero-value
+// coinbase marker counts as script history but never as a wallet input.
+func nativeFixtureBlock(t *testing.T, parent []byte, txs []nativeTx, height byte, marker []byte) []byte {
+	if (height != 63 && height != 64) || (marker != nil && len(marker) != 34) {
+		t.Fatal("unsupported block fixture")
+	}
 	le := binary.LittleEndian
 	ids := make([][32]byte, len(txs)+1)
 	wids := make([][32]byte, len(ids))
@@ -182,8 +191,14 @@ func nativeBlock(t *testing.T, parent []byte, txs []nativeTx) []byte {
 	commitment := hash256(append(root[:], zero...))
 	version := le.AppendUint32(nil, 1)
 	null := le.AppendUint32(append([]byte{1}, zero...), 0xffffffff)
-	cb := le.AppendUint32(append(bytes.Clone(null), 2, 1, 63), 0xffffffff)
-	cb = le.AppendUint64(append(cb, 1), 0)
+	cb := le.AppendUint32(append(bytes.Clone(null), 2, 1, height), 0xffffffff)
+	if marker != nil {
+		cb = le.AppendUint64(append(cb, 2), 0)
+		cb = append(append(cb, byte(len(marker))), marker...)
+	} else {
+		cb = append(cb, 1)
+	}
+	cb = le.AppendUint64(cb, 0)
 	cb = append(cb, 38, 0x6a, 36, 0xaa, 0x21, 0xa9, 0xed)
 	cb = append(cb, commitment[:]...)
 	lock := make([]byte, 4)
@@ -332,4 +347,64 @@ func TestDIP360OriginalVersion(t *testing.T) {
 	if !slices.Contains(block.Tx, id) {
 		t.Fatal("missing v2 spend")
 	}
+}
+
+// Only detaching the last occurrence may release the change index.
+func TestDIP360MarkerRollback(t *testing.T) {
+	n, _ := durableWallet(t)
+	fundNativeWallet(t, n, hdNative(t, n, 3, 7, 0, 0).program(t, 3))
+	script := hdNative(t, n, 3, 7, 1, 7).program(t, 3)
+	var prev, raw string
+	n.must(t, "getbestblockhash", &prev)
+	n.must(t, "getblock", &raw, prev, 0)
+	parent, err := hex.DecodeString(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(height, next, disconnected int) {
+		t.Helper()
+		var id string
+		n.must(t, "startdip360scan", &id, []int{7})
+		s := scanResult(t, n, id)
+		if s.State != "complete" || s.Height != height || s.Disconnected != disconnected || disconnected > 0 && s.Reused != height {
+			t.Fatal("unexpected marker scan", s)
+		}
+		var b struct {
+			Next      int   `json:"next_change"`
+			Confirmed int64 `json:"confirmed_koinu"`
+		}
+		n.must(t, "getdip360hdbalance", &b, 7)
+		if b.Next != next || b.Confirmed != 10*testCoin {
+			t.Fatal("unexpected marker", b)
+		}
+		t.Logf("marker height=%d disconnected=%d prefix=%d next_change=%d confirmed=%d", height, disconnected, s.Reused, b.Next, b.Confirmed)
+	}
+	check(62, 0, 0)
+	add := func(height byte) string {
+		t.Helper()
+		parent = nativeFixtureBlock(t, parent, nil, height, script)
+		var result any
+		n.must(t, "submitblock", &result, hex.EncodeToString(parent))
+		if result != nil {
+			t.Fatal("rejected", result)
+		}
+		h := hash256(parent[:80])
+		slices.Reverse(h[:])
+		id := hex.EncodeToString(h[:])
+		awaitTip(t, n, id)
+		return id
+	}
+	a := add(63)
+	check(63, 8, 0)
+	b := add(64)
+	check(64, 8, 0)
+	n.must(t, "invalidateblock", nil, b)
+	awaitTip(t, n, a)
+	check(63, 8, 1)
+	n.must(t, "invalidateblock", nil, a)
+	awaitTip(t, n, prev)
+	check(62, 0, 1)
+	n.must(t, "reconsiderblock", nil, b)
+	awaitTip(t, n, b)
+	check(64, 8, 0)
 }

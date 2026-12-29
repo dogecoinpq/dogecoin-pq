@@ -562,12 +562,48 @@ static std::vector<IndexedBlock>& BlockIndex()
 struct PublicPrefix
 {
     History entries;
+    // Count blocks, including coinbase-only matches with no outpoints.
+    std::map<CScript, size_t> occurrences;
     size_t height = 0;
 
     void Clear()
     {
+        occurrences.clear();
         entries.clear();
         height = 0;
+    }
+
+    // SyncBlocks can have read more blocks than the last completed scan
+    // aggregated. Never undo a block outside the materialized prefix.
+    void Disconnect(const IndexedBlock& block, size_t blockHeight)
+    {
+        if (height < blockHeight) return;
+        try {
+            WalletCheck(blockHeight && height == blockHeight);
+            for (const auto& pair : block.matches) {
+                auto count = occurrences.find(pair.first);
+                auto found = entries.find(pair.first);
+                WalletCheck(count != occurrences.end() && count->second && found != entries.end());
+                auto& list = found->second;
+                const auto& tail = pair.second;
+                WalletCheck(list.size() >= tail.size() &&
+                            std::equal(tail.rbegin(), tail.rend(), list.rbegin()));
+                list.resize(list.size()-tail.size());
+                if (--count->second == 0) {
+                    WalletCheck(list.empty());
+                    entries.erase(found);
+                    occurrences.erase(count);
+                } else if (list.capacity() > 2*list.size()) {
+                    // Bound retained capacity across repeated replacement forks.
+                    std::vector<COutPoint>(list).swap(list);
+                }
+            }
+            --height;
+        } catch (...) {
+            // Do not expose a partially unwound aggregate after a failed check.
+            Clear();
+            throw;
+        }
     }
 
     void Extend(const std::vector<IndexedBlock>& blocks)
@@ -575,6 +611,7 @@ struct PublicPrefix
         try {
             for (; height < blocks.size(); ++height) {
                 for (const auto& pair : blocks[height].matches) {
+                    ++occurrences[pair.first];
                     auto& list = entries[pair.first];
                     list.insert(list.end(), pair.second.begin(), pair.second.end());
                 }
@@ -604,7 +641,7 @@ static bool SyncBlocks(size_t& reads, size_t& restored, size_t& disconnected, in
     WalletCheck(chainActive.Tip() && chainActive.Height() <= 4096);
     while (!blocks.empty() && (int(blocks.size()) > chainActive.Height() ||
            blocks.back().hash != chainActive[int(blocks.size())]->GetBlockHash())) {
-        if (Prefix().height >= blocks.size()) Prefix().Clear();
+        Prefix().Disconnect(blocks.back(), blocks.size());
         blocks.pop_back();
         ++disconnected;
     }

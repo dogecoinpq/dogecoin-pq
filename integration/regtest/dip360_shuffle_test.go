@@ -144,7 +144,7 @@ func TestDIP360ShuffledBatch(t *testing.T) {
 	block := mineBlocks(t, n, 1, 1)[0]
 	scan(63, 62, 0, paid, p.Fee+exact.Fee)
 	n.must(t, "invalidateblock", nil, block)
-	scan(62, 0, 1, 0, 0)
+	scan(62, 62, 1, 0, 0)
 	n.must(t, "reconsiderblock", nil, block)
 	scan(63, 62, 0, paid, p.Fee+exact.Fee)
 	n.must(t, "cleardip360blocks", nil)
