@@ -19,14 +19,23 @@ constexpr uint32_t INDEX_BANKS = 8;
 // Never move them when increasing capacity.
 constexpr uint32_t CHECKPOINT_BASE = 290;
 constexpr uint32_t CHECKPOINT_SLOTS = 2;
-constexpr uint32_t CHECKPOINT_TOTAL = 2*CHECKPOINT_SLOTS;
+constexpr uint32_t SCAN_WORKERS = 4;
+constexpr uint32_t CHECKPOINT_TOTAL = CHECKPOINT_SLOTS + SCAN_WORKERS;
+constexpr uint32_t ORIGINAL_CHECKPOINTS = 4; // 290..293, before banks 2..7
 constexpr uint32_t SLOT_END = HD_INDEX + 1 + INDEX_SHARDS*INDEX_BANKS + CHECKPOINT_TOTAL;
 constexpr uint32_t PageSlot(uint32_t page)
 {
-    return HD_INDEX+1+page + (page >= 2*INDEX_SHARDS ? CHECKPOINT_TOTAL : 0);
+    return HD_INDEX+1+page + (page >= 2*INDEX_SHARDS ? ORIGINAL_CHECKPOINTS : 0);
+}
+constexpr uint32_t CheckpointSlotID(uint32_t slot)
+{
+    return slot < ORIGINAL_CHECKPOINTS ? CHECKPOINT_BASE+slot
+                                       : 390+(slot-ORIGINAL_CHECKPOINTS);
 }
 static_assert(PageSlot(31) == 289 && PageSlot(32) == 294 &&
-              PageSlot(INDEX_BANKS*INDEX_SHARDS-1)+1 == SLOT_END, "Wallet slot layout");
+              PageSlot(INDEX_BANKS*INDEX_SHARDS-1) == 389 &&
+              CheckpointSlotID(3) == 293 && CheckpointSlotID(4) == 390 &&
+              CheckpointSlotID(CHECKPOINT_TOTAL-1)+1 == SLOT_END, "Wallet slot layout");
 // Four u32 fields, two 32-byte bindings and one u32 per possible height.
 constexpr size_t CHECKPOINT_BYTES = 80 + 4096*4;
 constexpr size_t MAX_HD_COINS = 10000;
@@ -42,8 +51,9 @@ bool CCryptoKeyStore::CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial
 {
     LOCK(cs_KeyStore);
     const bool index = slot >= pqregtest::HD_INDEX;
-    const bool checkpoint = slot >= pqregtest::CHECKPOINT_BASE &&
-                            slot < pqregtest::CHECKPOINT_BASE+pqregtest::CHECKPOINT_TOTAL;
+    const bool checkpoint = (slot >= pqregtest::CHECKPOINT_BASE &&
+                             slot < pqregtest::CHECKPOINT_BASE+pqregtest::ORIGINAL_CHECKPOINTS) ||
+                            slot >= pqregtest::CheckpointSlotID(pqregtest::ORIGINAL_CHECKPOINTS);
     const int size = checkpoint ? int(pqregtest::CHECKPOINT_BYTES) :
                      slot > pqregtest::HD_INDEX ? int(pqregtest::SHARD_BYTES) :
                      index ? int(pqregtest::INDEX_BYTES) : (slot == pqregtest::HD_ROOT ? 32 : 64);

@@ -341,7 +341,7 @@ but omit account numbers and address lookup tokens. Only one synchronous
 account history stays in memory. Background jobs never populate banks.
 
 Slots 258–289 keep the first two banks compatible with previous wallets.
-The six extra banks use 294–389. Slots 290–293 are reserved for progress.
+The six extra banks use 294–389. Slots 290–293 and 390–391 are reserved for progress.
 The old single record at slot 257 is authenticated before replacement.
 Incomplete banks, gaps and mixed legacy and sharded records fail closed.
 A cold full load authenticates up to 128 pages. A scoped load decrypts
@@ -365,7 +365,7 @@ derives a fresh index.
 
 * `startdualscan account` returns one opaque ID for a full scan.
 * `startdualbatch accounts blocks_per_slice shard_or_null` returns an ID
-  per account in request order. Supply one or two distinct accounts and
+  per account in request order. Supply one to four distinct accounts and
   1–4,096 blocks per slice. JSON null selects all paths. A shard number
   from 0 through 15 selects only 256 paths, ordered by branch then index.
   For example, `[[7,8],32,1]` scans receive indices 256–511 in each account.
@@ -410,10 +410,10 @@ derives a fresh index.
 #### Opt-in automatic checkpoints
 
 * `startdualautoscan accounts blocks_per_slice shard_or_null` runs continuously
-  without waiting for resume calls. Supply one or two distinct accounts
+  without waiting for resume calls. Supply one to four distinct accounts
   and a slice of 16–4,096 blocks. The minimum bounds synchronous writes.
   A successful nonempty slice replaces the automatic slot matching the
-  account's position (0 or 1). The final verified snapshot is saved even
+  account's position (0–3). The final verified snapshot is saved even
   for a short suffix. An empty chain has no progress to save. Use
   `getdualscan` to retrieve the completed snapshot, `auto_slot` and
   `checkpoint_writes`. Treat a failed job as incomplete.
@@ -421,6 +421,13 @@ derives a fresh index.
   It reuses that same automatic slot. Check the returned account, shard
   and tip before using results. Jobs save independently. An interrupted
   batch can leave slots at different heights or from different runs.
+  After process failure, restart Core with the same data directory including
+  its database logs. Wait for chain recovery, unlock and restore each slot
+  separately. Handles from the old process are invalid. Only committed
+  records are recoverable. A missing slot requires a new scan. A shorter or
+  divergent chain discards the cached prefix. This does not test power loss.
+  Automatic slots 0–1 retain their original mapping. Slots 2–3 use 390–391.
+  Older binaries cannot read or clear the extra records.
 * `discarddualautoscan slot` removes the automatic record. Cancel any
   active writer first. Cancellation and lock leave the last committed
   prefix available. A later save can overwrite it. Manual and automatic
@@ -428,7 +435,7 @@ derives a fresh index.
   manual saves write automatic records.
 
 Deletion cannot erase old backups or database logs.
-Each fixed-size encrypted record in internal slots 290–293 uses the
+Each fixed-size encrypted record in internal slots 290–293 and 390–391 uses the
 wallet's existing slot-bound AES-GCM wrapper. It stores account, scope,
 slice length, completed height, first derived recipient commitment, block
 hash at that height, and one 32-bit word per possible block containing

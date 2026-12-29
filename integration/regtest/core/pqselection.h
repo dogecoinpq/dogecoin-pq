@@ -118,7 +118,7 @@ public:
     {
         SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
         WalletCheck(slot < CHECKPOINT_TOTAL && data.size() == CHECKPOINT_BYTES &&
-                    pwalletMain->CryptRegtestSlot(true, CHECKPOINT_BASE+slot, data, sealed.record));
+                    pwalletMain->CryptRegtestSlot(true, CheckpointSlotID(slot), data, sealed.record));
         activeTxn = bitdb.TxnBegin(DB_TXN_SYNC);
         WalletCheck(activeTxn && Write(CheckpointKey(slot), sealed) && TxnCommit());
         IncrementUpdateCounter();
@@ -129,7 +129,7 @@ public:
         SealedSlot sealed{CHECKPOINT_BYTES+28, {}};
         CKeyingMaterial data;
         WalletCheck(slot < CHECKPOINT_TOTAL && Read(CheckpointKey(slot), sealed) &&
-                    pwalletMain->CryptRegtestSlot(false, CHECKPOINT_BASE+slot, data, sealed.record));
+                    pwalletMain->CryptRegtestSlot(false, CheckpointSlotID(slot), data, sealed.record));
         return data;
     }
 
@@ -505,7 +505,7 @@ static UniValue DiscoverDualHD(const JSONRPCRequest& request)
     return result;
 }
 
-// At most two independent account workers. Wallet derivation and the final
+// At most four independent account workers. Wallet derivation and the final
 // live UTXO check stay locked. Disk reads and matching run concurrently.
 // Never acquire a wallet or chain lock while holding the job mutex.
 class DiscoveryWorker
@@ -785,10 +785,13 @@ static UniValue Batch(const JSONRPCRequest& request, bool automatic)
     CheckHDRequest(request, 3, automatic ? "startdualautoscan accounts blocks_per_slice shard_or_null" :
                                         "startdualbatch accounts blocks_per_slice shard_or_null");
     const auto& values = request.params[0];
-    PlanCheck(values.isArray() && values.size() && values.size() <= 2, "Expected one or two accounts");
+    PlanCheck(values.isArray() && values.size() && values.size() <= SCAN_WORKERS, "Expected one to four accounts");
     std::vector<uint32_t> accounts;
-    for (size_t i = 0; i < values.size(); ++i) accounts.push_back(PathNumber(values[i]));
-    PlanCheck(accounts.size() == 1 || accounts[0] != accounts[1], "Duplicate account");
+    for (size_t i = 0; i < values.size(); ++i) {
+        const uint32_t account = PathNumber(values[i]);
+        PlanCheck(std::find(accounts.begin(), accounts.end(), account) == accounts.end(), "Duplicate account");
+        accounts.push_back(account);
+    }
     const uint32_t slice = PathNumber(request.params[1]);
     PlanCheck(slice && slice <= 4096, "Invalid block slice");
     const bool full = request.params[2].isNull();
@@ -1048,10 +1051,10 @@ static UniValue ReadScan(const JSONRPCRequest& request)
     return Scanner().Read(ReservationID(request.params[0]), PathNumber(request.params[1]), false);
 }
 
-static uint32_t CheckpointSlot(const UniValue& value)
+static uint32_t CheckpointSlot(const UniValue& value, bool automatic = false)
 {
     const uint32_t slot = PathNumber(value);
-    PlanCheck(slot < CHECKPOINT_SLOTS, "Invalid checkpoint slot");
+    PlanCheck(slot < (automatic ? SCAN_WORKERS : CHECKPOINT_SLOTS), "Invalid checkpoint slot");
     return slot;
 }
 
@@ -1067,7 +1070,7 @@ static UniValue RestoreCheckpoint(const JSONRPCRequest& request, bool automatic)
     CheckHDRequest(request, 1, automatic ? "restoredualautoscan slot" : "restoredualscan slot");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     RequireCustody();
-    const uint32_t slot = CheckpointSlot(request.params[0]) + (automatic ? CHECKPOINT_SLOTS : 0);
+    const uint32_t slot = CheckpointSlot(request.params[0], automatic) + (automatic ? CHECKPOINT_SLOTS : 0);
     CKeyingMaterial data = IndexDB().Restore(slot);
     WalletCheck(data.size() == CHECKPOINT_BYTES);
     const uint32_t account = ReadBE32(data.data());
@@ -1087,7 +1090,7 @@ static UniValue DiscardCheckpoint(const JSONRPCRequest& request, bool automatic)
     CheckHDRequest(request, 1, automatic ? "discarddualautoscan slot" : "discarddualcheckpoint slot");
     LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
     RequireCustody();
-    const uint32_t slot = CheckpointSlot(request.params[0]) + (automatic ? CHECKPOINT_SLOTS : 0);
+    const uint32_t slot = CheckpointSlot(request.params[0], automatic) + (automatic ? CHECKPOINT_SLOTS : 0);
     if (automatic) Scanner().CheckIdle(slot);
     IndexDB().Discard(slot);
     return UniValue(true);

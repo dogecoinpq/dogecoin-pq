@@ -37,4 +37,4 @@ export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
 export DOGECOIND_NATIVE_WALLET="$DOGECOIND_PQ"
-go test -race -count=1 -timeout=5m -v ./integration/regtest
+go test -race -count=1 -timeout=8m -v ./integration/regtest
