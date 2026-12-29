@@ -110,3 +110,55 @@ The CLI and local transaction v3 proposal retain their original boundaries.
    change rules, fees, actual confirmation depth, reorg rollback, backup restore
    and mixed-version wallets. Require independent review and community agreement
    before proposing activation or any restrictions on existing outputs.
+
+## DIP-360 compatibility and cost calibration
+
+[Discussion 4139](https://github.com/dogecoin/dogecoin/discussions/4139)
+contains an RFC with a working identifier. Keep two revisions separate.
+Section 10 publishes two witness v2 programs and six addresses using
+`doge`, `dogepq` and `tdge`. The author's follow-up proposes witness v3
+and `dogepq`. Witness version 3 and transaction version 3 refer to
+different fields. Neither activates the other.
+
+| Boundary | Witness discussion | Local experiment | Interoperability decision |
+|---|---|---|---|
+| Address | Bech32m witness version followed by a 32-byte program | Bech32m over a version byte, algorithm byte and domain-separated digest | Share checksum primitives only. Require a distinct destination type. |
+| Output | 34 bytes, OP_2 in the examples, OP_3 in the revision | 36-byte P2PQH script for the typed transaction or 68-byte dual script in Core Regtest | Reject implicit translation, including rewriting just the prefix. |
+| Authentication | Proposed pure ML-DSA or SLH-DSA with empty context over the draft digest | Network-bound PQSigHash for local v3, separate dual checks in the v2 overlay | Compare independently signed spend vectors after digest and witness rules are pinned. |
+| Activation | Depends on SegWit and an AuxPoW-compatible deployment | Isolated validation and wallet flags | Keep the [old-node acceptance tests](l1-upgrade-path.md) and require transport, mining and reorg evidence before selecting a deployment. |
+| Migration | Voluntary movement to new outputs | Legacy-wallet restoration and dual-output payment fixtures | Reuse recovery scenarios. Existing balances retain their original spending rules. |
+
+The [address test](../pkg/address/dip360_test.go) starts at the two
+published commitments. It checks all six encodings and rejects even
+checksummed local-prefix rewrites. The [script test](../pkg/txv3/calibration_test.go)
+checks both envelopes at the native parser and typed-witness boundary.
+These checks do not validate draft key generation, commitment construction,
+sighash, wallet support or activation. A future implementation needs
+versioned upstream fixtures for those layers, independent of the opcode
+draft and the local algorithm registry.
+
+### Reproduce verification costs
+
+```sh
+go test -count=1 -run 'Test(DIP360|MixedBlock)' ./pkg/address ./pkg/txv3
+go test -run '^$' -bench '^BenchmarkBlockInputVerification$' -benchtime=300ms -count=3 -cpu=1 ./pkg/txv3
+```
+
+Each sample uses eight independently keyed one-input transactions.
+Setup checks the v3 commitment and candidate totals once. The timed loop
+rechecks input commitments, sighashes and real signatures on the same
+batch. The second workload changes the last signed amount and requires
+seven successful inputs followed by a signature failure. The mixed row
+uses two transactions per supported profile. Report the median time per
+batch and per charged unit for both workloads, allocations and serialized
+weight. Divide the slower median per batch by the corresponding ML-DSA-44
+baseline to compare relative costs for homogeneous batches.
+
+Keep verification cost and bandwidth limits independent. For a chosen
+verification time allowance T, divide T by the largest observed time per
+unit to get a **screening estimate**. A production limit needs slower
+hardware, multiple implementations, larger working sets, invalid cases,
+safety margin and full block measurements. These warm Go timings exclude
+network, disk, UTXO lookup and chain processing. The [Core v2 block
+experiment](../integration/regtest/block_budget_test.go) measures a
+different path. No timing result changes a consensus constant.
