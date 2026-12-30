@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	regBits      = 0x207fffff
-	regMaxHeight = 12288
-	regMaxBlock  = 256 << 10
+	regBits       = 0x207fffff
+	regMaxHeight  = 110000
+	regHistoryMax = 96 << 20
+	regMaxBlock   = 256 << 10
 )
 
 var errRegInput = errors.New("missing, immature or nonfinal input")
@@ -34,6 +35,11 @@ var errRegInput = errors.New("missing, immature or nonfinal input")
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
+	cold   *regDB
+	prefix int              // unchanged committed block count
+	parent *store.UtxoCache // read-only while staging
+	dirty  map[[36]byte]bool
+
 	known   map[[32]byte]int    // active transaction occurrences, including fully spent parents
 	ids     [][32]byte          // genesis first
 	sizes   []int               // cumulative canonical bytes, including a zero for genesis
@@ -50,7 +56,7 @@ func newRegChain() *regChain {
 	b, _ := hex.DecodeString("3d2160a3b5dc4a9d62e7e66a295f70313ac808440ef7400d6c0772171ce973a5")
 	slices.Reverse(b)
 	proof, _ := pow.BlockProofFromBits(regBits)
-	return &regChain{known: make(map[[32]byte]int), sizes: []int{0}, ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
+	return &regChain{dirty: make(map[[36]byte]bool), known: make(map[[32]byte]int), sizes: []int{0}, ids: [][32]byte{[32]byte(b)}, work: proof, coins: store.NewUtxoCache(), pool: mempool.New(32), pending: make(map[[36]byte]wire.TxOut)}
 }
 
 // Core's generate RPC uses CAuxPow::initAuxPow with empty branches and
@@ -150,7 +156,7 @@ func (c *regChain) resolve(tx *wire.Tx, parents map[[36]byte]wire.TxOut) (int64,
 			prev[regPoint(in)] = out
 			continue
 		}
-		e, ok := c.coins.LookupOutpoint(in.PrevHash, in.PrevIdx)
+		e, ok := c.lookup(in.PrevHash, in.PrevIdx)
 		if !ok || e.Coinbase && int64(len(c.ids))-e.Height < 60 || in.Sequence != 0xffffffff {
 			return 0, 0, errRegInput
 		}
@@ -165,7 +171,7 @@ func (c *regChain) resolve(tx *wire.Tx, parents map[[36]byte]wire.TxOut) (int64,
 		v, err := consensus.CheckDIP360Regtest(regMagic, tx, prev)
 		return v.Fee, v.Units, err
 	}
-	view := consensus.UtxoPrevOutView{Source: c.coins}
+	view := consensus.UtxoPrevOutView{Source: c}
 	if err := consensus.VerifyScript(tx, view); err != nil {
 		return 0, 0, err
 	}
@@ -207,6 +213,12 @@ func regUnits(txs []*wire.Tx) (int, error) {
 	return total, nil
 }
 
+// These outputs never have a native coin row. In particular a witness
+// commitment must not add a tombstone on either connect or disconnect.
+func regUnspendable(o wire.TxOut) bool {
+	return len(o.PkScript) > 10000 || len(o.PkScript) > 0 && o.PkScript[0] == 0x6a
+}
+
 // Only called on a fresh staging chain. A failure never mutates active state.
 func (c *regChain) connect(b *wire.ParsedBlock) error {
 	height := len(c.ids)
@@ -214,7 +226,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 		return errors.New("block shape or linkage")
 	}
 	encoded, err := wire.SerializeBlock(b)
-	if err != nil || len(encoded) > regMaxBlock || c.sizes[height-1]+len(encoded) > regStateMax {
+	if err != nil || len(encoded) > regMaxBlock || c.sizes[height-1]+len(encoded) > regHistoryMax {
 		return errors.New("block history limit")
 	}
 	var times []uint32
@@ -259,7 +271,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 		}
 		ids[id] = true
 		for j := range tx.Vout {
-			if _, found := c.coins.LookupOutpoint(id, uint32(j)); found {
+			if _, found := c.lookup(id, uint32(j)); found {
 				return errors.New("overwritten coin")
 			}
 		}
@@ -272,7 +284,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 				return errors.New("block double spend")
 			}
 			spent[k] = true
-			if coin, ok := c.coins.LookupOutpoint(in.PrevHash, in.PrevIdx); ok {
+			if coin, ok := c.lookup(in.PrevHash, in.PrevIdx); ok {
 				undo[k] = coin
 			}
 		}
@@ -297,15 +309,21 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	if reward < 0 {
 		return errors.New("coinbase overpayment")
 	}
+	for k := range spent {
+		c.dirty[k] = true
+	}
 	if err := c.coins.ApplyParsedTxs(b.Txs, int64(height)); err != nil {
 		return err
 	}
 	// DogeGo caches every output. Core prunes provably unspendable ones.
 	for _, tx := range b.Txs {
+		id := tx.TxHash()
 		for i, o := range tx.Vout {
-			if len(o.PkScript) > 10000 || len(o.PkScript) > 0 && o.PkScript[0] == 0x6a {
-				c.coins.RemoveSpentOutpoint(tx.TxHash(), uint32(i))
+			if regUnspendable(o) {
+				c.coins.RemoveSpentOutpoint(id, uint32(i))
+				continue
 			}
+			c.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})] = true
 		}
 	}
 	return c.attach(b, len(encoded), undo)
@@ -315,7 +333,7 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 // this metadata, without running historical scripts or applying spends.
 func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store.UtxoEntry) error {
 	height := len(c.ids)
-	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regStateMax {
+	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regHistoryMax {
 		return errState
 	}
 	for _, tx := range b.Txs {
@@ -382,27 +400,37 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 	}
 }
 
-// Clone the bounded live set, then undo only the disconnected suffix.
-// Restore only pre-block coins, never a same-block parent spent by its child.
+// A branch holds only its writes and tombstones until it wins.
+func (c *regChain) lookup(id [32]byte, n uint32) (store.UtxoEntry, bool) {
+	if c.parent != nil && !c.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: n})] {
+		return c.parent.LookupOutpoint(id, n)
+	}
+	return c.coins.LookupOutpoint(id, n)
+}
+func (c *regChain) UnspentOutpoint(id [32]byte, n uint32) (int64, []byte, bool) {
+	e, ok := c.lookup(id, n)
+	return e.Value, e.PkScript, ok
+}
+func (c *regChain) UnspentEntry(id [32]byte, n uint32) (int64, bool, int64, []byte, bool) {
+	e, ok := c.lookup(id, n)
+	return e.Height, e.Coinbase, e.Value, e.PkScript, ok
+}
 func (c *regChain) stage(fork int) (*regChain, error) {
+	for i := max(0, fork-11); i < len(c.blocks); i++ {
+		if err := c.hydrate(i); err != nil {
+			return nil, err
+		}
+	}
 	next := newRegChain()
+	next.parent = c.coins
+	next.prefix = min(c.prefix, fork)
+	next.cold = c.cold
 	next.known = maps.Clone(c.known)
 	next.ids = slices.Clone(c.ids[:fork+1])
 	next.sizes = slices.Clone(c.sizes[:fork+1])
 	next.blocks = slices.Clone(c.blocks[:fork])
 	next.undo = slices.Clone(c.undo[:fork])
 	next.work.Mul(next.work, big.NewInt(int64(fork+1))) // fixed target including genesis
-	for _, row := range c.coins.DumpRows() {
-		var h [32]byte
-		if n, err := hex.Decode(h[:], []byte(row.TxID)); err != nil || n != 32 {
-			return nil, errors.New("coin id")
-		}
-		slices.Reverse(h[:])
-		next.coins.RestoreMissingOutpoint(h, row.Vout, store.UtxoEntry{Height: row.Height, Coinbase: row.Coinbase, Value: row.Value, PkScript: row.PkScript})
-	}
-	if next.coins.Count() != c.coins.Count() {
-		return nil, errors.New("coin copy")
-	}
 	for i := len(c.blocks) - 1; i >= fork; i-- {
 		for _, tx := range c.blocks[i].Txs {
 			id := tx.TxHash()
@@ -410,11 +438,16 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 			if next.known[id] == 0 {
 				delete(next.known, id)
 			}
-			for j := range tx.Vout {
+			for j, o := range tx.Vout {
+				if regUnspendable(o) {
+					continue
+				}
+				next.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(j)})] = true
 				next.coins.RemoveSpentOutpoint(id, uint32(j))
 			}
 		}
 		for k, e := range c.undo[i] {
+			next.dirty[k] = true
 			next.coins.RestoreMissingOutpoint([32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:]), e)
 		}
 	}
@@ -426,6 +459,13 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 	if fork < 0 || fork > len(c.blocks) || fork+len(branch) > regMaxHeight {
 		return 0, errors.New("fork range")
+	}
+	// Validation can hydrate a deep suffix even if the fork loses.
+	// Release those temporary references on ties and errors as well.
+	if c.cold != nil && fork < c.prefix {
+		lo, hi := max(0, fork-hotDepth), max(0, c.prefix-hotDepth)
+		defer clear(c.blocks[lo:hi])
+		defer clear(c.undo[lo:hi])
 	}
 	next, err := c.stage(fork)
 	if err != nil {
@@ -452,6 +492,21 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 		_ = next.admit(raw)
 	}
 	depth := len(c.blocks) - fork
+	// All checks have finished. Publish the overlay in one owner turn.
+	for k := range next.dirty {
+		id, n := [32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:])
+		if e, ok := next.coins.LookupOutpoint(id, n); ok {
+			c.coins.RestoreMissingOutpoint(id, n, e)
+		} else {
+			c.coins.RemoveSpentOutpoint(id, n)
+		}
+	}
+	for k := range c.dirty {
+		next.dirty[k] = true
+	}
+	next.coins = c.coins
+	next.coins.DIP360RestoredHeight(int64(len(next.blocks)))
+	next.parent = nil
 	*c = *next
 	return depth, nil
 }

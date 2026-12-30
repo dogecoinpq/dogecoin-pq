@@ -28,6 +28,9 @@ var errRollback = errors.New("Regtest checkpoint does not match independent rece
 // Keep immutable references and native coin rows from the last commit.
 // Per-height block bodies and ordered pool rows are updated in one sync batch.
 type regDB struct {
+	index                     *regIndex
+	reads, opened, coinWrites int
+
 	db       *pebble.DB
 	rows     regRows
 	fast     bool
@@ -145,6 +148,17 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 	if err != nil {
 		return nil, errState
 	}
+	if len(value) > 41 && value[0] == 3 {
+		if len(value) > regMaxBlock {
+			closer.Close()
+			return nil, errState
+		}
+		raw := bytes.Clone(value)
+		if err = closer.Close(); err != nil {
+			return nil, err
+		}
+		return d.restoreIndex(raw, floor, expected)
+	}
 	v2 := len(value) == 41 && value[0] == 2
 	if v2 {
 		value = value[1:]
@@ -248,21 +262,30 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 	if d.epoch == 0 || subtle.ConstantTimeCompare(meta[8:], d.seal[:]) != 1 {
 		return nil, errState
 	}
-	if len(floor) != 32 && len(floor) != 64 {
-		return nil, errRollback
+	if err = d.finishFloor(floor); err != nil {
+		return nil, err
 	}
-	if subtle.ConstantTimeCompare(floor[:32], d.seal[:])|subtle.ConstantTimeCompare(floor[len(floor)-32:], d.seal[:]) != 1 {
-		return nil, errRollback
-	}
-	// A crash between prepare and finalize can leave either complete batch.
-	if len(floor) == 64 {
-		if err = writeFloor(d.dir, d.seal[:]); err != nil {
-			return nil, err
-		}
-	}
+	c.prefix = len(c.blocks)
+	clear(c.dirty)
 	d.blocks = slices.Clone(c.blocks)
 	d.pool = slices.Clone(c.ordered)
 	return c, nil
+}
+
+func (d *regDB) finishFloor(floor []byte) error {
+	if len(floor) != 32 && len(floor) != 64 {
+		return errRollback
+	}
+	if subtle.ConstantTimeCompare(floor[:32], d.seal[:])|subtle.ConstantTimeCompare(floor[len(floor)-32:], d.seal[:]) != 1 {
+		return errRollback
+	}
+	// A crash between prepare and finalize can leave either complete batch.
+	if len(floor) == 64 {
+		if err := writeFloor(d.dir, d.seal[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *regDB) commit(c *regChain) error {
@@ -277,6 +300,9 @@ func (d *regDB) commit(c *regChain) error {
 	}
 	batch := d.db.NewBatch()
 	defer batch.Close()
+	if len(c.blocks) >= indexSpan {
+		return d.commitIndex(c, batch)
+	}
 	same := 0
 	for same < len(d.blocks) && same < len(c.blocks) && d.blocks[same] == c.blocks[same] {
 		same++
@@ -296,6 +322,32 @@ func (d *regDB) commit(c *regChain) error {
 	if len(c.blocks) < len(d.blocks) {
 		return errState
 	}
+	if err := d.updatePool(batch, c); err != nil {
+		return err
+	}
+	rows, err := c.rows()
+	if err != nil {
+		return err
+	}
+	if err = rows.delta(batch, d.rows); err != nil {
+		return err
+	}
+	seal := rows.seal(regSeal(c, hashes, d.epoch+1))
+	meta := binary.LittleEndian.AppendUint64([]byte{2}, d.epoch+1)
+	if err = d.flush(batch, append(meta, seal[:]...), seal); err != nil {
+		return err
+	}
+	c.prefix = len(c.blocks)
+	clear(c.dirty)
+	d.rows = rows
+	d.written = len(c.blocks) - same
+	d.hashes = hashes
+	d.blocks = slices.Clone(c.blocks)
+	d.pool = slices.Clone(c.ordered)
+	return nil
+}
+
+func (d *regDB) updatePool(batch *pebble.Batch, c *regChain) error {
 	for i, raw := range c.ordered {
 		if i < len(d.pool) && bytes.Equal(raw, d.pool[i]) {
 			continue
@@ -309,16 +361,10 @@ func (d *regDB) commit(c *regChain) error {
 			return err
 		}
 	}
-	rows, err := c.rows()
-	if err != nil {
-		return err
-	}
-	if err = rows.delta(batch, d.rows); err != nil {
-		return err
-	}
-	seal := rows.seal(regSeal(c, hashes, d.epoch+1))
-	meta := binary.LittleEndian.AppendUint64([]byte{2}, d.epoch+1)
-	if err := batch.Set([]byte("M"), append(meta, seal[:]...), nil); err != nil {
+	return nil
+}
+func (d *regDB) flush(batch *pebble.Batch, meta []byte, seal [32]byte) error {
+	if err := batch.Set([]byte("M"), meta, nil); err != nil {
 		return err
 	}
 	if err := writeFloor(d.dir, append(d.seal[:], seal[:]...)); err != nil {
@@ -330,12 +376,7 @@ func (d *regDB) commit(c *regChain) error {
 	if err := writeFloor(d.dir, seal[:]); err != nil {
 		return err
 	}
-	d.rows = rows
 	d.epoch++
 	d.seal = seal
-	d.written = len(c.blocks) - same
-	d.hashes = hashes
-	d.blocks = slices.Clone(c.blocks)
-	d.pool = slices.Clone(c.ordered)
 	return nil
 }

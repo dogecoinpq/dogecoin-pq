@@ -18,6 +18,8 @@ const regPage = 2000
 const regBatch = 16
 
 type regPlan struct {
+	port        uint16
+	failed      bool
 	peer        *regSession
 	fork, pages int
 	ids         [][32]byte
@@ -28,7 +30,17 @@ type regPlan struct {
 // pages across a peer reorg, or decide work from a truncated first page.
 func (p *regPlan) headers() error {
 	s := p.peer
-	locator := regLocator(s.ids)
+	r := regCursor{db: s.cold}
+	var locator [][32]byte
+	heights := make(map[[32]byte]int)
+	for _, h := range regHeights(len(s.blocks)) {
+		id, _, err := s.header(h, &r)
+		if err != nil {
+			return err
+		}
+		heights[id] = h
+		locator = append(locator, id)
+	}
 	p.fork = len(s.blocks)
 	var prev [32]byte
 	for {
@@ -55,8 +67,9 @@ func (p *regPlan) headers() error {
 		}
 		if p.pages == 0 {
 			prev = [32]byte(headers[0].Header80[4:36])
-			p.fork = slices.Index(s.ids, prev)
-			if p.fork < 0 {
+			var ok bool
+			p.fork, ok = heights[prev]
+			if !ok {
 				return errors.New("unknown fork")
 			}
 		}
@@ -72,9 +85,15 @@ func (p *regPlan) headers() error {
 				return errors.New("disconnected headers")
 			}
 			prev = pow.BlockHashLE(h.Header80)
-			if len(p.ids) == 0 && p.fork+1 < len(s.ids) && prev == s.ids[p.fork+1] {
-				p.fork++
-				continue
+			if len(p.ids) == 0 && p.fork+1 < len(s.ids) {
+				id, _, err := s.header(p.fork+1, &r)
+				if err != nil {
+					return err
+				}
+				if prev == id {
+					p.fork++
+					continue
+				}
 			}
 			p.ids = append(p.ids, prev)
 		}
@@ -143,14 +162,17 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 	}
 	s.candidate = ids[len(ids)-1]
 	branch := make([]*wire.ParsedBlock, len(ids))
-	size := s.sizes[fork]
+	_, size, err := s.header(fork, &regCursor{db: s.cold})
+	if err != nil {
+		return 0, err
+	}
 	type span struct{ start, end int }
 	var todo []span
 	for i, id := range ids {
 		j := fork + i - s.sideFork
 		if j >= 0 && j < len(s.side) && wire.VerifyBlockHeaderHash(s.side[j], id) == nil {
 			body, err := wire.SerializeBlock(s.side[j])
-			if err != nil || size+len(body) > regStateMax {
+			if err != nil || size+len(body) > regHistoryMax {
 				return 0, errState
 			}
 			size += len(body)
@@ -194,6 +216,7 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 			if i < n {
 				v := chunks[i]
 				if v.err != nil {
+					source.failed = true
 					if len(plans) == 1 {
 						return 0, v.err
 					}
@@ -203,7 +226,7 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 					continue
 				}
 				size += v.size
-				if size > regStateMax {
+				if size > regHistoryMax {
 					return 0, errState
 				}
 				copy(branch[v.start:], v.blocks)
@@ -236,16 +259,36 @@ func (s *regSession) download() (int, error) {
 	if err := p.headers(); err != nil {
 		return 0, err
 	}
+	s.pages = p.pages
 	return s.applyPlans([]*regPlan{p})
+}
+
+// A failed transport backs off for at most four ticks. A recovered
+// connection re-enters automatically. No new addresses are discovered.
+type regRetry struct{ misses, after int }
+
+func (s *regSession) mark(port uint16, failed bool) {
+	if !failed {
+		delete(s.retry, port)
+		return
+	}
+	r := s.retry[port]
+	r.misses = min(r.misses+1, 3)
+	r.after = s.round + 1 + (1 << (r.misses - 1))
+	s.retry[port] = r
 }
 
 func (s *regSession) poll() (int, error) {
 	s.downloaded = 0
-	plans := make([]*regPlan, len(s.peers))
+	s.round++
+	var plans []*regPlan
 	var wg sync.WaitGroup
-	for i, port := range s.peers {
-		p := &regPlan{peer: &regSession{regChain: s.regChain}}
-		plans[i] = p
+	for _, port := range s.peers {
+		if s.retry[port].after > s.round {
+			continue
+		}
+		p := &regPlan{port: port, peer: &regSession{regChain: s.regChain}}
+		plans = append(plans, p)
 		defer p.peer.close()
 		wg.Add(1)
 		go func(port uint16) {
@@ -266,7 +309,11 @@ func (s *regSession) poll() (int, error) {
 		s.pages = max(s.pages, p.pages)
 		available = append(available, p)
 	}
-	return s.choose(available)
+	detached, err := s.choose(available)
+	for _, p := range plans {
+		s.mark(p.port, p.err != nil || p.failed)
+	}
+	return detached, err
 }
 
 // A synchronized source has no suffix. At equal height it must not

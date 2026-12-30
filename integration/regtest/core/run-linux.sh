@@ -36,7 +36,10 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
   CXXFLAGS="-O0 -g0 -std=c++14 -Wno-deprecated-declarations" \
     ./configure --enable-wallet --disable-tests --disable-bench --disable-zmq \
     --without-gui --without-miniupnpc --without-utils
-  make -j"${JOBS:-3}" -C src dogecoind
+  # Optimize the work proof loop for the 100k fixture without changing
+  # the lightweight build flags for the rest of Core.
+  printf '%s\n' 'crypto/libdogecoin_crypto_a-scrypt.o crypto/libdogecoin_crypto_a-scrypt-sse2.o: CXXFLAGS += -O2' |
+    make -j"${JOBS:-3}" -C src -f Makefile -f - dogecoind
 )
 export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
@@ -57,6 +60,6 @@ else
   fi
   go test -run '^TestInteropTransaction$' -cpu=1 -bench=InteropVerify -benchtime=1s -count=1 ./pkg/dip360
   # One deadline covers the entire serial suite, including wallet recovery
-  # and node teardown. Keep the 25-minute CI job and per-RPC limits intact.
+  # and node teardown. The bulk sync fixture runs separately above.
   go test -race -count=1 -timeout=18m -v ./integration/regtest
 fi

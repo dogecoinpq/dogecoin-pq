@@ -46,8 +46,11 @@ func (c *regChain) snapshot() ([]byte, error) {
 		data = append(data, raw...)
 		return nil
 	}
-	for _, b := range c.blocks {
-		raw, err := wire.SerializeBlock(b)
+	for i := range c.blocks {
+		if err := c.hydrate(i); err != nil {
+			return nil, err
+		}
+		raw, err := wire.SerializeBlock(c.blocks[i])
 		if err != nil {
 			return nil, err
 		}

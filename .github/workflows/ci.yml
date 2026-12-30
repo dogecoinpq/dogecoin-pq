@@ -72,7 +72,7 @@ jobs:
     container: debian:13-slim
     permissions:
       contents: read
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - name: Prepare isolated Core build dependencies
         run: |
