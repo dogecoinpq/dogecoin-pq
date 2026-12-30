@@ -6,6 +6,8 @@
   - [L1 research & Bitcoin comparison](l1-upgrade-path.md)
   - [Upstream interoperability & verification boundary](upstream-interop.md)
   - [Dual-signature Regtest experiment](regtest-dual-spend.md)
+  - [DIP-360 transaction & Core/DogeGo interoperability](../integration/dip360/README.md)
+  - [DIP-360 wallet lifecycle](../integration/regtest/dip360-lifecycle.md) · [DIP-360 migration](../integration/regtest/dip360-migration.md)
   - [Legacy wallet migration & recovery](legacy-wallet-migration.md)
   - [DIP-PQ-0001](DIP-PQ-0001-architecture.md) · [DIP-PQ-0002](DIP-PQ-0002-commit-reveal-migration.md) · [DIP-PQ-0003](DIP-PQ-0003-op-checkpqsig.md) · [DIP-PQ-0005](DIP-PQ-0005-wallet-derivation-and-recovery.md) · [DIP-PQ-0006](DIP-PQ-0006-psbt-pq-envelope.md) · [DIP-PQ-0007](DIP-PQ-0007-message-proofs.md)
 
@@ -15,15 +17,18 @@
 
 Dogecoin Core `v1.14.9` runs on the existing L1 chain with Scrypt AuxPoW, disabled mainnet SegWit, a `520`-byte per-push script element limit (`MAX_SCRIPT_ELEMENT_SIZE`), a `1,650`-byte standard `scriptSig` relay cap, and a `1,000,000`-byte base block limit.
 
-This repository pursues **evidence-driven Layer 1 compatibility** on the existing Dogecoin chain (no new chain, no token swap, no bridge) along two strictly isolated research tracks:
+This repository pursues **evidence-driven Layer 1 compatibility** on the existing Dogecoin chain (no new chain, no token swap, no bridge) along three strictly isolated research tracks:
 
 1. **Track A — Upstream Opcode Interoperability (`dogecoin/dips#12`)**:
    - Legacy-serialized transactions with 520-byte chunked pushes and `OP_CHECKSIGPQ` / `OP_CHECKSIGPQVERIFY` over a NOP-upgrade soft-fork candidate.
    - Strictly isolated in `pkg/checksigpq` with zero ID/HRP cross-translation against local research formats.
-2. **Track B — Local Structured-Witness Capacity & Wallet Stack (`DIP-PQ-0001..0007`)**:
-   - Cryptographic agility (`0x01` ML-DSA-44, `0x02` ML-DSA-65, `0x03` SLH-DSA-SHA2-128s, `0x11` Hybrid `secp256k1` low-S + ML-DSA-44), zero-exposure `P2PQH` commitments, strictly typed anti-bloat `Tx v3` witness (`flag = 0x02`, `dpqw` coinbase commitment, linear `PQSigHash`), deterministic HD derivation + encrypted multi-account snapshots, air-gapped `PSBT-PQ v1` signing + constrained offline device bounds, and detached `DIP-PQ-0007` message proofs.
+2. **Track B — Native SegWit-Style Witness Experiment (`DIP-360` / discussion `#4139`)**:
+   - Native `OP_2` / `OP_3` 32-byte witness programs (`rdpq1...`) with `DogecoinPQSighash` tagged digests, multi-dimensional block limits (`-pqdip360limits=1`: 6 txs, 8 inputs, 34,000 stack bytes, 28 units), encrypted HD wallet custody, sealed migration archives, and live cross-implementation Regtest interop between Core `1.14.9` C++ (`pqdip360.h`) and pinned `DogeGo` (`b254eba`).
+   - Strictly isolated in `pkg/dip360` and `integration/dip360` with zero registry translation into local `pkg/pqc` IDs.
+3. **Track C — Local Structured-Witness Capacity & Wallet Stack (`DIP-PQ-0001..0007`)**:
+   - Cryptographic agility (`0x01` ML-DSA-44, `0x02` ML-DSA-65, `0x03` SLH-DSA-SHA2-128s, `0x11` Hybrid `secp256k1` low-S + ML-DSA-44), zero-exposure `P2PQH` commitments, strictly typed anti-bloat `Tx v3` witness (`flag = 0x02`, `dpqw` coinbase commitment, linear `PQSigHash`), deterministic HD derivation + encrypted multi-account snapshots, air-gapped `PSBT-PQ v1` signing + framed `DPQF` v1 transport, and detached `DIP-PQ-0007` message proofs.
 
-**Working Decision**: Do **not** declare a mainnet fork type, weight discount, activation bit, or legacy sunset schedule until both tracks have been compared under identical Dogecoin Core Regtest P2P, AuxPoW, reorg, disk, and verification workloads and reviewed by independent maintainers and ecosystem stakeholders.
+**Working Decision**: Do **not** declare a mainnet fork type, weight discount, activation bit, or legacy sunset schedule until these tracks have been compared under identical Dogecoin Core Regtest P2P, AuxPoW, reorg, disk, and verification workloads and reviewed by independent maintainers and ecosystem stakeholders.
 
 ---
 
@@ -42,6 +47,8 @@ Every item below is backed by reproducible automated checks in this repository:
 | **Air-Gapped `PSBT-PQ v1` & Device Boundary** | `DIP-PQ-0006` offline envelope (`pkg/psbtpq`), conservative pre-verification fee accounting, 4-mode `SIGHASH` fee-scope warnings, and constrained hardware-signer adapter (`SignOnDevice`: 48 KiB wire cap, `<= 8` inputs / `<= 16` outputs, device-local trusted UTXOs, detached `DeviceReview`). | `go test -race -count=1 ./pkg/psbtpq` |
 | **Detached Message Proofs (`DIP-PQ-0007`)** | Address-bound detached PQ message signing/verification (`pkg/message`, `dogepq sign-message` / `verify-message`) cross-checked by Go, Python, and OpenSSL 3.5+. | `go test -race -count=1 ./pkg/message ./cmd/dogepq` |
 | **Native `Tx v3` Serialization & Block Budgets** | Strictly typed `flag = 0x02` witness, non-malleable `TxID` vs `WTxID`, linear `PQSigHash`, odd-leaf `dpqw` coinbase witness Merkle root, mixed legacy+P2PQH input handling, and exact block-consensus vs standard-relay cap separation (`pkg/txv3`). | `go test -race -count=1 ./pkg/txv3` |
+| **DIP-360 Core C++ Overlay & Encrypted HD Custody** | Native `OP_2`/`OP_3` witness verification in Core `1.14.9` (`pqdip360.h`, `dip360.patch`), peer-profile isolation, multi-dimensional block limits (`-pqdip360limits=1`), multi-account encrypted HD wallets, sealed compressed migration archives (`pkg/migration/dip360_archive.go`), detached suffix rollback, and 1-hour 3-wallet deep-fork soak workflow (`.github/workflows/dip360-soak.yml`). | `go test -race -count=1 ./pkg/dip360 ./pkg/migration` and `run-linux.sh` |
+| **Cross-Implementation Core vs `DogeGo` (`b254eba`) Interop** | Byte-exact signed vector parity (`vectors/dip360_interop.json`: `11,085 B`, `11,421 WU`, `2,856 vB`, `8 units`), live loopback P2P `InvTypeWitnessTx` relay & AuxPoW coinbase witness commitment verification, 128-block & 1,024-block reorgs across halving/tail emission, 100,000-block 50-page parallel sync with live peer hot-replacement, and 2,048-bucket authenticated on-demand disk UTXO ranges (`Resident == 0`) with background snapshot audit. | `bash integration/dip360/dogego/check.sh <dogego> --relay` |
 
 ---
 
@@ -51,6 +58,7 @@ Every item below is backed by reproducible automated checks in this repository:
 |---|---|---|---|
 | Exposure audit (`pkg/audit`), HD derivation (`pkg/hd`), encrypted snapshots (`pkg/recovery`), `PSBT-PQ` (`pkg/psbtpq`), detached message proofs (`pkg/message`), offline `DPQ1` proofs (`pkg/migration`) | Unchanged — no new consensus rule | **No fork** | Implemented & verified in `main` |
 | Legacy-framed opt-in spend rule with `<= 520 B` pushes (`dips#12` NOP-upgrade opcode or `pqdual` template) | Upgraded nodes tighten validity; old nodes see valid legacy blocks (standard relay policy still rejects `> 1,650 B` `scriptSig` unless updated) | **Soft-fork candidate** (requires activation & relay policy coordination) | `dips#12` input verifier + `pqdual` Regtest overlay in `main` |
+| Native `DIP-360` witness outputs (`OP_2`/`OP_3` 32-byte programs, BIP-141 witness commitment) | Requires proving old-node stripped-block compatibility, mainnet SegWit activation posture, P2P negotiation, and weight limits across independent implementations | **Experimental Regtest track** (separate activation & soft/hard-fork review required before any public network) | Go verifier, Core `1.14.9` C++ overlay & pinned `DogeGo` Regtest relay/reorg/100k-block interop in `main` |
 | Structured `Tx v3` PQ witness (`DIP-PQ-0003`, `flag = 0x02`, `dpqw` coinbase commitment, `8M WU` candidate budget) | Requires proving exact old-node stripped-block view, P2P negotiation, AuxPoW compatibility, and weight accounting inside Core | **Unclassified until Core proof** (witness-style soft fork only if old-node view stays valid; hard fork if base-size or legacy rules relax) | Go reference, JSON vectors & boundary tests in `main`; C++ Core transport/consensus not yet built |
 | Raising `MAX_BLOCK_BASE_SIZE` (`> 1 MB`) or `MAX_SCRIPT_ELEMENT_SIZE` (`> 520 B`) in existing legacy script execution | Old `1.14.9` nodes reject such blocks | **Hard fork** | Explicitly out of scope for initial rollout |
 | Restricting or sunsetting legacy ECDSA UTXOs | Alters spendability of existing balances | **Consensus & governance decision** | Explicitly deferred — zero automatic deadline or sunset |
