@@ -37,12 +37,12 @@ def compact_size(n):
     return b"\xff" + struct.pack("<Q", n)
 
 
-def decode(text):
+def bech32m_decode_raw(text):
     if not (text.isupper() or text.islower()) or not text.isascii():
         raise ValueError("mixed case or non-ASCII")
     hrp, _, data = text.lower().rpartition("1")
-    if hrp not in ("dq", "tdq", "rdq") or len(data) != 61:
-        raise ValueError("wrong network or payload size")
+    if not hrp or len(data) < 7:
+        raise ValueError("malformed bech32m")
     symbols = [ALPHABET.index(c) for c in data]
     values = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
     acc = 1
@@ -54,13 +54,37 @@ def decode(text):
                 acc ^= generator
     if acc != 0x2BC830A3:
         raise ValueError("checksum")
+    return hrp, symbols[:-6]
+
+
+def decode(text):
+    hrp, payload_syms = bech32m_decode_raw(text)
+    if hrp not in ("dq", "tdq", "rdq") or len(payload_syms) != 55:
+        raise ValueError("wrong network or payload size")
     # Version and algorithm are bytes in the 34-byte payload. The last
     # symbol contains three zero padding bits.
-    bits = int("".join(f"{v:05b}" for v in symbols[:-6]), 2)
+    bits = int("".join(f"{v:05b}" for v in payload_syms), 2)
     raw = (bits >> 3).to_bytes(34, "big")
     if bits & 7 or raw[0] != 0 or raw[1] not in SIZES:
         raise ValueError("unsupported or noncanonical address")
     return hrp, raw[1], raw[2:]
+
+
+def decode_dip360_regtest(text):
+    hrp, payload_syms = bech32m_decode_raw(text)
+    if hrp != "rdpq" or len(payload_syms) != 53:
+        raise ValueError("wrong dip360 hrp or payload size")
+    ver = payload_syms[0]
+    if ver not in (2, 3):
+        raise ValueError("unsupported dip360 witness version")
+    # 52 5-bit symbols = 260 bits = 32 bytes (256 bits) + 4 zero padding bits.
+    bits = int("".join(f"{v:05b}" for v in payload_syms[1:]), 2)
+    if bits & 0xF:
+        raise ValueError("non-zero dip360 bech32m padding")
+    program = (bits >> 4).to_bytes(32, "big")
+    if program == b"\x00" * 32:
+        raise ValueError("zero dip360 program")
+    return ver, program
 
 
 def decode_base58check(addr):
@@ -363,6 +387,191 @@ def check_psbt_pq():
         raise ValueError("psbt_pq_v1 accounting mismatch")
 
 
+def dip360_sighash(version, locktime, inputs, outputs, index, kind):
+    tag = hashlib.sha256(b"DogecoinPQSighash").digest()
+    h = hashlib.sha256()
+    h.update(tag + tag + bytes([0x00, kind]))
+    h.update(struct.pack("<II", version, locktime))
+    if (kind & 0x80) == 0:
+        h.update(hashlib.sha256(b"".join(p["outpoint"] for p in inputs)).digest())
+        h.update(hashlib.sha256(b"".join(struct.pack("<Q", p["koinu"]) for p in inputs)).digest())
+        h.update(hashlib.sha256(b"".join(compact_size(len(p["script"])) + p["script"] for p in inputs)).digest())
+        h.update(hashlib.sha256(b"".join(struct.pack("<I", p["sequence"]) for p in inputs)).digest())
+    if (kind & 3) == 1:
+        h.update(hashlib.sha256(b"".join(outputs)).digest())
+    h.update(b"\x00")
+    cur = inputs[index]
+    cur_script = compact_size(len(cur["script"])) + cur["script"]
+    if (kind & 0x80) != 0:
+        h.update(cur["outpoint"])
+        h.update(struct.pack("<Q", cur["koinu"]))
+        h.update(cur_script)
+        h.update(struct.pack("<I", cur["sequence"]))
+    else:
+        h.update(struct.pack("<I", index))
+    if (kind & 3) == 3:
+        h.update(hashlib.sha256(outputs[index]).digest())
+    h.update(hashlib.sha256(cur_script).digest())
+    return h.digest()
+
+
+def read_compact_size(buf, pos):
+    if pos >= len(buf):
+        raise ValueError("unexpected EOF in CompactSize")
+    first = buf[pos]
+    pos += 1
+    if first < 0xFD:
+        return first, pos
+    if first == 0xFD:
+        val = struct.unpack_from("<H", buf, pos)[0]
+        if val < 0xFD:
+            raise ValueError("non-minimal CompactSize")
+        return val, pos + 2
+    if first == 0xFE:
+        val = struct.unpack_from("<I", buf, pos)[0]
+        if val <= 0xFFFF:
+            raise ValueError("non-minimal CompactSize")
+        return val, pos + 4
+    raise ValueError("unsupported 64-bit CompactSize")
+
+
+def check_dip360_regtest():
+    rows = json.loads((VECTORS / "dip360_regtest.json").read_text())
+    if not rows:
+        raise ValueError("empty dip360_regtest.json")
+    for row in rows:
+        want = (row["version"], bytes.fromhex(row["program"]))
+        for spelling in (row["address"], row["address"].upper()):
+            if decode_dip360_regtest(spelling) != want:
+                raise ValueError("dip360_regtest mismatch: " + row["address"])
+    return len(rows)
+
+
+def check_dip360_digest():
+    v = json.loads((VECTORS / "dip360_digest.json").read_text())
+    hashes = v["hashes"]
+    if len(hashes) != 24:
+        raise ValueError("expected 24 dip360 digest vectors")
+    outputs = [struct.pack("<Q", 50 + i) + bytes([1, 0x51 + i]) for i in range(2)]
+    k = 0
+    for ver in (2, 3):
+        inputs = [
+            {
+                "outpoint": bytes([1 + i]) * 32 + struct.pack("<I", 3 + i),
+                "koinu": 100 + i,
+                "script": bytes([0x50 + ver, 32]) + bytes([0x61 + i]) * 32,
+                "sequence": 10 + i,
+            }
+            for i in range(2)
+        ]
+        for idx in (0, 1):
+            for kind in (1, 2, 3, 129, 130, 131):
+                got = dip360_sighash(2, 42, inputs, outputs, idx, kind).hex()
+                if got != hashes[k]:
+                    raise ValueError(f"dip360_digest mismatch at index {k}")
+                k += 1
+    return len(hashes)
+
+
+def check_dip360_interop():
+    v = json.loads((VECTORS / "dip360_interop.json").read_text())
+    raw = bytes.fromhex(v["wire_hex"])
+    base = bytes.fromhex(v["stripped_hex"])
+    if len(raw) != v["bytes"] or v["program_version"] != 3:
+        raise ValueError("dip360_interop layout")
+    version = struct.unpack_from("<I", raw, 0)[0]
+    if raw[4:6] != b"\x00\x01":
+        raise ValueError("dip360_interop missing SegWit marker/flag")
+    pos = 6
+    in_count, pos = read_compact_size(raw, pos)
+    if in_count != len(v["prevouts"]):
+        raise ValueError("dip360_interop input count mismatch")
+    inputs = []
+    for i in range(in_count):
+        outpoint = raw[pos:pos + 36]
+        pos += 36
+        script_len, pos = read_compact_size(raw, pos)
+        if script_len != 0:
+            raise ValueError("dip360_interop non-empty scriptSig")
+        seq = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        prev = v["prevouts"][i]
+        if outpoint != bytes.fromhex(prev["outpoint_wire"]):
+            raise ValueError("dip360_interop outpoint mismatch")
+        inputs.append({
+            "outpoint": outpoint,
+            "koinu": prev["koinu"],
+            "script": bytes.fromhex(prev["script_hex"]),
+            "sequence": seq,
+        })
+    out_count, pos = read_compact_size(raw, pos)
+    outputs = []
+    total_out = 0
+    for _ in range(out_count):
+        start = pos
+        val = struct.unpack_from("<Q", raw, pos)[0]
+        pos += 8
+        slen, pos = read_compact_size(raw, pos)
+        pos += slen
+        outputs.append(raw[start:pos])
+        total_out += val
+    body_end = pos
+    # External DIP-360 draft profile sizes & units (isolated from local pkg/pqc).
+    profiles = {1: (1312, 2420, 3), 2: (2592, 4627, 5), 3: (32, 7856, 20)}
+    total_units = 0
+    stacks = []
+    for i in range(in_count):
+        items, pos = read_compact_size(raw, pos)
+        if items != 3:
+            raise ValueError("dip360_interop witness stack count")
+        stack = []
+        for _ in range(3):
+            ilen, pos = read_compact_size(raw, pos)
+            stack.append(raw[pos:pos + ilen])
+            pos += ilen
+        if len(stack[2]) != 1 or stack[2][0] not in profiles:
+            raise ValueError("dip360_interop unsupported draft algorithm")
+        pk_len, sig_len, units = profiles[stack[2][0]]
+        if len(stack[0]) != sig_len + 1 or len(stack[1]) != pk_len:
+            raise ValueError("dip360_interop witness item length")
+        program = inputs[i]["script"]
+        if len(program) != 34 or program[:2] != bytes([0x50 + v["program_version"], 32]):
+            raise ValueError("dip360_interop spent program header")
+        if hashlib.sha256(stack[2] + stack[1]).digest() != program[2:]:
+            raise ValueError("dip360_interop commitment mismatch")
+        total_units += units
+        stacks.append(stack)
+    if pos + 4 != len(raw):
+        raise ValueError("dip360_interop trailing bytes")
+    locktime = struct.unpack_from("<I", raw, pos)[0]
+    rebuilt_base = raw[:4] + raw[6:body_end] + raw[pos:]
+    if rebuilt_base != base:
+        raise ValueError("dip360_interop stripped_hex mismatch")
+    weight = len(raw) + 3 * len(base)
+    vbytes = (weight + 3) // 4
+    fee = sum(p["koinu"] for p in inputs) - total_out
+    if (weight != v["weight"] or vbytes != v["vbytes"]
+            or total_units != v["units"] or fee != v["fee_koinu"]):
+        raise ValueError("dip360_interop accounting mismatch")
+    if dsha256(base)[::-1].hex() != v["txid"] or dsha256(raw)[::-1].hex() != v["wtxid"]:
+        raise ValueError("dip360_interop txid/wtxid mismatch")
+    for i in range(in_count):
+        kind = stacks[i][0][-1]
+        got = dip360_sighash(version, locktime, inputs, outputs, i, kind).hex()
+        if got != v["prevouts"][i]["sighash"]:
+            raise ValueError(f"dip360_interop sighash mismatch at input {i}")
+    # Independent legacy P2PKH SIGHASH_ALL control check on stripped transaction.
+    leg = v["legacy_control"]
+    code = bytes.fromhex(leg["script_hex"])
+    if len(code) != 25 or len(leg["sighash_all"]) != in_count:
+        raise ValueError("dip360_interop legacy_control layout")
+    for i, script_pos in enumerate((41, 82)):
+        pre = base[:script_pos] + bytes([len(code)]) + code + base[script_pos + 1:] + struct.pack("<I", 1)
+        if dsha256(pre).hex() != leg["sighash_all"][i]:
+            raise ValueError(f"dip360_interop legacy control mismatch at input {i}")
+    return in_count
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--openssl-oracle", type=Path)
@@ -372,6 +581,9 @@ def main():
     mig_valid, mig_invalid = check_migration()
     txv3_cases = check_txv3()
     check_psbt_pq()
+    dip360_addrs = check_dip360_regtest()
+    dip360_digests = check_dip360_digest()
+    dip360_inputs = check_dip360_interop()
     public = json.loads((VECTORS / "p2pqh_v1.json").read_text())
     hd = json.loads((VECTORS / "hd_pq_v1.json").read_text())
     derived = hd["derived_addresses"]
@@ -401,7 +613,9 @@ def main():
     print(
         f"Checked {len(public['valid'])} public keys, {len(derived)} HD addresses, "
         f"{len(public['invalid'])} invalid addresses, hybrid_v1, "
-        f"{mig_valid}+{mig_invalid} migration vectors, {txv3_cases} txv3 sighashes, and psbt_pq_v1"
+        f"{mig_valid}+{mig_invalid} migration vectors, {txv3_cases} txv3 sighashes, psbt_pq_v1, "
+        f"{dip360_addrs} dip360 regtest addresses, {dip360_digests} dip360 digests, "
+        f"and {dip360_inputs}-input dip360 interop tx (10/10 vector files)"
     )
 
 
