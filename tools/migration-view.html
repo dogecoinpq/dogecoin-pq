@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Dogecoin PQ · Migration</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.55 system-ui,sans-serif;color:#212f39;background:#f7f6f1;--line:#e4e5de;--ink:#152f39;--mint:#68dec2;--gold:#f9cc64}
+body,h1,h2,p{margin:0}
+button,input,select{color:inherit;font:inherit;border-radius:9px;border:1px solid #d6d9d5;background:white;padding:9px 14px;max-width:100%}
+button,select{cursor:pointer}
+button:hover:not(:disabled),select:hover{border-color:#4f7a7c}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #dc8a1b;outline-offset:3px}
+button:disabled{opacity:.43;cursor:default}
+header,main{width:min(1060px,92%);margin:auto}
+header,.line,nav,footer,.brand,.entry,.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:23px 0;border-bottom:1px solid #dddeda}
+.brand{font-size:18px;font-weight:750;letter-spacing:-.5px}
+.coin{background:var(--gold);color:var(--ink);font:bold 25px/39px Georgia;text-align:center;width:39px;border-radius:50%;box-shadow:inset 0 0 0 3px #f5bd44,inset 0 0 0 5px #ffe8ae}
+code,.mono,.tag{font:600 13px ui-monospace,monospace}
+.tag{font-size:11px;letter-spacing:1px;padding:6px 9px;border:1px solid #d7d9cf;border-radius:6px;color:#516064}
+header button{padding:6px 13px;font-size:13px}
+.slate{color:#56666c;font-size:14px}
+h1{font-size:clamp(26px,4vw,36px);letter-spacing:-1px;margin-bottom:3px}
+h2{font-size:19px}
+.intro{margin:28px 0 22px}
+.primary{font-weight:650;background:var(--gold);border-color:#efbe50}
+#source{background:#fff1c7;color:#644607;font-size:13px;padding:5px 10px;border-radius:6px;font-weight:600}
+#summary{display:grid;grid-template-columns:1fr 1.2fr;gap:32px;background:var(--ink);border-radius:19px;padding:28px 34px;color:white;margin:14px 0}
+#summary .slate{color:#c0d5d6}
+#percent{font-size:50px;font-weight:620;line-height:1.3;letter-spacing:-2px}
+#fraction{font-size:16px;margin-left:15px}
+#track{display:flex;gap:2px;border-radius:4px;overflow:hidden;margin-top:14px;height:9px;background:#37515c}
+#track i{min-width:3px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);align-items:center}
+.stat{background:none;text-align:left;border:0;border-left:1px solid #44616a;border-radius:0;padding:7px 0 7px 25px;color:#edf5f4;font-size:14px}
+.stat:hover:not(:disabled){background:#294853}
+.stat b{display:block;font-size:31px;font-weight:600;margin:4px 0 0 17px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px}
+.ok{background:var(--mint)}.wait{background:var(--gold)}.alert{background:#ff967b}
+#notice{font-size:14px;margin:13px 2px 24px;color:#765023}
+#notice:empty{margin:0}
+#list{border-radius:16px;border:1px solid var(--line);background:white;overflow:hidden}
+nav,footer{padding:17px 23px}
+.entry{display:grid;grid-template-columns:96px 1fr 2fr;padding:15px 23px;border-top:1px solid var(--line);font-size:14px;line-height:1.65}
+.head{background:#f7f8f5;font-size:13px;color:#596b71;padding-block:9px}
+.pill{display:inline-block;padding:4px 10px;border-radius:7px;font-size:13px;font-weight:650}
+.pill.ok{background:#ddf4ed;color:#136453}.pill.wait{background:#fff1c9;color:#79520a}.pill.alert{background:#ffe9e1;color:#993a22}
+.lost{display:block;font-size:12px;color:#983c23;margin-top:4px}
+footer{border-top:1px solid var(--line)}
+footer button,select,input{font-size:14px;padding:7px 11px}
+input{width:150px}
+#help{margin:21px 0 30px;line-height:1.9}
+[hidden]{display:none!important}
+@media(max-width:800px){
+ #summary{grid-template-columns:1fr;gap:21px;padding:22px}
+ .stat{padding-left:10px}.stat:first-child{border:0;padding-left:0}
+ .stat b{margin-left:0;font-size:26px}
+ .entry{grid-template-columns:66px auto;padding:14px 17px}
+ .entry>span:last-child{grid-column:1/-1}
+ .head{display:none}
+ nav,footer{padding:15px 17px}
+ .line{gap:9px}
+ header{padding:15px 0}.intro{margin:20px 0}
+ .brand{gap:6px;font-size:16px}.tag{font-size:10px}
+ #percent{font-size:42px}
+ #fraction{margin-left:9px;font-size:14px}
+}
+#startGuide{background:#e3f4ee;color:#155e50;border-color:#badbd1;font-size:14px;font-weight:620;padding:7px 12px}
+dialog{color:inherit;width:min(94%,510px);max-height:92dvh;border:0;border-radius:18px;padding:0;box-shadow:0 18px 72px #0b202d33}
+dialog::backdrop{background:#112c38a6}
+dialog>.line,dialog h2{background:var(--ink);color:white;padding:17px 25px 0}
+dialog h2{font-size:23px;outline:none;padding:10px 25px 20px}
+#guideSource{color:var(--gold);border:0;padding:0}
+#dismiss{font-size:23px;background:none;color:white;padding:0 8px;line-height:1.4;border-color:#63797d}
+#steps{display:flex;gap:4px}
+#steps i{background:#e7edea;height:5px;flex:1}
+#steps .done{background:#43b499}
+.guideBody{padding:19px 25px}
+#batchLabel{display:block;font-size:14px;font-weight:600}
+#batch{width:100%;margin:7px 0}
+#batch:disabled{opacity:1;background:#f7f8f5}
+#question{border-top:1px solid var(--line);margin-top:16px;padding-top:15px}
+#question h3,legend{font-weight:650;font-size:17px;margin:0 0 6px}
+fieldset,legend{min-width:0;border:none;padding:0;margin-inline:0}
+.choice{display:flex;align-items:center;border:1px solid #d6dfde;padding:10px;border-radius:9px;gap:10px;margin-top:10px;cursor:pointer}
+.choice:has(:checked){background:#edfaf5;border-color:#238972}
+.choice input{width:17px;height:17px;accent-color:#187662;flex-shrink:0}
+#boundary{margin-top:16px;font-size:13px;color:#72532b}
+</style>
+<header>
+  <div class="brand"><span class="coin" aria-hidden="true">Ð</span> Dogecoin PQ <span class="tag">REGTEST</span></div>
+  <button id="lang">English</button>
+</header>
+<main>
+  <div class="line intro">
+    <div><h1 id="heading"></h1><p class="slate" id="subtitle"></p></div>
+    <div class="line"><button id="demo"></button><button id="open" class="primary"></button>
+      <input type="file" accept=".json,application/json" hidden id="file">
+    </div>
+  </div>
+  <div class="line" role="status"><span id="source"></span><span class="slate" id="origin"></span></div>
+  <section id="summary">
+    <div><p class="slate" id="label"></p>
+      <strong id="percent"></strong><span id="fraction"></span><div id="track" aria-hidden="true"></div>
+    </div>
+    <div class="stats" id="stats"></div>
+  </section>
+  <p id="notice" role="alert"></p>
+  <section id="list">
+    <nav><div class="line"><h2 id="title"></h2><button id="startGuide"></button></div>
+      <div class="line"><select id="filter"></select><input type="search" inputmode="numeric" id="search" maxlength="4"></div>
+    </nav>
+    <div class="entry head" id="columns"></div>
+    <div id="rows"></div>
+    <footer><span id="range" class="slate" aria-live="polite"></span>
+      <div class="pager"><button id="back"></button><button id="next"></button></div>
+    </footer>
+  </section>
+  <p class="slate" id="help"></p>
+</main>
+<dialog id="guide" aria-labelledby="guideTitle">
+  <div class="line">
+    <span id="guideSource" class="tag"></span>
+    <button id="dismiss" type="button">×</button>
+  </div>
+  <h2 id="guideTitle"></h2>
+  <div id="steps"></div>
+  <div class="guideBody">
+    <label for="batch" id="batchLabel"></label>
+    <select id="batch"></select>
+    <p class="slate" id="batchHint"></p>
+    <div id="question" aria-live="polite"></div>
+    <p class="slate" id="boundary"></p>
+  </div>
+  <footer><button id="previous"></button><button class="primary" id="advance"></button></footer>
+</dialog>
+<script id="decision">
+"use strict";
+// This is a local checklist. No outcome authorizes a wallet operation.
+function decision(snapshot,row,source,backup,seen) {
+  if (snapshot.inspected || source !== "verified") return "source";
+  if (backup !== "both") return "backup";
+  if (!["confirmed","mempool","absent"].includes(seen)) return "sync";
+  const expected = ["confirmed","mempool"].includes(row.state) ? row.state : "absent";
+  if (expected !== seen) return "refresh";
+  if (row.lost_confirmation) return "lost";
+  if (seen === "confirmed") return "confirmed";
+  if (seen === "mempool") return "pending";
+  return "manual";
+}
+</script>
+<script id="schema">
+"use strict";
+const states = ["confirmed","mempool","reorg_review","conflict_or_missing","signed_unseen","untracked_review"];
+const limit = 1024 * 1024;
+function parseStatus(text) {
+  function check(ok) { if (!ok) throw Error("Invalid report"); }
+  // Only the CLI's simple ASCII keys, strings, unsigned integers and booleans.
+  check(text.length <= limit && !/\\/.test(text));
+  const root = JSON.parse(text);
+  let fields = 0;
+  function shape(o, keys) {
+    check(o && typeof o === "object" && !Array.isArray(o) &&
+          Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o,k)));
+    fields += keys.length;
+  }
+  const journal = root && Object.hasOwn(root,"report");
+  const report = journal ? root.report : root;
+  if (journal) {
+    const keys = ["report","count","head","inspect_only"];
+    if (Object.hasOwn(root,"anchored")) {
+      keys.push("anchored");
+      check(root.anchored === true && root.inspect_only === false);
+    }
+    shape(root,keys);
+    check(Number.isInteger(root.count) && root.count >= 1 && root.count <= 256 &&
+          typeof root.head === "string" && /^[0-9a-f]{64}$/.test(root.head) &&
+          typeof root.inspect_only === "boolean");
+  }
+  shape(report,["batches","all_confirmed"]);
+  const rows = report.batches;
+  check(Array.isArray(rows) && rows.length > 0 && rows.length <= 4096);
+  rows.forEach((r,i) => {
+    shape(r,["batch_index","state","lost_confirmation"]);
+    check(r.batch_index === i && states.includes(r.state) && typeof r.lost_confirmation === "boolean");
+    if (r.lost_confirmation) check(["mempool","reorg_review","conflict_or_missing"].includes(r.state));
+    if (r.state === "reorg_review") check(r.lost_confirmation);
+  });
+  // No permitted string contains a colon. Surplus separators reveal duplicate keys.
+  check(text.split(":").length === fields + 1 && !/:\s*(?:-|[0-9]+[.eE])/.test(text));
+  check(report.all_confirmed === rows.every(r => r.state === "confirmed"));
+  return {rows, count:journal ? root.count : 0, inspected:journal && root.inspect_only,
+          anchored:journal && root.anchored === true};
+}
+</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+let en = false, page = 0, generation = 0, model, mode;
+const t = (zh,english) => en ? english : zh;
+const groups = ["all","ok","wait","alert","lost"];
+const names = () => [t("全部批次","All batches"), t("已确认","Confirmed"), t("等待确认","Pending"),
+                     t("需复核","Review"),t("确认丢失","Lost confirmation")];
+function group(r) {
+  if (r.lost_confirmation) return "alert";
+  return r.state === "confirmed" ? "ok" : r.state === "mempool" ? "wait" : "alert";
+}
+function describe(row) {
+  switch(row.state) {
+    case "confirmed": return [t("已确认","Confirmed"), t("保留记录，核对最新确认深度。","Keep the record and check current confirmation depth.")];
+    case "mempool": return [t("在内存池","In mempool"), row.lost_confirmation ?
+      t("交易已回到内存池，复核后等待重新确认。","Back in the pool. Review and wait for reconfirmation.") :
+      t("等待区块确认，避免重复广播。","Wait for a block. Avoid rebroadcasting.")];
+    case "reorg_review": return [t("重组待查","Possible reorg"), t("核对主链区块与原交易的最新状态。","Check the active chain and the original transaction.")];
+    case "conflict_or_missing": return [t("冲突或缺失","Conflict or missing"), t("暂停该批次，逐项核对输入的花费记录。","Pause this batch and reconcile spent inputs.")];
+    case "signed_unseen": return [t("已签名，未观测","Signed, unseen"),t("先核查节点同步和原交易，避免重复签名。","Check node sync and the original transaction before signing again.")];
+    case "untracked_review": return [t("尚未跟踪","Untracked"),t("核对原钱包记录，确认是否曾经签名或发送。","Check the original wallet for previous signing or sending.")];
+  }
+}
+function tag(type,cls,text) {
+  const item = document.createElement(type);
+  item.className = cls;
+  item.textContent = text;
+  return item;
+}
+function render() {
+  document.documentElement.lang = en ? "en" : "zh-Hans";
+  el("lang").textContent = t("English","简体中文");
+  el("heading").textContent = t("钱包迁移进度","Wallet migration");
+  el("subtitle").textContent = t("仅在本机查看快照 · 不连接节点，不签名或广播","Offline snapshot · No node connection, signing or broadcasting");
+  el("demo").textContent = t("载入示例","Load demo");
+  el("open").textContent = t("选择状态文件","Open status file");
+  el("help").textContent = t("仅选择 dogepq reconcile-regtest 或 journal-regtest 输出的脱敏 JSON（最多 1 MiB）。请勿选择钱包、密钥或检查点。页面不验证报告真伪或时效，操作前请重新核对节点和独立保存的日志头。",
+    "Open only redacted JSON from dogepq reconcile-regtest or journal-regtest (up to 1 MiB). Never select a wallet, key or checkpoint. This page cannot verify authenticity or freshness. Recheck your node and independently saved journal head before acting.");
+  el("summary").hidden = el("list").hidden = !model;
+  el("origin").textContent = "";
+  el("notice").textContent = "";
+  if (!model) {
+    el("source").textContent = mode === "loading" ? t("读取中…","Reading…") : t("未载入报告","No report loaded");
+    if (mode === "invalid") el("notice").textContent = t("无法读取。请检查文件大小、格式和批次状态。","Cannot open this report. Check size, format and batch states.");
+    return;
+  }
+  const {rows,count,inspected,anchored} = model;
+  el("source").textContent = mode === "demo" ? t("示例数据","Demo data") : t("本地报告 · 未独立验证","Local report · Unverified");
+  el("origin").textContent = count ? t("日志记录数 ","Journal records ")+ count + " · " +
+    (inspected ? t("仅检查，未核对日志头","Inspection only, head unchecked") :
+    anchored ? t("报告标注已核对外部凭据","Report indicates receipts checked") :
+    t("未使用外部凭据","No external receipts")) : t("批次对账快照","Reconciliation snapshot");
+  const totals = {ok:0,wait:0,alert:0};
+  let lost = 0;
+  for (const row of rows) { totals[group(row)]++; if(row.lost_confirmation) lost++; }
+  el("label").textContent = t("已确认批次占比","Confirmed batches");
+  el("percent").textContent = Math.floor(totals.ok * 100 / rows.length) + "%";
+  el("fraction").textContent = totals.ok + " / " + rows.length + t(" 批"," batches");
+  el("stats").replaceChildren();
+  el("track").replaceChildren();
+  for (const [key,n] of Object.entries(totals)) {
+    if (n) {
+      const segment = tag("i",key,"");
+      segment.style.flex = n;
+      el("track").append(segment);
+    }
+    const button = tag("button","stat","");
+    button.append(tag("i","dot "+key,""),names()[groups.indexOf(key)],tag("b","",String(n)));
+    button.onclick = () => { el("filter").value = key; el("search").value = ""; resetPage(); };
+    el("stats").append(button);
+  }
+  if (lost) el("notice").textContent = t(lost+" 个批次曾经确认，现已失去确认。已计入需复核批次，请勿自动重发。",
+    lost+(lost===1 ? " batch has" : " batches have")+" lost confirmation. Included in Review. Do not automatically resend.");
+  el("startGuide").textContent = t("恢复向导","Recovery guide");
+  el("title").textContent = t("批次明细","Batch details");
+  const selected = el("filter").value;
+  el("filter").replaceChildren(...names().map((name,i) => new Option(name,groups[i])));
+  el("filter").value = selected || "all";
+  el("filter").ariaLabel = t("按状态筛选","Filter by status");
+  el("search").ariaLabel = el("search").placeholder = t("按编号查找","Batch number");
+  el("columns").replaceChildren(...[t("批次编号","Batch ID"),t("快照状态","Status"),t("建议核对项","Suggested check")].map(s=>tag("span","",s)));
+  el("back").textContent = t("上一页","Previous");
+  el("next").textContent = t("下一页","Next");
+  draw();
+}
+function draw() {
+  if (!model) return;
+  const f = el("filter").value, q = el("search").value.trim();
+  const rows = model.rows.filter(r =>
+    (f === "all" || group(r) === f || (f === "lost" && r.lost_confirmation)) &&
+    (!q || (/^\d{1,4}$/.test(q) && r.batch_index === Number(q))));
+  const start = page * 8;
+  el("rows").replaceChildren();
+  for (const r of rows.slice(start,start+8)) {
+    const [status,action] = describe(r);
+    const entry = tag("div","entry","");
+    const cell = tag("span","","");
+    cell.append(tag("span","pill "+group(r),status));
+    if (r.lost_confirmation) cell.append(tag("span","lost",names()[4]));
+    entry.append(tag("span","mono","#"+String(r.batch_index).padStart(3,"0")),cell,tag("span","slate",action));
+    el("rows").append(entry);
+  }
+  el("range").textContent = rows.length ? (start+1)+"–"+Math.min(start+8,rows.length)+" / "+rows.length : t("无匹配批次","No matching batches");
+  el("back").disabled = !page;
+  el("next").disabled = start + 8 >= rows.length;
+}
+function resetPage() { page = 0; draw(); }
+function replace(next,status) {
+  if (modal.open) modal.close();
+  model = next;
+  mode = status;
+  page = 0;
+  el("filter").value = "all";
+  el("search").value = "";
+  el("rows").replaceChildren();
+  render();
+}
+function demo() {
+  generation++;
+  const rows = [0,0,1,2,3,4,5,0,0,1,0,0].map((s,i) =>
+    ({batch_index:i,state:states[s],lost_confirmation:s===2}));
+  replace({rows},"demo");
+}
+const modal = el("guide");
+let step = 0, answers = [];
+const prompts = () => [
+  [t("核对报告来源","Check report origin"),
+   t("已独立核对计划和最新记录吗？","Did you independently check the plan and latest records?"),
+   t("在本机核对原计划、最新日志头或独立保存的外部凭据。若日志和凭据一起回退，需另查可信记录。","Check the original plan and latest journal head or separate receipts locally. A simultaneous rollback requires another trusted record."),
+   [["verified",t("已核对，一致","Checked and consistent")],["stop",t("不一致或无法确认","Mismatch or unsure")]]],
+  [t("检查备份","Check backups"),
+   t("两份备份都经过恢复验证吗？","Have you tested restoring both backups?"),
+   t("旧钱包用于找零和原有资产。新钱包需要独立备份，旧钱包无法恢复新签名密钥。","The old wallet controls legacy change. Its backup cannot recover independently generated signing keys for the new wallet."),
+   [["both",t("两份均已验证","Both tested")],["stop",t("缺失或未验证","Missing or untested")]]],
+  [t("比对节点","Compare with Core"),
+   t("已同步节点当前如何显示原交易？","Where does your synced node see the original transaction?"),
+   t("在 Core 中检查原交易、输入和找零。这里仅选择观察结果，无需输入交易编号。","Check the original transaction, inputs and change in Core. Select your observation without entering transaction IDs."),
+   [["confirmed",t("已在主链确认","Confirmed on active chain")],["mempool",t("只在内存池","In mempool only")],
+    ["absent",t("未找到或有冲突","Not found or conflicting")],["unknown",t("节点未同步或不确定","Unsynced or unknown")]]]
+];
+function outcome(code,row) {
+  const messages = {
+    source:[t("先核对可信记录","Check trusted records first"),
+      t("保留原件。用独立保存的计划和最新日志头重新对账。仅检查模式的报告不能用于恢复判断。","Keep originals. Reconcile with an independently saved plan and latest journal head. Inspection alone cannot establish recovery status.")],
+    backup:[t("暂停，先验证备份","Pause and test backups"),
+      t("在隔离环境分别演练旧钱包和新钱包的恢复，核对找零地址与新收款脚本。不要覆盖原件。","Test each restore in isolation. Match the change address and new receiving script. Preserve originals.")],
+    sync:[t("等待节点同步","Wait for node sync"),
+      t("核对网络和最佳区块，再查询原交易与未花费输出。","Check the network and tip before querying the original transaction and unspent outputs.")],
+    refresh:[t("节点与快照不一致","Snapshot disagrees with Core"),
+      t("暂停该批次。核对主链与内存池，重新生成对账报告后再打开向导。","Pause this batch. Check the active chain and mempool, then reopen the guide with a fresh report.")],
+    lost:[t("确认已丢失，人工复核","Lost confirmation needs review"),
+      t("核查重组、竞争交易和原始输入。即使交易回到内存池，也要等待主链重新确认。","Check for a reorg, competing spends and the original inputs. Wait for reconfirmation even if the transaction is back in the mempool.")],
+    confirmed:[t("核对两侧到账记录","Check both outputs"),
+      t("核对确认深度、新钱包收款与旧钱包找零（如有）。保留两份备份和最新日志头。","Check confirmation depth, receipt by the new wallet and any legacy change. Keep both backups and the latest journal head.")],
+    pending:[t("继续等待确认","Wait for confirmation"),describe(row)[1]],
+    manual:[t("暂停并人工核对","Pause for manual review"),describe(row)[1]]
+  };
+  return messages[code];
+}
+function showStep() {
+  const row = model.rows[Number(el("batch").value)];
+  const labels = prompts();
+  const panel = el("question");
+  panel.replaceChildren();
+  el("batch").disabled = step !== 0;
+  el("batchHint").textContent = describe(row)[1];
+  el("steps").replaceChildren(...[0,1,2,3].map(i=>tag("i",i<=step?"done":"","")));
+  el("previous").textContent = step ? t("上一步","Back") : t("取消","Cancel");
+  el("advance").textContent = step === 3 ? t("关闭向导","Close guide") : t("下一步","Next");
+  el("advance").disabled = step < 3 && !answers[step];
+  if (step === 3) {
+    const code = decision(model,row,...answers);
+    const [title,body] = outcome(code,row);
+    panel.append(tag("h3","",title),tag("p","",body));
+    el("guideTitle").textContent = t("建议核对项","Suggested checks");
+  } else {
+    const [title,prompt,hint,choices] = labels[step];
+    el("guideTitle").textContent = (step+1)+" / 3 · "+title;
+    const field = tag("fieldset","","");
+    field.append(tag("legend","",prompt),tag("p","slate",hint));
+    for (const [key,label] of choices) {
+      const option = tag("label","choice","");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "answer";
+      radio.checked = answers[step] === key;
+      radio.onchange = () => {
+        answers.length = step;
+        answers[step] = key;
+        el("advance").disabled = false;
+      };
+      option.append(radio,label);
+      field.append(option);
+    }
+    panel.append(field);
+  }
+  modal.scrollTop = 0;
+  el("guideTitle").focus();
+}
+function openGuide() {
+  if (!model) return;
+  step = 0;
+  answers = [];
+  el("guideSource").textContent = "REGTEST · "+(mode === "demo"?t("示例","DEMO"):t("离线自查","OFFLINE"));
+  el("batchLabel").textContent = t("选择恢复批次","Recovery batch");
+  el("boundary").textContent = t("向导只提供核对建议。请勿输入密钥、自动重签或重发。","Guidance only. Never enter keys, automatically re-sign or rebroadcast.");
+  el("dismiss").ariaLabel = t("关闭","Close");
+  const batch = el("batch");
+  batch.replaceChildren(...model.rows.map(r=>new Option("#"+String(r.batch_index).padStart(3,"0")+" · "+describe(r)[0]+
+    (r.lost_confirmation?" · "+names()[4]:""),String(r.batch_index))));
+  batch.value = String((model.rows.find(r=>r.lost_confirmation) || model.rows.find(r=>group(r)==="alert") || model.rows[0]).batch_index);
+  modal.showModal();
+  showStep();
+}
+el("guideTitle").tabIndex = -1;
+el("startGuide").onclick = openGuide;
+el("batch").onchange = () => { answers = []; showStep(); };
+el("dismiss").onclick = () => modal.close();
+modal.onclose = () => { answers = []; el("batch").replaceChildren(); el("question").replaceChildren(); };
+el("previous").onclick = () => {
+  if (step === 0) return modal.close();
+  step = step === 3 ? answers.length - 1 : step - 1;
+  showStep();
+};
+el("advance").onclick = () => {
+  if (step === 3) return modal.close();
+  if (!answers[step]) return;
+  step = answers[step] === "stop" || model.inspected ? 3 : step + 1;
+  showStep();
+};
+el("open").onclick = () => el("file").click();
+el("file").onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  const job = ++generation;
+  replace(null,"loading");
+  try {
+    if (file.size > limit) throw Error();
+    const status = parseStatus(await file.text());
+    if (job === generation) replace(status,"file");
+  } catch {
+    if (job === generation) replace(null,"invalid");
+  }
+};
+el("lang").onclick = () => { en = !en; render(); };
+el("demo").onclick = demo;
+el("filter").onchange = el("search").oninput = resetPage;
+el("back").onclick = () => { page--; draw(); };
+el("next").onclick = () => { page++; draw(); };
+demo();
+</script>
+</html>

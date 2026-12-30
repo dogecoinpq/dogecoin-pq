@@ -1,5 +1,6 @@
 // Independent public-vector oracle for the synthetic DIP-PQ-0005 corpus.
 // Derive fixture public keys or verify the public ML-DSA-44 message vector.
+#include "../integration/regtest/core/pqhdderive.h"
 #include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
@@ -45,7 +46,24 @@ int main(int argc, char** argv)
     const size_t n = fread(seed, 1, sizeof(seed), stdin);
     if (n != 32 && n != 48) return 2;
     size_t size = sizeof(pub);
-    if (!strcmp(argv[1], "secp256k1")) {
+    const bool dualEC = !strcmp(argv[1], "--dual-ec");
+    const bool dualPQ = !strcmp(argv[1], "--dual-pq");
+    const bool v2 = !strcmp(argv[1], "--dip360-v2");
+    const bool native = v2 || !strcmp(argv[1], "--dip360-v3");
+    if (native) {
+        unsigned char child[32];
+        Cleanse wipe{child, sizeof(child)};
+        if (n != 32 || !pqregtest::NativeComponent(seed, v2 ? 2 : 3, 0x01020304, 1, 15, child)) return 9;
+        std::memcpy(seed, child, 32);
+    }
+    if (dualEC || dualPQ) {
+        // Independent ephemeral test root, never a wallet or an RPC input.
+        unsigned char profile[32];
+        Cleanse wipe{profile, sizeof(profile)};
+        if (n != 32 || !pqregtest::DualProfileSeed(seed, profile) ||
+            !pqregtest::DualComponent(profile, 0x01020304, 1, 257, dualEC, 0, seed)) return 9;
+    }
+    if (dualEC || !strcmp(argv[1], "secp256k1")) {
         std::unique_ptr<EC_GROUP, decltype(&EC_GROUP_free)> group(
             EC_GROUP_new_by_curve_name(NID_secp256k1), EC_GROUP_free);
         if (!group || n != 32) return 3;
@@ -58,7 +76,7 @@ int main(int argc, char** argv)
         if (size != 33) return 6;
     } else {
         std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
-            EVP_PKEY_CTX_new_from_name(nullptr, argv[1], nullptr), EVP_PKEY_CTX_free);
+            EVP_PKEY_CTX_new_from_name(nullptr, (dualPQ || native) ? "ML-DSA-44" : argv[1], nullptr), EVP_PKEY_CTX_free);
         OSSL_PARAM params[] = {
             OSSL_PARAM_construct_octet_string("seed", seed, n),
             OSSL_PARAM_construct_end()

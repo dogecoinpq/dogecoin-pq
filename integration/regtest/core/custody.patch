@@ -1,0 +1,11 @@
+--- a/src/wallet/crypter.h
++++ b/src/wallet/crypter.h
+@@ -137,4 +137,8 @@
+ public:
++    // Isolated Regtest build only. Never return the wallet master key.
++    bool CryptRegtestSlot(bool seal, uint32_t slot, CKeyingMaterial& seed,
++                          std::vector<unsigned char>& record) const;
++
+     CCryptoKeyStore() : fUseCrypto(false), fDecryptionThoroughlyChecked(false)
+     {
+     }

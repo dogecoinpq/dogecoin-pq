@@ -25,6 +25,7 @@ import (
 )
 
 type node struct {
+	child      *exec.Cmd
 	url, auth  string
 	peer       string
 	backupDir  string
@@ -103,10 +104,18 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
-	pq, dual, listen, standard bool
-	wallet                     bool
-	restore                    *node
-	historical                 bool
+	bulkIndex                          bool
+	dipLimits, dipDynamic, dipScale    bool
+	dipPersist                         bool
+	strippedRPC, benchLog              bool
+	dipVersion                         int
+	pq, dual, listen, standard         bool
+	wallet                             bool
+	nativePreview, custody, hdPayments bool
+	multiDual, zeroDust                bool
+	restore                            *node
+	savedBackup                        bool // reuse the pre-signing snapshot without taking another backup
+	historical                         bool
 }
 
 func startNode(t *testing.T, bin string, opts options) *node {
@@ -164,7 +173,7 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			if opts.restore.backupDir == "" {
 				t.Fatal("expected a disposable wallet node")
 			}
-			if !opts.restore.stopped {
+			if !opts.restore.stopped && !opts.savedBackup {
 				opts.restore.must(t, "backupwallet", nil, backupName)
 			}
 			chainDir := filepath.Join(dir, "regtest")
@@ -183,16 +192,66 @@ func startNode(t *testing.T, bin string, opts options) *node {
 	} else {
 		cmd.Args = append(cmd.Args, "-listen=0")
 	}
+	if opts.bulkIndex {
+		// Only the isolated bulk fixture skips Core's quadratic debug
+		// index walk. Keep all block validity and mempool checks enabled.
+		cmd.Args = append(cmd.Args, "-checkblockindex=0")
+	}
+	if opts.benchLog {
+		cmd.Args = append(cmd.Args, "-debug=bench")
+	}
+	if opts.strippedRPC {
+		cmd.Args = append(cmd.Args, "-rpcserialversion=0")
+	}
 	if opts.standard {
 		cmd.Args = append(cmd.Args, "-acceptnonstdtxn=0")
 	}
+	if opts.zeroDust {
+		cmd.Args = append(cmd.Args, "-harddustlimit=0", "-dustlimit=0", "-discardthreshold=0")
+	}
+	if opts.multiDual {
+		cmd.Args = append(cmd.Args, "-pqmultidual=1")
+	}
+	if opts.hdPayments {
+		cmd.Args = append(cmd.Args, "-pqhdwallet=1")
+	}
+	if opts.custody {
+		cmd.Args = append(cmd.Args, "-pqwalletcustody=1")
+	}
+	if opts.nativePreview {
+		cmd.Args = append(cmd.Args, "-pqwalletpreview=1")
+	}
 	if opts.dual {
 		cmd.Args = append(cmd.Args, "-pqdual=1")
+	}
+	if opts.dipPersist {
+		cmd.Args = append(cmd.Args, "-pqdip360persist=1")
+	}
+	if opts.dipScale {
+		cmd.Args = append(cmd.Args, "-pqdip360scale=1")
+	}
+	if opts.dipDynamic {
+		cmd.Args = append(cmd.Args, "-pqdip360dynamic=1")
+	}
+	if opts.dipLimits {
+		cmd.Args = append(cmd.Args, "-pqdip360limits=1")
+	}
+	if opts.dipVersion != 0 {
+		cmd.Args = append(cmd.Args, "-pqdip360=1")
+		if opts.dipVersion == 2 {
+			cmd.Args = append(cmd.Args, "-pqdip360v2=1")
+		}
 	}
 	if opts.pq {
 		cmd.Args = append(cmd.Args, "-pqregtest=1")
 	}
 	cmd.Env = []string{"HOME=" + dir, "LANG=C"}
+	return runTestNode(t, n, cmd, opts.historical, 0)
+}
+
+func runTestNode(t *testing.T, n *node, cmd *exec.Cmd, historical bool, height int) *node {
+	t.Helper()
+	n.child = cmd
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -235,8 +294,8 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			Blocks int
 		}
 		if n.call("getblockchaininfo", &info) == nil {
-			if info.Chain != "regtest" || info.Blocks != 0 {
-				t.Fatal("expected a fresh regtest chain")
+			if info.Chain != "regtest" || info.Blocks != height {
+				t.Fatal("unexpected regtest chain height")
 			}
 			ready = true
 			var network struct {
@@ -245,7 +304,7 @@ func startNode(t *testing.T, bin string, opts options) *node {
 			}
 			n.must(t, "getnetworkinfo", &network)
 			wantVersion := 1140900
-			if opts.historical {
+			if historical {
 				wantVersion = 1140600
 			}
 			if network.Version != wantVersion || network.Connections != 0 {

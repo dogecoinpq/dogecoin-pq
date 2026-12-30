@@ -274,13 +274,21 @@ func PlanRegtest(inv Inventory, batchSize int, fee int64) (*Preview, error) {
 		b.Unsigned = encodeBatch(b, dest, change)
 		p.Batches = append(p.Batches, b)
 	}
-	raw, err := json.Marshal(p.Batches)
+	digest, err := batchDigest(p.Batches)
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.Sum256(append([]byte("dogecoin-pq:regtest-plan:v1\x00"), raw...))
-	p.Digest = hex.EncodeToString(h[:])
+	p.Digest = digest
 	return p, nil
+}
+
+func batchDigest(batches []Batch) (string, error) {
+	raw, err := json.Marshal(batches)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(append([]byte("dogecoin-pq:regtest-plan:v1\x00"), raw...))
+	return hex.EncodeToString(h[:]), nil
 }
 
 // Counts and script sizes are all below CompactSize's first boundary.

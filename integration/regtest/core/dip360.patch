@@ -1,0 +1,142 @@
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -36,4 +36,5 @@
+ #include "util.h"
+ #include "pqdual.h"
++#include "pqdip360.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -1467,4 +1468,6 @@
+         if (!Consensus::CheckTxInputs(Params(), tx, state, inputs, GetSpendHeight(inputs)))
+             return false;
++        if (!dip360::Check(tx, inputs, state, flags, fScriptChecks))
++            return false;
+         if (!pqregtest::CheckDual(tx, inputs, state, flags, fScriptChecks))
+             return false;
+@@ -1815,4 +1818,7 @@
+         return error("%s: Consensus::CheckBlock: %s", __func__, FormatStateMessage(state));
+     }
++
++    if (dip360::Enabled() && !dip360::WithinBudget(block))
++        return state.Invalid(false, REJECT_INVALID, "bad-dip360-block-budget");
+
+     // verify that the view's current state corresponds to the previous block
+@@ -3005,6 +3011,6 @@
+ bool IsWitnessEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+ {
+-    // Dogecoin: Disable SegWit
+-    return false;
++    // Only this disposable Regtest profile accepts native witnesses.
++    return dip360::Enabled();
+     // LOCK(cs_main);
+     // return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE);
+@@ -3165,5 +3171,6 @@
+     //   multiple, the last one is used.
+     bool fHaveWitness = false;
+-    if (VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE) {
++    if (dip360::Enabled() ||
++        VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE) {
+         int commitpos = GetWitnessCommitmentIndex(block);
+         if (commitpos != -1) {
+--- a/src/miner.h
++++ b/src/miner.h
+@@ -9,4 +9,5 @@
+
+ #include "primitives/block.h"
++#include "pqdip360.h"
+ #include "txmempool.h"
+
+@@ -152,4 +153,5 @@
+     uint64_t nBlockTx;
+     uint64_t nBlockSigOpsCost;
++    dip360::Budget nativeBudget;
+     CAmount nFees;
+     CTxMemPool::setEntries inBlock;
+--- a/src/miner.cpp
++++ b/src/miner.cpp
+@@ -20,4 +20,5 @@
+ #include "policy/policy.h"
+ #include "pow.h"
++#include "pqdip360.h"
+ #include "primitives/transaction.h"
+ #include "script/standard.h"
+@@ -120,4 +121,5 @@
+     nBlockWeight = 4000;
+     nBlockSigOpsCost = 400;
++    nativeBudget = dip360::Budget{};
+     fIncludeWitness = false;
+
+@@ -175,5 +177,5 @@
+     // TODO: replace this with a call to main to assess validity of a mempool
+     // transaction (which in most cases can be a no-op).
+-    fIncludeWitness = IsWitnessEnabled(pindexPrev, consensus) && fMineWitnessTx;
++    fIncludeWitness = IsWitnessEnabled(pindexPrev, consensus) && (fMineWitnessTx || dip360::Enabled());
+
+     addPriorityTxs();
+@@ -263,6 +265,9 @@
+ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& package)
+ {
++    auto pending = nativeBudget;
+     uint64_t nPotentialBlockSize = nBlockSize; // only used with fNeedSizeAccounting
+     BOOST_FOREACH (const CTxMemPool::txiter it, package) {
++        if (fIncludeWitness && !dip360::Charge(it->GetTx(), pending))
++            return false;
+         if (!IsFinalTx(it->GetTx(), nHeight, nLockTimeCutoff))
+             return false;
+@@ -282,4 +287,6 @@
+ bool BlockAssembler::TestForBlock(CTxMemPool::txiter iter)
+ {
++    auto pending = nativeBudget;
++    if (fIncludeWitness && !dip360::Charge(iter->GetTx(), pending)) return false;
+     if (nBlockWeight + iter->GetTxWeight() >= nBlockMaxWeight) {
+         // If the block is so close to full that no more txs will fit
+@@ -334,4 +341,6 @@
+ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
+ {
++    if (fIncludeWitness && !dip360::Charge(iter->GetTx(), nativeBudget))
++        throw std::runtime_error("inconsistent DIP-360 template budget");
+     pblock->vtx.emplace_back(iter->GetSharedTx());
+     pblocktemplate->vTxFees.push_back(iter->GetFee());
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -29,4 +29,5 @@
+ #include "ui_interface.h"
+ #include "util.h"
++#include "pqdip360.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -272,4 +273,16 @@
+ }
+
++// Regtest-only experimental version bits. A handshake prevents accidental
++// profile mixing. It never substitutes for full transaction/block checks.
++static constexpr uint64_t DIP_V2 = uint64_t(1) << 24;
++static constexpr uint64_t DIP_V3 = uint64_t(1) << 25;
++static constexpr uint64_t DIP_LIMITS = uint64_t(1) << 26;
++static uint64_t NativeService()
++{
++    if (!dip360::Enabled()) return 0;
++    const uint64_t version = GetBoolArg("-pqdip360v2", false) ? DIP_V2 : DIP_V3;
++    return version | (dip360::Limited() ? DIP_LIMITS : 0);
++}
++
+ void PushNodeVersion(CNode *pnode, CConnman& connman, int64_t nTime)
+ {
+@@ -283,5 +296,5 @@
+     CAddress addrMe = CAddress(CService(), nLocalNodeServices);
+
+-    connman.PushMessage(pnode, CNetMsgMaker(INIT_PROTO_VERSION).Make(NetMsgType::VERSION, PROTOCOL_VERSION, (uint64_t)nLocalNodeServices, nTime, addrYou, addrMe,
++    connman.PushMessage(pnode, CNetMsgMaker(INIT_PROTO_VERSION).Make(NetMsgType::VERSION, PROTOCOL_VERSION, uint64_t(nLocalNodeServices) | NativeService(), nTime, addrYou, addrMe,
+             nonce, strSubVersion, nNodeStartingHeight, ::fRelayTxes));
+
+@@ -1399,4 +1412,10 @@
+         vRecv >> nVersion >> nServiceInt >> nTime >> addrMe;
+         nSendVersion = std::min(nVersion, PROTOCOL_VERSION);
++        const uint64_t profile = NativeService();
++        if (profile && (!(nServiceInt & NODE_WITNESS) ||
++                        (nServiceInt & (DIP_V2 | DIP_V3 | DIP_LIMITS)) != profile)) {
++            pfrom->fDisconnect = true;
++            return false;
++        }
+         nServices = ServiceFlags(nServiceInt);
+         if (!pfrom->fInbound)

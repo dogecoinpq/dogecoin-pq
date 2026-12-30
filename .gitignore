@@ -13,6 +13,8 @@
 *.p12
 *.pfx
 *.keystore
+*.dpqi
+.provision-*
 wallet.dat
 wallet.dat.*
 dogecoin.conf
@@ -32,3 +34,6 @@ dogecoin.conf
 # Encrypted Regtest migration records
 *.dpqj
 .pending-*
+
+# External migration receipts
+*.dpqa

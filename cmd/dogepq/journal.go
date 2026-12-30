@@ -15,6 +15,7 @@ func journalRegtest(args []string, src io.Reader, dst io.Writer) error {
 	var req migration.JournalRequest
 	var appendFile string
 	fs.StringVar(&req.Directory, "dir", "", "private journal directory")
+	fs.StringVar(&req.Anchor, "anchor", "", "independent private receipt directory")
 	fs.StringVar(&req.PlanID, "expect", "", "reviewed plan ID")
 	fs.StringVar(&req.Head, "head", "", "previous journal digest")
 	fs.StringVar(&appendFile, "append", "", "checkpoint file")
@@ -48,7 +49,7 @@ func journalRegtest(args []string, src io.Reader, dst io.Writer) error {
 		}
 		defer f.Close()
 		actual, err := f.Stat()
-		if err != nil || !os.SameFile(st, actual) {
+		if err != nil || actual.Mode().Perm() != 0600 || !os.SameFile(st, actual) {
 			return migration.ErrJournal
 		}
 		req.Append = f
