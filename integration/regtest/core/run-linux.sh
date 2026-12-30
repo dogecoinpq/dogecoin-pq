@@ -62,4 +62,5 @@ else
   # One deadline covers the entire serial suite, including wallet recovery
   # and node teardown. The bulk sync fixture runs separately above.
   go test -race -count=1 -timeout=18m -v ./integration/regtest
+  DOGEPQ_CPP_CHECKSIGPQ=1 go test -race -count=1 -v -run '^TestCppOpenSSLCheckSigPQ' ./pkg/checksigpq
 fi
