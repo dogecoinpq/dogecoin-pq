@@ -153,6 +153,10 @@ jobs:
         env:
           DIP360_DOGEGO: .dogego
         run: bash integration/regtest/core/run-linux.sh
+      - name: Verify multi-input Tx v3 (SLH-DSA-128s, ML-DSA-44/65, Hybrid 0x11) with OpenSSL 3.5+
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tools/txv3_verify.cpp -lcrypto -o "$RUNNER_TEMP/txv3-verify"
+          TXV3_CPP_ORACLE="$RUNNER_TEMP/txv3-verify" go test -race -count=1 -v -run TestTxV3CppOpenSSLInterop ./pkg/txv3
 
   dogego-interop:
     runs-on: ubuntu-24.04
