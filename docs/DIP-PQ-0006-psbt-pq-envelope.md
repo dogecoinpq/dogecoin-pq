@@ -361,7 +361,91 @@ process reopens the registry and revokes the device. The same signer
 checks that a fresh socket receives EOF before even a TLS handshake.
 Re-enrollment is rejected. The demo removes its temporary registry at
 exit. Applications using PairStore retain records across host restarts.
-Device keys remain ephemeral. Protect the registry from deletion and
+The process demo uses ephemeral keys. Protect the registry from deletion and
 rollback. There is no remote revocation service, host authentication,
 trusted physical display or hardware attestation. The child runs as the
 same OS user and provides process separation only.
+
+### Opt-in persistent simulator (Linux and macOS)
+
+Use separate trusted, private (0700) device and host registry directories.
+Feed a dedicated, independently stored, uniformly random 32-byte **binary**
+wrapping key on stdin, never a password, a wallet seed or a journal key.
+Keep all files out of version control. The host and signer still run as
+the same user. The inherited stdin and simulated display provide no
+isolation from an untrusted host.
+
+1. Run `device-sim provision DEVICE` with the wrapping key on stdin.
+   Save stdout privately as public pin JSON. The fingerprint goes to
+   stderr. Provisioning never replaces an existing identity. Use
+   `device-sim export-pin DEVICE` with the same key to recover the pin.
+2. Independently check the full fingerprint against the intended signer.
+   Run `device-sim pair REGISTRY FINGERPRINT` with pin JSON on stdin.
+   Do not derive the expected fingerprint from the received JSON.
+3. Run `device-sim paired approve DEVICE REGISTRY FINGERPRINT` or
+   substitute `decline`, supplying the wrapping key on stdin. Each
+   invocation starts a new signer. The host enforces its stored pin.
+   Only the device identity persists. Each payment and spending wallet
+   is generated anew for Regtest.
+4. Run `device-sim revoke REGISTRY FINGERPRINT` to block later sessions.
+   Keep the registry and its denial markers intact across restarts.
+
+The mode-0600 file `identity.dpqi` uses AES-256-GCM with a prefixed random
+nonce and authenticated context ASCII `dogecoin-pq:device-identity:regtest:v1`
+plus a zero byte. Plaintext consists of independent 32-byte Ed25519 and
+ML-DSA-44 seeds followed by the original TLS certificate in DER. The
+certificate lasts 365 days. On expiry, key loss or replacement, revoke
+the old pairing and provision a new identity in a new directory. There
+is no automatic rotation, hardware binding or protection against cloning
+both the file and key. This format does not change PSBT-PQ or consensus.
+
+### Replacing an enrolled simulator
+
+Provision a new identity in a **new** private directory using a fresh
+independent wrapping key. Keep its full fingerprint from the trusted
+provisioning step. Do not enroll the new pin separately. With exclusive
+administrative control of the registry, run
+`device-sim rotate NEW_DEVICE REGISTRY OLD_FINGERPRINT NEW_FINGERPRINT`.
+Pass only the new 32-byte binary wrapping key on stdin. No old device,
+spending wallet or transaction is needed. This is a host-authorized
+replacement, not a transfer of wallet keys or manufacturer attestation.
+
+The replacement child proves possession of both new keys over a fresh
+authenticated session. A wrong fingerprint, failed proof or reuse of
+either old public key cannot authorize the switch. The host publishes
+the old ML-DSA denial marker **before** publishing the new pin. Its
+contents are ASCII `dogecoin-pq:rotate:regtest:v1`, one zero byte and
+the 32 decoded bytes of the new fingerprint. Existing readers already
+treat any marker as a denial. Plain revocations remain final.
+
+A crash may leave both devices unavailable. Retry with exactly the same
+old and new fingerprints and replacement device. Never delete markers
+or restore an older registry to regain access. A different successor
+cannot resume that operation. Retain the registry independently of
+the device. Review active sessions before rotating, since revocation
+cannot recall a previously delivered signature.
+
+### Lost-device workflow
+
+1. With the independent host registry and recorded fingerprint, immediately
+   run `device-sim report-lost REGISTRY OLD_FINGERPRINT`. No device,
+   wrapping key or replacement is needed. The host denies this identity
+   from now on. Do not wait for a replacement before reporting loss.
+2. Provision a fresh identity separately. Independently check the new
+   full fingerprint. Run `device-sim recover-lost NEW_DEVICE REGISTRY OLD_FINGERPRINT NEW_FINGERPRINT`
+   with only the new wrapping key on stdin. The replacement proves both
+   new keys. Retry only the same target after interruption.
+3. Restore spending accounts separately from their own protected backup.
+   Verify addresses, balances and change before signing. The simulator CLI
+   only demonstrates identity replacement. The multi-account test also
+   restores a synthetic wallet and verifies both signed inputs.
+
+A loss report is a non-replacing denial marker with ASCII
+`dogecoin-pq:lost:regtest:v1`, a zero byte and the original 32-byte
+fingerprint. The separate marker appends `.replacement` to that filename
+and binds one successor via ASCII `dogecoin-pq:loss-replacement:regtest:v1`,
+a zero byte and the new 32-byte fingerprint. A plain revocation or
+rotation cannot be converted to a loss report. Keep both records and
+protect the registry from rollback. The trusted host authorizes recovery.
+Host denial cannot erase the missing device or stop someone who has
+copied spending keys. No funds or on-chain permissions move here.
