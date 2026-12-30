@@ -49,3 +49,50 @@ func TestMeasureExactTxV3MatchesRealSerializationAndBudgets(t *testing.T) {
 			r.PQSigOps, r.MaxTxPer8MWUBlock, r.LimitingResource, float64(r.MaxBlockFullWireBytes)/(1024*1024), r.MaxTPS60s)
 	}
 }
+
+func TestMeasureExactTxV3MultiInputShapes(t *testing.T) {
+	for _, bad := range [][2]int{{0, 2}, {1, 0}, {-1, 1}, {65, 2}, {1, 65}} {
+		if _, err := MeasureExactTxV3Shape(bad[0], bad[1]); err == nil {
+			t.Fatalf("MeasureExactTxV3Shape(%d,%d) unexpectedly succeeded", bad[0], bad[1])
+		}
+	}
+
+	shapes := []struct {
+		in, out       int
+		wantBaseBytes int
+	}{
+		// 4(ver) + 1(inCnt) + in*41 + 1(outCnt) + out*(8+1+36) + 4(lock)
+		{in: 2, out: 2, wantBaseBytes: 182},
+		{in: 8, out: 2, wantBaseBytes: 428},
+	}
+	for _, sh := range shapes {
+		rows, err := MeasureExactTxV3Shape(sh.in, sh.out)
+		if err != nil {
+			t.Fatalf("MeasureExactTxV3Shape(%d,%d): %v", sh.in, sh.out, err)
+		}
+		for _, r := range rows {
+			if r.NumInputs != sh.in || r.NumOutputs != sh.out || r.BaseBytes != sh.wantBaseBytes {
+				t.Errorf("%s %d-in/%d-out: base=%d, want %d", r.Name, r.NumInputs, r.NumOutputs, r.BaseBytes, sh.wantBaseBytes)
+			}
+			if r.MaxInputsPerBlock != r.MaxTxPer8MWUBlock*sh.in {
+				t.Errorf("%s: MaxInputsPerBlock=%d != %d*%d", r.Name, r.MaxInputsPerBlock, r.MaxTxPer8MWUBlock, sh.in)
+			}
+			totalWeight := r.CoinbaseWeightWU + r.MaxTxPer8MWUBlock*r.WeightWU
+			totalBase := r.CoinbaseBaseBytes + r.MaxTxPer8MWUBlock*r.BaseBytes
+			totalSigOps := r.MaxTxPer8MWUBlock * r.PQSigOps
+			if totalWeight > txv3.MaxBlockWeight || totalBase > txv3.MaxBlockBaseBytes || totalSigOps > txv3.MaxBlockPQSigOps {
+				t.Errorf("%s %d-in/%d-out: max block exceeds caps", r.Name, sh.in, sh.out)
+			}
+			overWeight := r.CoinbaseWeightWU + (r.MaxTxPer8MWUBlock+1)*r.WeightWU
+			overBase := r.CoinbaseBaseBytes + (r.MaxTxPer8MWUBlock+1)*r.BaseBytes
+			overSigOps := (r.MaxTxPer8MWUBlock + 1) * r.PQSigOps
+			if overWeight <= txv3.MaxBlockWeight && overBase <= txv3.MaxBlockBaseBytes && overSigOps <= txv3.MaxBlockPQSigOps {
+				t.Errorf("%s %d-in/%d-out: MaxTxPer8MWUBlock=%d is not tight", r.Name, sh.in, sh.out, r.MaxTxPer8MWUBlock)
+			}
+			t.Logf("shape=%din/%dout alg=%s base=%dB witness=%dB weight=%dWU sigops=%d max_tx=%d max_in=%d(%s) wire=%.2fMB tps=%.2f",
+				sh.in, sh.out, r.Name, r.BaseBytes, r.WitnessBytes, r.WeightWU, r.PQSigOps,
+				r.MaxTxPer8MWUBlock, r.MaxInputsPerBlock, r.LimitingResource,
+				float64(r.MaxBlockFullWireBytes)/(1024*1024), r.MaxTPS60s)
+		}
+	}
+}

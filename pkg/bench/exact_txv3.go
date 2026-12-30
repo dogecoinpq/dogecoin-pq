@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
@@ -9,12 +10,14 @@ import (
 )
 
 // ExactTxV3Result captures exact serialized byte, weight, and block-fit metrics
-// for a real signed 1-input, 2-output native P2PQH DIP-PQ-0003 Tx v3 transaction,
-// accounting for a v3 coinbase transaction carrying a 0xFE witness nonce and
-// 38-byte "dpqw" commitment output.
+// for a real signed native P2PQH DIP-PQ-0003 Tx v3 transaction of shape
+// (NumInputs, NumOutputs), accounting for a v3 coinbase transaction carrying a
+// 0xFE witness nonce and 38-byte "dpqw" commitment output.
 type ExactTxV3Result struct {
 	Algorithm             pqc.AlgorithmID `json:"alg_id"`
 	Name                  string          `json:"name"`
+	NumInputs             int             `json:"num_inputs"`
+	NumOutputs            int             `json:"num_outputs"`
 	BaseBytes             int             `json:"base_bytes"`
 	FullWireBytes         int             `json:"full_wire_bytes"`
 	WitnessBytes          int             `json:"witness_bytes"`
@@ -23,20 +26,23 @@ type ExactTxV3Result struct {
 	CoinbaseBaseBytes     int             `json:"coinbase_base_bytes"`
 	CoinbaseWeightWU      int             `json:"coinbase_weight_wu"`
 	MaxTxPer8MWUBlock     int             `json:"max_tx_per_8m_wu_block"`
+	MaxInputsPerBlock     int             `json:"max_inputs_per_block"`
 	LimitingResource      string          `json:"limiting_resource"`
 	MaxBlockFullWireBytes int             `json:"max_block_full_wire_bytes"`
 	MaxTPS60s             float64         `json:"max_tps_60s"`
 	ModelWeightDeltaWU    int             `json:"model_weight_delta_wu"`
 }
 
-func makeReferenceCoinbase() (*txv3.Tx, error) {
+func makeReferenceCoinbase(wtxids [][32]byte) (*txv3.Tx, error) {
 	// Representative v3 coinbase: 1 null-outpoint input with BIP-34 height scriptSig,
 	// 1 P2PKH reward output (25B), 1 38-byte "dpqw" OP_RETURN commitment output,
 	// and a single 0xFE 32-byte witness nonce.
 	p2pkhReward := make([]byte, 25)
 	p2pkhReward[0], p2pkhReward[1], p2pkhReward[2] = 0x76, 0xa9, 0x14
 	p2pkhReward[23], p2pkhReward[24] = 0x88, 0xac
-	commitScript := txv3.BuildCoinbaseCommitmentScript([32]byte{}, [32]byte{0x42})
+	nonce := [32]byte{0x42}
+	root := txv3.ComputeWitnessMerkleRoot(wtxids)
+	commitScript := txv3.BuildCoinbaseCommitmentScript(root, nonce)
 	return &txv3.Tx{
 		Version: txv3.Version3,
 		Inputs: []txv3.TxIn{{
@@ -51,7 +57,7 @@ func makeReferenceCoinbase() (*txv3.Tx, error) {
 		},
 		Witnesses: []txv3.PQWitnessEntry{{
 			Type:  txv3.WitnessCoinbaseNonce,
-			Nonce: [32]byte{0x42},
+			Nonce: nonce,
 		}},
 	}, nil
 }
@@ -59,18 +65,20 @@ func makeReferenceCoinbase() (*txv3.Tx, error) {
 // MeasureExactTxV3 signs a real 1-input, 2-output native P2PQH DIP-PQ-0003 Tx v3
 // for every supported algorithm and computes exact wire bytes, WU, and block
 // capacity after reserving space for a v3 coinbase with a dpqw commitment.
+func MeasureExactTxV3() ([]ExactTxV3Result, error) {
+	return MeasureExactTxV3Shape(1, 2)
+}
+
+// MeasureExactTxV3Shape generalizes MeasureExactTxV3 to any bounded (numInputs,
+// numOutputs) native P2PQH transaction shape (1..64 each) and validates a real
+// witness-committed v3 block containing [coinbase, tx].
 //
 // Note: This models transaction payload and coinbase weight only; it does not
 // include the 80-byte block header, transaction-count CompactSize, AuxPoW
 // headers, P2P relay framing, or disk/UTXO overhead.
-func MeasureExactTxV3() ([]ExactTxV3Result, error) {
-	cb, err := makeReferenceCoinbase()
-	if err != nil {
-		return nil, err
-	}
-	cbWeight, cbBase, cbFull, err := cb.Weight()
-	if err != nil {
-		return nil, err
+func MeasureExactTxV3Shape(numInputs, numOutputs int) ([]ExactTxV3Result, error) {
+	if numInputs < 1 || numInputs > 64 || numOutputs < 1 || numOutputs > 64 {
+		return nil, fmt.Errorf("bench: invalid Tx v3 shape (%d inputs, %d outputs)", numInputs, numOutputs)
 	}
 
 	algs := pqc.Supported()
@@ -94,22 +102,55 @@ func MeasureExactTxV3() ([]ExactTxV3Result, error) {
 			clear(kp.PrivateKey)
 			return nil, err
 		}
-		prevouts := []txv3.TxOut{{ValueKoinu: 500_000_000, ScriptPubKey: spk}}
+
+		inputs := make([]txv3.TxIn, numInputs)
+		prevouts := make([]txv3.TxOut, numInputs)
+		const perInputKoinu = int64(500_000_000)
+		for i := 0; i < numInputs; i++ {
+			var prevID [32]byte
+			prevID[0] = byte(i + 1)
+			inputs[i] = txv3.TxIn{PrevTxID: prevID, PrevVout: uint32(i), Sequence: 0xffffffff}
+			prevouts[i] = txv3.TxOut{ValueKoinu: perInputKoinu, ScriptPubKey: spk}
+		}
+
+		totalIn := int64(numInputs) * perInputKoinu
+		const feeKoinu = int64(1_000_000)
+		eachOut := (totalIn - feeKoinu) / int64(numOutputs)
+		outputs := make([]txv3.TxOut, numOutputs)
+		for i := 0; i < numOutputs; i++ {
+			outputs[i] = txv3.TxOut{ValueKoinu: eachOut, ScriptPubKey: spk}
+		}
+
 		tx := &txv3.Tx{
-			Version: txv3.Version3,
-			Inputs:  []txv3.TxIn{{PrevTxID: [32]byte{0x01}, PrevVout: 0, Sequence: 0xffffffff}},
-			Outputs: []txv3.TxOut{
-				{ValueKoinu: 300_000_000, ScriptPubKey: spk},
-				{ValueKoinu: 199_000_000, ScriptPubKey: spk},
-			},
+			Version:  txv3.Version3,
+			Inputs:   inputs,
+			Outputs:  outputs,
 			LockTime: 0,
 		}
-		err = txv3.SignP2PQHInput(tx, prevouts, 0, address.Mainnet, txv3.SigHashAll, kp)
+		for i := 0; i < numInputs; i++ {
+			if err := txv3.SignP2PQHInput(tx, prevouts, i, address.Mainnet, txv3.SigHashAll, kp); err != nil {
+				clear(kp.PrivateKey)
+				return nil, err
+			}
+		}
 		clear(kp.PrivateKey)
+
+		if err := txv3.VerifyAllP2PQHInputs(tx, prevouts, address.Mainnet); err != nil {
+			return nil, err
+		}
+		wtxid, err := tx.WTxID()
 		if err != nil {
 			return nil, err
 		}
-		if err := txv3.VerifyP2PQHInput(tx, prevouts, 0, address.Mainnet); err != nil {
+		cb, err := makeReferenceCoinbase([][32]byte{{}, wtxid})
+		if err != nil {
+			return nil, err
+		}
+		if err := txv3.ValidateBlockV3([]*txv3.Tx{cb, tx}); err != nil {
+			return nil, err
+		}
+		cbWeight, cbBase, cbFull, err := cb.Weight()
+		if err != nil {
 			return nil, err
 		}
 
@@ -137,10 +178,16 @@ func MeasureExactTxV3() ([]ExactTxV3Result, error) {
 			limiting = "pq_sigops"
 		}
 
-		modelWeight := 4*BaseTxOverheadBytes + (PQWitnessEntryOverheadBytes + spec.PubKeyBytes + spec.SigBytes)
+		modelWeightDelta := 0
+		if numInputs == 1 && numOutputs == 2 {
+			modelWeight := 4*BaseTxOverheadBytes + (PQWitnessEntryOverheadBytes + spec.PubKeyBytes + spec.SigBytes)
+			modelWeightDelta = weight - modelWeight
+		}
 		out = append(out, ExactTxV3Result{
 			Algorithm:             alg,
 			Name:                  spec.Name,
+			NumInputs:             numInputs,
+			NumOutputs:            numOutputs,
 			BaseBytes:             baseBytes,
 			FullWireBytes:         fullBytes,
 			WitnessBytes:          fullBytes - baseBytes,
@@ -149,10 +196,11 @@ func MeasureExactTxV3() ([]ExactTxV3Result, error) {
 			CoinbaseBaseBytes:     cbBase,
 			CoinbaseWeightWU:      cbWeight,
 			MaxTxPer8MWUBlock:     maxTx,
+			MaxInputsPerBlock:     maxTx * numInputs,
 			LimitingResource:      limiting,
 			MaxBlockFullWireBytes: cbFull + maxTx*fullBytes,
 			MaxTPS60s:             float64(maxTx) / DogecoinBlockIntervalSec,
-			ModelWeightDeltaWU:    weight - modelWeight,
+			ModelWeightDeltaWU:    modelWeightDelta,
 		})
 	}
 	return out, nil
