@@ -17,6 +17,7 @@ import (
 )
 
 type chainCommand struct {
+	Limit int
 	Op    string
 	Port  uint16
 	Ports []uint16
@@ -24,6 +25,9 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Paused                                                                   bool
+	Reused, Requests, PeakDirty, Drains                                      int
+	Window                                                                   int
 	Outages, Recoveries                                                      int
 	AuditReceipt                                                             string
 	Disk                                                                     bool
@@ -280,11 +284,13 @@ func runDogeGoChain(t *testing.T, depth int) {
 		if err := cmd.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
-		stdin.Close()
-		if cmd.Wait() == nil {
+		// Wait closes stdin after termination. An early EOF could cause
+		// a clean shutdown before the signal arrives.
+		killed := cmd
+		cmd = nil
+		if _, ok := killed.Wait().(*exec.ExitError); !ok || ctx.Err() != nil {
 			t.Fatal("expected forced exit")
 		}
-		cmd = nil
 		launch()
 		restored := ask(chainCommand{Op: "status"}, "")
 		match(n, restored)

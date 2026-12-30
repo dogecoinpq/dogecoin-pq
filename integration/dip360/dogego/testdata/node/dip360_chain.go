@@ -35,6 +35,8 @@ var errRegInput = errors.New("missing, immature or nonfinal input")
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
+	spill  *regSpill
+	staged *regIndex
 	cold   *regDB
 	prefix int // unchanged committed block count
 	disk   bool
@@ -222,7 +224,18 @@ func regUnspendable(o wire.TxOut) bool {
 
 // Only called on a fresh staging chain. A failure never mutates active state.
 func (c *regChain) connect(b *wire.ParsedBlock) error {
+	return c.connectWork(checkWork(b, len(c.ids)))
+}
+
+func (c *regChain) connectWork(work blockWork) error {
 	height := len(c.ids)
+	if work.err != nil {
+		return work.err
+	}
+	if work.b == nil || work.height != height {
+		return errState
+	}
+	b := work.b
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || len(b.Txs) < 1 || len(b.Txs) > 32 {
 		return errors.New("block shape or linkage")
 	}
@@ -240,9 +253,6 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	slices.Sort(times)
 	if b.Header.Timestamp <= times[len(times)/2] || int64(b.Header.Timestamp) > time.Now().Unix()+7200 {
 		return errors.New("block time")
-	}
-	if err := regProof(b, height); err != nil {
-		return err
 	}
 	if err := wire.VerifyBlockMerkle(b); err != nil {
 		return err
@@ -313,6 +323,13 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	if reward < 0 {
 		return errors.New("coinbase overpayment")
 	}
+	if c.spill != nil {
+		for k, e := range undo {
+			if !c.spill.change(k, len(e.PkScript), -1) {
+				return errState
+			}
+		}
+	}
 	for k := range spent {
 		c.dirty[k] = true
 	}
@@ -327,7 +344,11 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 				c.coins.RemoveSpentOutpoint(id, uint32(i))
 				continue
 			}
-			c.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})] = true
+			k := regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})
+			if c.spill != nil && !spent[k] && !c.spill.change(k, len(o.PkScript), 1) {
+				return errState
+			}
+			c.dirty[k] = true
 		}
 	}
 	return c.attach(b, len(encoded), undo)
@@ -408,6 +429,9 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 func (c *regChain) lookup(id [32]byte, n uint32) (store.UtxoEntry, bool) {
 	k := regPoint(wire.TxIn{PrevHash: id, PrevIdx: n})
 	if !c.dirty[k] {
+		if c.spill != nil {
+			return c.spill.lookup(k)
+		}
 		if c.parent != nil {
 			return c.parent.lookup(id, n)
 		}

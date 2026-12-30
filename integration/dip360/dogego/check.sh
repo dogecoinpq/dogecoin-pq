@@ -40,8 +40,8 @@ unset GIT_INDEX_FILE
   if "$relay"; then
     go vet -mod=readonly -tags=dip360regtest ./node ./store
     go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
-    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|PeerRotation|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
-    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk PeerRotation EqualHeightOrder PageBoundary LongChainLimits; do
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|Resume|StreamRecovery|PeerRotation|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk Resume StreamRecovery PeerRotation EqualHeightOrder PageBoundary LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
@@ -58,6 +58,21 @@ if "$relay"; then
       grep -Eq '^CoreDecodedVerify +1000 +[0-9]+ ns/op' "$work/core.log"
       grep -Eq '^BenchmarkDogeGoDecodedVerify[[:space:]]+1000[[:space:]]+' "$work/go.log"
     done
+  fi
+  stream_timeout=35m
+  if [[ ${DIP360_DEEP_MILLION:-} == 1 ]]; then stream_timeout=320m; fi
+  DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -parallel=2 -count=1 -timeout="$stream_timeout" -v -run '^TestDIP360DogeGoStream$' ./integration/regtest | tee "$work/stream.log"
+  grep -q '^--- PASS: TestDIP360DogeGoStream ' "$work/stream.log"
+  mixed_timeout=35m
+  if [[ ${DIP360_MIXED_MILLION:-} == 1 ]]; then mixed_timeout=450m; fi
+  DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -count=1 -timeout="$mixed_timeout" -v -run '^TestDIP360DogeGoMixed$' ./integration/regtest | tee "$work/mixed.log"
+  grep -q '^--- PASS: TestDIP360DogeGoMixed ' "$work/mixed.log"
+  if [[ ${DIP360_SOAK:-} == 1 || ${DIP360_SOAK:-} == 2 ]]; then
+    DIP360_CHAIN_NODE="$work/chain-node" \
+      go test -race -count=1 -timeout=175m -v -run '^TestDIP360DogeGoSoak$' ./integration/regtest | tee "$work/soak.log"
+    grep -q '^--- PASS: TestDIP360DogeGoSoak ' "$work/soak.log"
   fi
   if [[ ${DIP360_MILLION:-} == 1 ]]; then
     DIP360_CHAIN_NODE="$work/chain-node" \

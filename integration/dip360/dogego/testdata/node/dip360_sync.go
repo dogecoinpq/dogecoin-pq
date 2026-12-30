@@ -161,13 +161,17 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 		return 0, nil
 	}
 	s.candidate = ids[len(ids)-1]
+	if s.limit > 0 && len(ids) < streamThreshold {
+		return 0, errors.New("checkpoint requires a long branch")
+	}
+	if s.store != nil && len(ids) >= streamThreshold {
+		return s.stream(plans)
+	}
 	branch := make([]*wire.ParsedBlock, len(ids))
 	_, size, err := s.header(fork, &regCursor{db: s.cold})
 	if err != nil {
 		return 0, err
 	}
-	type span struct{ start, end int }
-	var todo []span
 	for i, id := range ids {
 		j := fork + i - s.sideFork
 		if j >= 0 && j < len(s.side) && wire.VerifyBlockHeaderHash(s.side[j], id) == nil {
@@ -179,65 +183,8 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 			branch[i] = s.side[j]
 		}
 	}
-	for i := 0; i < len(ids); {
-		if branch[i] != nil {
-			i++
-			continue
-		}
-		end := i + 1
-		for end < len(ids) && end < i+regBatch && branch[end] == nil {
-			end++
-		}
-		todo = append(todo, span{i, end})
-		i = end
-	}
-	for len(todo) > 0 {
-		if len(plans) == 0 {
-			return 0, errors.New("no remaining body source")
-		}
-		n := min(len(todo), len(plans))
-		chunks := make([]regChunk, n)
-		var wg sync.WaitGroup
-		for i := 0; i < n; i++ {
-			start, end := todo[i].start, todo[i].end
-			chunks[i].start = start
-			wg.Add(1)
-			go func(i int, part [][32]byte) {
-				defer wg.Done()
-				chunks[i].err = plans[i].peer.fetch(part, &chunks[i])
-			}(i, ids[start:end])
-		}
-		wg.Wait()
-		pending := todo[:n]
-		todo = todo[n:]
-		healthy := make([]*regPlan, 0, len(plans))
-		successes := 0
-		for i, source := range plans {
-			if i < n {
-				v := chunks[i]
-				if v.err != nil {
-					source.failed = true
-					if len(plans) == 1 {
-						return 0, v.err
-					}
-					source.peer.close()
-					s.failures++
-					todo = append(todo, pending[i])
-					continue
-				}
-				size += v.size
-				if size > regHistoryMax {
-					return 0, errState
-				}
-				copy(branch[v.start:], v.blocks)
-				// Count completed network batches even if a later stage fails.
-				s.downloaded += len(v.blocks)
-				successes++
-			}
-			healthy = append(healthy, source)
-		}
-		s.parallel = max(s.parallel, successes)
-		plans = healthy
+	if err = s.fetchWindow(plans, ids, branch, size, nil); err != nil {
+		return 0, err
 	}
 	tie := fork+len(branch) == len(s.blocks)
 	if tie && fork == s.sideFork && slices.Equal(branch, s.side) {
@@ -361,10 +308,90 @@ func (s *regSession) choose(available []*regPlan) (int, error) {
 		if err == nil {
 			return detached, nil
 		}
+		if s.store != nil && s.store.fault != nil {
+			return 0, s.store.fault
+		}
 		if s.failures-before < len(group) {
 			s.failures++
 		}
 		available = rest
 	}
 	return 0, errors.New("no usable branch")
+}
+
+func (s *regSession) fetchWindow(plans []*regPlan, ids [][32]byte, branch []*wire.ParsedBlock, size int, sources []*regPlan) error {
+	type span struct{ start, end int }
+	batch := regBatch
+	if sources != nil {
+		batch = 64
+	}
+	var todo []span
+	for i := 0; i < len(ids); {
+		if branch[i] != nil {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(ids) && end < i+batch && branch[end] == nil {
+			end++
+		}
+		todo = append(todo, span{i, end})
+		i = end
+	}
+	for len(todo) > 0 {
+		if len(plans) == 0 {
+			return errors.New("no remaining body source")
+		}
+		n := min(len(todo), len(plans))
+		s.requests += n
+		chunks := make([]regChunk, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			start, end := todo[i].start, todo[i].end
+			chunks[i].start = start
+			wg.Add(1)
+			go func(i int, part [][32]byte) {
+				defer wg.Done()
+				chunks[i].err = plans[i].peer.fetch(part, &chunks[i])
+			}(i, ids[start:end])
+		}
+		wg.Wait()
+		pending := todo[:n]
+		todo = todo[n:]
+		healthy := make([]*regPlan, 0, len(plans))
+		successes := 0
+		for i, source := range plans {
+			if i < n {
+				v := chunks[i]
+				if v.err != nil {
+					source.failed = true
+					if len(plans) == 1 {
+						return v.err
+					}
+					source.peer.close()
+					s.failures++
+					todo = append(todo, pending[i])
+					continue
+				}
+				size += v.size
+				if size > regHistoryMax {
+					source.failed = true
+					return errState
+				}
+				copy(branch[v.start:], v.blocks)
+				if sources != nil {
+					for j := range v.blocks {
+						sources[v.start+j] = source
+					}
+				}
+				// Count completed network batches even if a later stage fails.
+				s.downloaded += len(v.blocks)
+				successes++
+			}
+			healthy = append(healthy, source)
+		}
+		s.parallel = max(s.parallel, successes)
+		plans = healthy
+	}
+	return nil
 }
