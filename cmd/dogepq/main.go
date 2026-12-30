@@ -42,6 +42,8 @@ func main() {
 		cmdMigrateVerify(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
+	case "compare-l1":
+		cmdCompareL1(os.Args[2:])
 	case "sign-message", "verify-message":
 		must(messageCommand(os.Args[1] == "sign-message", os.Args[2:], os.Stdin, os.Stdout))
 	case "verify-draft":
@@ -77,7 +79,8 @@ Usage:
   dogepq verify-message -net rdq -addr <P2PQH> -message-file <file> < proof.b64
   dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
   dogepq audit-exposure (-snapshot <file.json> | -rpc-url <url>) [-format json|markdown]
-  dogepq bench          [-n 5]`)
+  dogepq bench          [-n 5]
+  dogepq compare-l1     [-alg mldsa44|hybrid-mldsa44|mldsa65|slhdsa128s] [-format markdown|json]`)
 }
 
 func cmdKeyGen(args []string) {
