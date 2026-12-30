@@ -192,16 +192,27 @@ Logical coin and undo limits include previously flushed entries.
 The next window looks up older coins in the inactive slot and checks
 them against per-outpoint digests computed in memory. The final scan
 requires exactly the expected set and canonical values. Full coin values
-leave the buffer after each flush. Height slots, IDs, live digests and
-parent counts still grow with the chain.
+leave the buffer after each flush. The [compact index](dogego/testdata/node/dip360_compact.go)
+keeps full outpoints and 32-byte commitments in sorted shards. It removes
+old rows before inserting replacements so a full shard can exchange rows
+in a single flush. Parent transaction IDs are partitioned as they arrive.
+Sorting and counting one partition at a time produces the same K rows as
+the incremental writer, including repeated IDs and spent parents. Memory
+still grows with height, live outpoints and transaction occurrences.
 
 The controller can send `checkpoint` with a loopback `Port` and a
 `Limit` of 256 to 65,536 new bodies in multiples of 256. For long
 suffixes the node returns `Paused` after syncing a complete window at
 the limit, leaving the active receipt unchanged. If the branch ends
 first, normal publication applies. A later `sync` or `checkpoint`
-fetches fresh headers and reuses matching windows from the inactive
-slot. `Reused` counts bodies, `Requests` counts body batches.
+fetches fresh headers. Within the same process, `Continued` counts
+previously validated suffix bodies retained in one unpublished candidate.
+Continuation requires an unchanged active receipt, inactive slot, fork,
+target height and verified header prefix. A different prefix or height
+starts a new validation pass. Publication still checks all staged rows.
+After process exit, only the untrusted disk cache survives. `Reused`
+counts bodies validated again from disk, and `Requests` counts body
+batches fetched from peers. Valid cached bodies need no second write.
 Only explicitly paused windows are guaranteed flushed before a reply.
 An abrupt exit can also leave usable earlier windows.
 
@@ -369,9 +380,25 @@ disposable Regtest wallet funding two native outputs. A separate
 wallet-free Core node confirms one ML-DSA-44 and one ML-DSA-87 spend
 every 512 blocks. Each payment consumes the prior output of its scheme.
 The default 16,384-block run adds two same-block children at height
-4,608. It pauses after 8,192 downloads, kills the DogeGo process, resumes, compares the entire UTXO set with Core and forces a
-second restart. `DIP360_MIXED_MILLION=1` uses 1,000,000 blocks, 1,953
-pairs and a 65,536-body pause. This is a sparse payment workload.
+4,608. It pauses twice at 4,096-block intervals, checks in-process
+continuation, then kills the verification process, resumes from disk,
+compares the entire UTXO set with Core and forces a second restart. `DIP360_MIXED_MILLION=1` uses 1,000,000 blocks, 1,953
+pairs and two pauses of 32,768 new bodies each. This is a sparse
+payment workload.
+
+Set `DIP360_DENSE=1` with `--relay` to add the [dense test](../regtest/dip360_dense_test.go).
+After height 4,096, Core must confirm three ML-DSA-44 and three ML-DSA-87
+payments in each of 2,048 consecutive blocks. These six linked payment
+chains use all six transaction slots, six of eight inputs and 24 of 28
+verification units per block. The generating Core node enforces
+the extra limits. Its service bit differs from the standard v3 profile.
+A second Core node accepts the serialized blocks through local RPC,
+checks every tip and must match the first node's work and UTXO digest
+before extending the chain and serving it over v3 P2P. No peer advertises
+unsupported limits. The test checks all 12,288 transaction IDs. It advances through five
+checkpoints with two forced restarts before publication, checks the UTXO
+digest against Core at 16,384, and restarts again without replay.
+All limits and results apply only to these isolated experimental builds.
 
 Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
 They start from 4,096 shared blocks to exercise disk-backed state.

@@ -104,17 +104,19 @@ func (st *regStream) add(c *regChain, b *wire.ParsedBlock) error {
 	if err := c.connect(b); err != nil {
 		return err
 	}
-	return st.persist(c, b)
+	return st.persist(c, b, false)
 }
 
-func (st *regStream) persist(c *regChain, b *wire.ParsedBlock) error {
+func (st *regStream) persist(c *regChain, b *wire.ParsedBlock, cached bool) error {
 	i := len(c.blocks) - 1
 	raw, err := wire.SerializeBlock(b)
 	if err != nil {
 		return err
 	}
-	if err = st.rows.Set(regKey('B', i), raw, nil); err != nil {
-		return err
+	if !cached {
+		if err = st.rows.Set(regKey('B', i), raw, nil); err != nil {
+			return err
+		}
 	}
 	undo := undoRows(i+1, c.undo[i])
 	st.undo += len(undo)
@@ -142,14 +144,14 @@ func (st *regStream) persist(c *regChain, b *wire.ParsedBlock) error {
 }
 
 func (st *regStream) seal(c *regChain) error {
-	if len(c.blocks) != st.idx.height || len(st.page) != 0 {
+	if c.spill == nil || len(c.known) != 0 || len(c.blocks) != st.idx.height || len(st.page) != 0 {
 		return errState
 	}
 	// Build from the candidate alone, never merge old parent counts.
-	if err := new(regDB).updateParents(st.rows, st.idx, c.known); err != nil {
+	if err := c.spill.parents.write(st.rows, st.idx); err != nil {
 		return err
 	}
-	if c.spill == nil || len(c.dirty) != 0 {
+	if len(c.dirty) != 0 {
 		return errState
 	}
 	if err := st.rows.drain(); err != nil {
@@ -209,17 +211,30 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 		s.store.fault = err
 		return 0, err
 	}
-	st, err := s.store.beginStream(total)
-	if err != nil {
-		return localFailure(err)
+	progress := s.progress
+	s.progress = nil
+	var st *regStream
+	var next *regChain
+	var err error
+	offset := 0
+	if progress.matches(s.store, p) {
+		st, next = progress.stream, progress.chain
+		st.rows = &regWrites{Batch: s.store.db.NewBatch(), alt: st.idx.alt, stage: s.store.db}
+		offset = len(next.blocks) - p.fork
+		s.continued = offset
+	} else {
+		st, err = s.store.beginStream(total)
+		if err != nil {
+			return localFailure(err)
+		}
+		next = newRegChain()
+		st.bind(next)
+		next.ids = append(make([][32]byte, 0, total+1), next.ids[0])
+		next.sizes = make([]int, 1, total+1)
+		next.blocks = make([]*wire.ParsedBlock, 0, total)
+		next.undo = make([]map[[36]byte]store.UtxoEntry, 0, total)
 	}
-	defer func() { st.rows.Close() }()
-	next := newRegChain()
-	st.bind(next)
-	next.ids = append(make([][32]byte, 0, total+1), next.ids[0])
-	next.sizes = make([]int, 1, total+1)
-	next.blocks = make([]*wire.ParsedBlock, 0, total)
-	next.undo = make([]map[[36]byte]store.UtxoEntry, 0, total)
+	defer func() { st.rows.Close(); st.rows = nil }()
 	cursor := regCursor{db: s.store}
 	oldBlock := func(i int) (*wire.ParsedBlock, error) {
 		if b := s.blocks[i]; b != nil {
@@ -228,7 +243,7 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 		b, _, err := s.store.archived(i, &cursor)
 		return b, err
 	}
-	for i := 0; i < p.fork; i++ {
+	for i := len(next.blocks); i < p.fork; i++ {
 		b, err := oldBlock(i)
 		if err != nil {
 			return localFailure(err)
@@ -237,7 +252,7 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 			return localFailure(err)
 		}
 	}
-	for off := 0; off < len(p.ids); off += indexSpan {
+	for off := offset; off < len(p.ids); off += indexSpan {
 		part := p.ids[off:min(off+indexSpan, len(p.ids))]
 		live := make([]*regPlan, 0, len(plans))
 		for _, q := range plans {
@@ -250,6 +265,7 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 		}
 		start := p.fork + off
 		blocks := st.cached(s.store.seal, start, part)
+		cached := blocks != nil
 		sources := make([]*regPlan, len(part))
 		if blocks == nil {
 			blocks = make([]*wire.ParsedBlock, len(part))
@@ -277,20 +293,23 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 				}
 				return 0, err
 			}
-			if err = st.persist(next, work.b); err != nil {
+			if err = st.persist(next, work.b, cached); err != nil {
 				return localFailure(err)
 			}
 			hashes[j] = st.lastHash
 		}
-		sum := resumeHash(s.store.seal, start, part, hashes)
-		if err = st.rows.Set(regKey('R', start), sum[:], nil); err != nil {
-			return localFailure(err)
+		if !cached {
+			sum := resumeHash(s.store.seal, start, part, hashes)
+			if err = st.rows.Set(regKey('R', start), sum[:], nil); err != nil {
+				return localFailure(err)
+			}
 		}
 		s.peak, s.drains = next.spill.peak, next.spill.drains
 		if off+len(part) < len(p.ids) && s.limit > 0 && s.downloaded >= s.limit {
 			if err = st.rows.Commit(pebble.Sync); err != nil {
 				return localFailure(err)
 			}
+			s.progress = &streamProgress{stream: st, chain: next, seal: s.store.seal, fork: p.fork}
 			s.paused = true
 			return 0, nil
 		}

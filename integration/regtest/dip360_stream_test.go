@@ -300,23 +300,31 @@ func TestDIP360DogeGoMixed(t *testing.T) {
 	runMixed(t, mixedFork(t, height))
 }
 
+func (c *streamClient) checkpoint(t *testing.T, port uint16, limit, continued, cached int) int {
+	t.Helper()
+	before := c.state
+	r := c.ask(t, chainCommand{Op: "checkpoint", Port: port, Limit: limit})
+	if !r.Paused || r.Continued != continued || r.Reused != cached || r.Downloaded != limit || r.Requests != limit/64 || r.Drains == 0 || r.Written != 0 || r.Detached != 0 || r.Height != before.Height || r.Epoch != before.Epoch || !chainDigestEqual(r.Receipt, before.Receipt) || !chainDigestEqual(r.Tip, before.Tip) {
+		t.Fatalf("checkpoint: height=%d continued=%d cached=%d downloaded=%d requests=%d drains=%d", r.Height, r.Continued, r.Reused, r.Downloaded, r.Requests, r.Drains)
+	}
+	t.Logf("checkpoint: continued %d in memory, revalidated %d cached, downloaded %d, active receipt unchanged", continued, cached, limit)
+	return r.Requests
+}
+
 func runMixed(t *testing.T, fork forkObservation) {
 	c := startStreamClient(t, 180*time.Minute)
 	initial := c.ask(t, chainCommand{Op: "status"})
 	limit := min(65536, fork.Height/2)
 	start := time.Now()
-	paused := c.ask(t, chainCommand{Op: "checkpoint", Port: fork.Port, Limit: limit})
-	if !paused.Paused || paused.Reused != 0 || paused.Downloaded != limit || paused.Requests != limit/64 || paused.Drains == 0 || paused.Written != 0 || paused.Height != 0 || paused.Epoch != initial.Epoch || !chainDigestEqual(paused.Receipt, initial.Receipt) {
-		t.Fatalf("checkpoint changed active state or fetch count: height=%d downloaded=%d reused=%d requests=%d drains=%d", paused.Height, paused.Downloaded, paused.Reused, paused.Requests, paused.Drains)
-	}
-	t.Logf("synced checkpoint after %d downloads, active height and receipt unchanged", limit)
+	requests := c.checkpoint(t, fork.Port, limit/2, 0, 0)
+	requests += c.checkpoint(t, fork.Port, limit/2, limit/2, 0)
 	c.restart(t)
 	r := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})
-	if r.Paused || r.Height != fork.Height || r.Reused != limit || r.Downloaded != fork.Height-limit || r.Written != fork.Height || r.Detached != 0 || !r.Disk || r.Resident != 0 || r.Window != 256 || r.Epoch != initial.Epoch+1 || r.PeakDirty < 4096 || r.PeakDirty > 4100 || r.Drains < fork.Height/4096 || r.Requests != (r.Downloaded+63)/64 {
+	if r.Paused || r.Continued != 0 || r.Height != fork.Height || r.Reused != limit || r.Downloaded != fork.Height-limit || r.Written != fork.Height || r.Detached != 0 || !r.Disk || r.Resident != 0 || r.Window != 256 || r.Epoch != initial.Epoch+1 || r.PeakDirty < 4096 || r.PeakDirty > 4100 || r.Drains < fork.Height/4096 || r.Requests != (r.Downloaded+63)/64 {
 		t.Fatalf("resumed height=%d downloaded=%d reused=%d requests=%d dirty=%d drains=%d", r.Height, r.Downloaded, r.Reused, r.Requests, r.PeakDirty, r.Drains)
 	}
 	c.match(t, fork)
-	t.Logf("mixed Core match at %d: revalidated %d cached, downloaded %d after restart, %d total body requests, peak dirty %d, %d coin flushes, elapsed %s", r.Height, r.Reused, r.Downloaded, paused.Requests+r.Requests, r.PeakDirty, r.Drains, time.Since(start))
+	t.Logf("mixed Core match at %d: revalidated %d cached, downloaded %d after restart, %d total body requests, peak dirty %d, %d coin flushes, elapsed %s", r.Height, r.Reused, r.Downloaded, requests+r.Requests, r.PeakDirty, r.Drains, time.Since(start))
 	c.restart(t)
 	c.match(t, fork)
 	tip := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})

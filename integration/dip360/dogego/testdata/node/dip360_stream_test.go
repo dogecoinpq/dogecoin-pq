@@ -66,7 +66,7 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	// An invalid stage must not be published even after a flush.
 	check(st.rows.drain())
 	view := &regDB{db: d.db, index: st.idx}
-	if next.spill.drains != 1 || len(next.spill.live) != diskHeight || next.coins.Count() != 0 || len(next.dirty) != 0 {
+	if next.spill.drains != 1 || next.spill.live.count != diskHeight || next.coins.Count() != 0 || len(next.dirty) != 0 {
 		t.Fatal("candidate coin cache not released")
 	}
 	if coin, ok := next.lookup(first, 0); !ok || coin.Height != 1 || !coin.Coinbase {
@@ -262,6 +262,47 @@ func exerciseStreamSources(t *testing.T, d, staged *regDB, candidate *regChain) 
 		t.Fatal("no retry delay")
 	}
 	s.downloaded = 0
+	// A continuation may trust only the in-process state for the same
+	// active seal, fork and previously validated header prefix.
+	s.limit = indexSpan
+	plan := peer(ids, 0)
+	if _, err = s.stream([]*regPlan{plan}); err != nil || !s.paused || s.progress == nil || s.downloaded != indexSpan || len(s.blocks) != 0 {
+		t.Fatal("initial pause", err)
+	}
+	progress := s.progress
+	if !progress.matches(d, plan) || progress.matches(d, &regPlan{ids: wrong}) || progress.matches(d, &regPlan{ids: ids[:len(ids)-1]}) || progress.matches(d, &regPlan{fork: 1, ids: ids[1:]}) {
+		t.Fatal("wrong continuation context")
+	}
+	progress.seal[0] ^= 1
+	if progress.matches(d, plan) {
+		t.Fatal("foreign receipt")
+	}
+	progress.seal[0] ^= 1
+	// Damage a paused body. Even though the live prefix stays in memory,
+	// final readback must fail before metadata or the active tip changes.
+	k := physical(progress.stream.idx.alt, regKey('B', 0))
+	if err = d.db.Delete(k, pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	s.limit, s.downloaded, s.paused = 0, 0, false
+	if _, err = s.stream([]*regPlan{plan}); err == nil || s.continued != indexSpan || d.fault == nil || len(s.blocks) != 0 || d.epoch != 1 || d.alt() {
+		t.Fatal("paused corruption published")
+	}
+	// Use a fresh session after the simulated local fault. Clear the
+	// inactive slot so the source failover case has no cached downloads.
+	d.fault = nil
+	rows := d.writes()
+	if err = rows.clearSlot(!d.alt(), false); err != nil {
+		t.Fatal(err)
+	}
+	if err = rows.Commit(pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err = rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = regSession{store: d, regChain: newRegChain(), retry: make(map[uint16]regRetry)}
+	t.Log("foreign receipt, changed prefix, changed height and damaged paused row rejected")
 	a, b = peer(ids, indexSpan/2+1), peer(ids, 0)
 	if _, err = s.stream([]*regPlan{a, b}); err != nil {
 		t.Fatal(err)

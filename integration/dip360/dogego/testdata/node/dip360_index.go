@@ -251,6 +251,9 @@ func (d *regDB) shard(n byte) (map[[32]byte]int, error) {
 	return counts, nil
 }
 func (c *regChain) knownParent(id [32]byte) bool {
+	if c.spill != nil {
+		return slices.Contains(c.spill.parents[id[0]], id)
+	}
 	if c.cold == nil {
 		return c.known[id] > 0
 	}

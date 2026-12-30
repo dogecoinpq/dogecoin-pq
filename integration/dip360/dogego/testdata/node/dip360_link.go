@@ -34,6 +34,7 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Continued                                                                int
 	Paused                                                                   bool
 	Reused, Requests, PeakDirty, Drains                                      int
 	Repaired                                                                 bool
@@ -57,6 +58,8 @@ type regReply struct {
 }
 
 type regSession struct {
+	progress                                               *streamProgress
+	continued                                              int
 	paused                                                 bool
 	limit, reused, requests, peak, drains                  int
 	store                                                  *regDB
@@ -422,6 +425,10 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			auto = true
 		}
 		s.paused = false
+		s.continued = 0
+		if auto || (q.Op != "status" && q.Op != "checkpoint" && q.Op != "sync") {
+			s.progress = nil
+		}
 		s.reused, s.requests, s.peak, s.drains = 0, 0, 0, 0
 		s.downloaded, s.window = 0, 0
 		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
@@ -473,6 +480,7 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		r.Downloaded = s.downloaded
 		r.Repaired = db.repair
 		r.Window = s.window
+		r.Continued = s.continued
 		r.Paused, r.Reused, r.Requests, r.PeakDirty, r.Drains = s.paused, s.reused, s.requests, s.peak, s.drains
 		r.Height = len(s.blocks)
 		if r.Height > 0 {

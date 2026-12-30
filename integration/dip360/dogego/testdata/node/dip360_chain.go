@@ -362,7 +362,12 @@ func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store
 		return errState
 	}
 	for _, tx := range b.Txs {
-		c.known[tx.TxHash()]++
+		id := tx.TxHash()
+		if c.spill != nil {
+			c.spill.parents[id[0]] = append(c.spill.parents[id[0]], id)
+		} else {
+			c.known[id]++
+		}
 	}
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))

@@ -25,6 +25,7 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Continued                                                                int
 	Paused                                                                   bool
 	Reused, Requests, PeakDirty, Drains                                      int
 	Window                                                                   int
