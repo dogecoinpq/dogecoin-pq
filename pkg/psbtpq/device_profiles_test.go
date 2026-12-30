@@ -355,4 +355,64 @@ func TestDeviceTransportMixedFourAlgorithmTransaction(t *testing.T) {
 		len(reqWire), dpqfReportCount(len(reqWire)), dpqfReportCount(len(reqWire))*ReportSize,
 		len(replyWire), dpqfReportCount(len(replyWire)), dpqfReportCount(len(replyWire))*ReportSize,
 		elapsed.Milliseconds())
+
+	// Also verify the exact 4-algorithm mixed transaction over the authenticated
+	// TLS 1.3 (X25519MLKEM768) + ML-DSA-44 exporter-bound device link.
+	id, pin, err := NewSimulatorIdentity()
+	if err != nil {
+		t.Fatalf("NewSimulatorIdentity: %v", err)
+	}
+	defer id.Close()
+
+	ah, ad := net.Pipe()
+	authDeadline := time.Now().Add(60 * time.Second)
+	authDone := make(chan error, 1)
+	go func() {
+		authDone <- id.ServeAuthenticated(ad, authDeadline, set, trusted, func(r DeviceReview) bool {
+			return len(r.Paths) == 4 && len(r.ChangePaths) == 4 &&
+				r.Summary.FeeKoinu == 10_000_000 &&
+				r.Summary.VerifiedChangeKoinu == 60_000_000 &&
+				r.Summary.ExternalOutputKoinu == 330_000_000
+		})
+	}()
+	authReply, authHostErr := ExchangeAuthenticated(ah, authDeadline, pin, reqWire)
+	authDevErr := <-authDone
+	if authHostErr != nil || authDevErr != nil {
+		t.Fatalf("authenticated mixed 4-alg exchange failed: host=%v dev=%v", authHostErr, authDevErr)
+	}
+	if len(authReply) != len(replyWire) {
+		t.Fatalf("authenticated reply len=%d, want %d", len(authReply), len(replyWire))
+	}
+	authEnv, err := UnmarshalBinary(authReply)
+	if err != nil {
+		t.Fatalf("UnmarshalBinary(auth): %v", err)
+	}
+	authTx, err := authEnv.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize(auth): %v", err)
+	}
+	if err := txv3.VerifyAllP2PQHInputs(authTx, prev, netKind); err != nil {
+		t.Fatalf("VerifyAllP2PQHInputs(auth): %v", err)
+	}
+
+	// Tampered ML-DSA-44 pin must be rejected before transaction display/confirmation.
+	badPin := DevicePin{
+		CertificateDER: bytes.Clone(pin.CertificateDER),
+		MLDSA44:        bytes.Clone(pin.MLDSA44),
+	}
+	badPin.MLDSA44[0] ^= 0x01
+	bh, bd := net.Pipe()
+	badDone := make(chan error, 1)
+	confirmCalled := false
+	go func() {
+		badDone <- id.ServeAuthenticated(bd, time.Now().Add(15*time.Second), set, trusted, func(DeviceReview) bool {
+			confirmCalled = true
+			return true
+		})
+	}()
+	badReply, badHostErr := ExchangeAuthenticated(bh, time.Now().Add(15*time.Second), badPin, reqWire)
+	<-badDone
+	if !errors.Is(badHostErr, ErrAuthentication) || badReply != nil || confirmCalled {
+		t.Fatalf("tampered pin: err=%v reply=%d confirmCalled=%v, want ErrAuthentication before confirm", badHostErr, len(badReply), confirmCalled)
+	}
 }

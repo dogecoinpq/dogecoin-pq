@@ -29,6 +29,7 @@ A single Regtest `PSBT-PQ` transaction spending 4 inputs from 4 independent acco
 
 - **Unsigned Request**: `813 B` (`20` `DPQF` reports / `1,280 B` framed wire)
 - **Signed Reply**: `21,549 B` (`514` `DPQF` reports / `32,896 B` framed wire)
+- **Authenticated PQ Link**: Verified end-to-end over `ServeAuthenticated` / `ExchangeAuthenticated` (TLS 1.3 `X25519MLKEM768` + exporter-bound ML-DSA-44 device pin), producing the identical `21,549 B` signed envelope and rejecting a 1-bit pin tamper (`ErrAuthentication`) before `confirm` is ever invoked.
 
 ---
 
