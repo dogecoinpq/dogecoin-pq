@@ -156,6 +156,9 @@ func (s *regSession) fetch(ids [][32]byte, chunk *regChunk) error {
 func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 	p := plans[0]
 	fork, ids := p.fork, p.ids
+	if len(ids) < streamThreshold || fork+len(ids) <= len(s.blocks) {
+		s.progress = nil
+	}
 	s.candidate = s.ids[len(s.blocks)]
 	if len(ids) == 0 || fork+len(ids) < len(s.blocks) {
 		return 0, nil

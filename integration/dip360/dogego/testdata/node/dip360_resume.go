@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"slices"
 	"sync"
 
 	"dogego/wire"
@@ -82,4 +83,23 @@ func windowWork(blocks []*wire.ParsedBlock, first int) []blockWork {
 	}
 	wg.Wait()
 	return work
+}
+
+// Keep at most one unpublished candidate across commands in this process.
+// This state is never deserialized. After a crash all cached bodies must
+// pass full validation, including their parent-dependent checks.
+type streamProgress struct {
+	stream *regStream
+	chain  *regChain
+	seal   [32]byte
+	fork   int
+}
+
+func (p *streamProgress) matches(d *regDB, plan *regPlan) bool {
+	if p == nil || p.fork != plan.fork || p.stream.idx.height != plan.fork+len(plan.ids) ||
+		p.stream.idx.alt == d.alt() || d.fault != nil || subtle.ConstantTimeCompare(p.seal[:], d.seal[:]) != 1 {
+		return false
+	}
+	n := len(p.chain.blocks) - p.fork
+	return n > 0 && n%indexSpan == 0 && n < len(plan.ids) && slices.Equal(p.chain.ids[p.fork+1:], plan.ids[:n])
 }
