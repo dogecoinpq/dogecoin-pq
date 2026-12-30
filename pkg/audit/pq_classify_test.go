@@ -27,6 +27,11 @@ func makeUpstreamCheckSigPQBareScript(draftAlg byte, pkHash []byte, tail []byte)
 	return hex.EncodeToString(out)
 }
 
+func makeDIP360DraftScript(opVersion byte, program []byte) string {
+	out := append([]byte{opVersion, byte(len(program))}, program...)
+	return hex.EncodeToString(out)
+}
+
 func TestPQTemplateClassificationAndIsolation(t *testing.T) {
 	hash32 := bytes.Repeat([]byte{0xab}, 32)
 	zero32 := make([]byte, 32)
@@ -72,6 +77,14 @@ func TestPQTemplateClassificationAndIsolation(t *testing.T) {
 		{"upstream_mismatched_tail", makeUpstreamCheckSigPQBareScript(0x03, hash32, tailSLH), ClassOther, false},
 		{"upstream_zero_hash", makeUpstreamCheckSigPQBareScript(0x03, zero32, tailML44), ClassOther, false},
 		{"upstream_wrong_opcode", strings.Replace(makeUpstreamCheckSigPQBareScript(0x03, hash32, tailML44), "b8", "61", 1), ClassOther, false},
+
+		// External DIP-360 native witness program (OP_2 / OP_3 + PUSH32 <32B non-zero>) positive & negative cases
+		{"dip360_v2_valid", makeDIP360DraftScript(0x52, hash32), ClassDIP360Draft, true},
+		{"dip360_v3_valid", makeDIP360DraftScript(0x53, hash32), ClassDIP360Draft, true},
+		{"dip360_v1_taproot_rejected", makeDIP360DraftScript(0x51, hash32), ClassOther, false},
+		{"dip360_v4_unsupported_rejected", makeDIP360DraftScript(0x54, hash32), ClassOther, false},
+		{"dip360_zero_program_rejected", makeDIP360DraftScript(0x53, zero32), ClassOther, false},
+		{"dip360_wrong_length_rejected", makeDIP360DraftScript(0x53, hash32[:31]), ClassOther, false},
 	}
 
 	for _, tc := range cases {
@@ -110,7 +123,7 @@ func TestBlockReplayTracksPQMigratedSupply(t *testing.T) {
 			},
 		}},
 	}
-	// Block 1: Alice migrates 700 DOGE across all 3 PQ templates and keeps 300 DOGE change on reused P2PKH.
+	// Block 1: Alice migrates 700 DOGE across all 4 PQ templates and keeps 300 DOGE change on reused P2PKH.
 	blk1 := Block{
 		Height: 1,
 		Transactions: []Transaction{{
@@ -121,9 +134,10 @@ func TestBlockReplayTracksPQMigratedSupply(t *testing.T) {
 				ScriptSigHex: makeP2PKHScriptSig(pkAlice),
 			}},
 			Outputs: []TxOutput{
-				{ValueKoinu: 400 * KoinuPerDOGE, ScriptPubKeyHex: makeLocalP2PQHScript(0x00, 0x11, hash32)},
-				{ValueKoinu: 200 * KoinuPerDOGE, ScriptPubKeyHex: makeDualRegtestScript(hash32, hash20)},
+				{ValueKoinu: 350 * KoinuPerDOGE, ScriptPubKeyHex: makeLocalP2PQHScript(0x00, 0x11, hash32)},
+				{ValueKoinu: 150 * KoinuPerDOGE, ScriptPubKeyHex: makeDualRegtestScript(hash32, hash20)},
 				{ValueKoinu: 100 * KoinuPerDOGE, ScriptPubKeyHex: makeUpstreamCheckSigPQBareScript(0x03, hash32, tailML44)},
+				{ValueKoinu: 100 * KoinuPerDOGE, ScriptPubKeyHex: makeDIP360DraftScript(0x53, hash32)},
 				{ValueKoinu: 300 * KoinuPerDOGE, ScriptPubKeyHex: makeP2PKHScript(hAlice)},
 			},
 		}},
@@ -141,10 +155,10 @@ func TestBlockReplayTracksPQMigratedSupply(t *testing.T) {
 		t.Fatalf("Report: %v", err)
 	}
 
-	if rep.TotalUTXOs != 4 || rep.TotalDOGE != "1000.00000000" {
+	if rep.TotalUTXOs != 5 || rep.TotalDOGE != "1000.00000000" {
 		t.Fatalf("unexpected totals: %+v", rep)
 	}
-	if rep.PQTemplateUTXOs != 3 || rep.PQTemplateDOGE != "700.00000000" || rep.PQTemplatePct != 70.0 {
+	if rep.PQTemplateUTXOs != 4 || rep.PQTemplateDOGE != "700.00000000" || rep.PQTemplatePct != 70.0 {
 		t.Fatalf("unexpected PQ template totals: utxos=%d doge=%s pct=%.2f", rep.PQTemplateUTXOs, rep.PQTemplateDOGE, rep.PQTemplatePct)
 	}
 	if rep.ImmediatelyExposedUTXOs != 1 || rep.ImmediatelyExposedDOGE != "300.00000000" {
@@ -155,9 +169,10 @@ func TestBlockReplayTracksPQMigratedSupply(t *testing.T) {
 	for _, cs := range rep.ByClass {
 		byClass[cs.Class] = cs
 	}
-	if byClass[ClassP2PQH].DOGE != "400.00000000" || byClass[ClassDualRegtest].DOGE != "200.00000000" || byClass[ClassCheckSigPQBare].DOGE != "100.00000000" {
-		t.Fatalf("unexpected per-class PQ stats: p2pqh=%+v dual=%+v bare=%+v",
-			byClass[ClassP2PQH], byClass[ClassDualRegtest], byClass[ClassCheckSigPQBare])
+	if byClass[ClassP2PQH].DOGE != "350.00000000" || byClass[ClassDualRegtest].DOGE != "150.00000000" ||
+		byClass[ClassCheckSigPQBare].DOGE != "100.00000000" || byClass[ClassDIP360Draft].DOGE != "100.00000000" {
+		t.Fatalf("unexpected per-class PQ stats: p2pqh=%+v dual=%+v bare=%+v dip360=%+v",
+			byClass[ClassP2PQH], byClass[ClassDualRegtest], byClass[ClassCheckSigPQBare], byClass[ClassDIP360Draft])
 	}
 
 	md := rep.RenderMarkdown()

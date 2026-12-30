@@ -288,6 +288,7 @@ var orderedClasses = []ScriptClass{
 	ClassP2PQH,
 	ClassDualRegtest,
 	ClassCheckSigPQBare,
+	ClassDIP360Draft,
 	ClassOther,
 }
 

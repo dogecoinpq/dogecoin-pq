@@ -22,6 +22,7 @@ const (
 	ClassP2PQH          ScriptClass = "p2pqh_local"
 	ClassDualRegtest    ScriptClass = "dual_regtest_local"
 	ClassCheckSigPQBare ScriptClass = "checksigpq_draft_bare"
+	ClassDIP360Draft    ScriptClass = "dip360_draft_witness"
 	ClassOpReturn       ScriptClass = "op_return_unspendable"
 	ClassOther          ScriptClass = "other"
 )
@@ -36,7 +37,7 @@ func (c ScriptClass) IsImmediatelyExposed() bool {
 // script template (either local research format or pinned upstream draft).
 // A pattern match does not imply mainnet consensus enforcement.
 func (c ScriptClass) IsPQTemplate() bool {
-	return c == ClassP2PQH || c == ClassDualRegtest || c == ClassCheckSigPQBare
+	return c == ClassP2PQH || c == ClassDualRegtest || c == ClassCheckSigPQBare || c == ClassDIP360Draft
 }
 
 // Hash160 computes Dogecoin's standard HASH160 = RIPEMD160(SHA256(data)).
@@ -93,6 +94,10 @@ func ClassifyScriptPubKey(script []byte) (class ScriptClass, p2pkhHash [20]byte,
 	if isUpstreamCheckSigPQBare(script) {
 		return ClassCheckSigPQBare, p2pkhHash, false
 	}
+	// External DIP-360 draft native witness program: OP_2/OP_3 PUSH32 <32B non-zero program>
+	if isDIP360DraftWitness(script) {
+		return ClassDIP360Draft, p2pkhHash, false
+	}
 	return ClassOther, p2pkhHash, false
 }
 
@@ -146,6 +151,13 @@ func isUpstreamCheckSigPQBare(script []byte) bool {
 	default:
 		return false
 	}
+}
+
+func isDIP360DraftWitness(script []byte) bool {
+	return len(script) == 34 &&
+		(script[0] == 0x52 || script[0] == 0x53) &&
+		script[1] == 0x20 &&
+		!isZeroSlice(script[2:34])
 }
 
 func isP2PK(script []byte) bool {
