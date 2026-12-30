@@ -55,7 +55,7 @@ func (s *regSession) missing(raw []byte) []string {
 			}
 			continue
 		}
-		if s.known[in.PrevHash] > 0 || in.PrevHash == self {
+		if s.knownParent(in.PrevHash) || in.PrevHash == self {
 			return nil
 		}
 		if !unknown[in.PrevHash] {

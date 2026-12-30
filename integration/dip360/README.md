@@ -100,6 +100,10 @@ to it. The harness compares observations with Core after each transition.
    Core UTXO hashes with DogeGo. Separate tests reject a heavier
    invalid branch without replacing live state and exercise even and
    odd witness trees, the last matching commitment and the unit cap.
+   A third, isolated peer receives the confirmed history and alone
+   mines two more blocks. Replace one original peer during live follow.
+   Require both new bodies from the replacement while both original
+   nodes stay at height 66.
 
 ### Restart and 128-block fork
 
@@ -132,20 +136,36 @@ Pebble dependency in a fresh locked directory. A single synced batch
 updates the changed block suffix, ordered pool slots, live coins, spent
 coin undo records and generation metadata. The [store overlay](dogego/testdata/store/dip360_coins.go)
 uses the pinned native coin key and value codecs in the same database.
-The active cache stays in memory. A commit compares the bounded view
-against the previous rows and writes only the delta. Computing the
-receipt still visits cached body hashes and sorts coin and undo keys.
+The active coin cache stays in memory. A staged branch reads unchanged
+coins from the active cache. Its private writes and spent outpoints are
+published only after the entire winning branch validates.
 
-Version 2 binds the previous receipt fields (genesis, generation,
-canonical witness-bearing bodies, serialized UTXO digest and pool order)
-and length-framed coin and undo rows in key order. With a matching
-independent receipt, startup reads and checks all body bytes, rebuilds
-linkage, work and active transaction IDs, loads coins and undo directly
-and rechecks the pool. It skips historical script, proof and spend
-execution. This is a linear scan. Data is never served before the full
-receipt and local floor checks succeed. Without the independent receipt,
-the node replays history and compares the derived rows. A v1 database
-always replays and upgrades on its next successful mutation.
+The [paged index](dogego/testdata/node/dip360_index.go) starts at
+height 256. An earlier database upgrades on its next commit at or above
+that height. Until then the v2 format compares the full row set, loads
+all bodies and checks the receipt. A v1 database always replays.
+
+Version 3 stores a directory of 256-block pages and 256 transaction-ID
+shards. Each page entry commits to a block ID, canonical block and undo
+rows, cumulative size and undo count. Each shard counts active transaction
+occurrences by ID. An incremental commit updates changed coin outpoints,
+the replaced suffix, affected pages and transaction-ID shards. A partial
+page preserves its verified prefix. The receipt covers the directory,
+generation, network, tip, ordered pool and sorted native coins including
+their creation heights and coinbase flags. The Core compatibility digest
+alone omits those maturity fields.
+
+With an independent matching receipt, the node loads the live coins and
+11 recent bodies for the time window and rechecks the pool. A sparse
+locator reads verified pages. A reorg loads old bodies and undo rows on
+demand. Damage to cold history may surface only at first access. Without
+the receipt the node replays the full history and compares derived coins,
+undo and parent counts. Neither mode serves state before the receipt and
+local floor checks finish. The fast path avoids a full history scan.
+It still allocates height-indexed slots and reads all active coins.
+Receipt computation still sorts and visits that set. Incoming branches
+are staged in memory up to the experiment limits.
+
 A valid [v1 checkpoint](dogego/testdata/node/dip360_state.go) can seed a
 fresh database once. It is never used to repair a damaged database.
 
@@ -166,8 +186,12 @@ on Linux or macOS.
 
 ### Automatic polling and 1,024-block fork
 
-The [scheduler](dogego/testdata/node/dip360_sync.go) opens two to
-four distinct loopback peers concurrently per tick. Each continuation
+The [scheduler](dogego/testdata/node/dip360_sync.go) accepts two to
+four distinct loopback ports and polls eligible peers concurrently.
+A transport failure skips one, two, then at most four ticks before
+probing again. A successful connection clears the penalty. The controller
+can replace ports during a follow session, preserving counters, the
+committed tip and retry state for retained ports. Each continuation
 requests headers after the last linked ID. A full 2,000-header page
 requires a further request, even at the tip. Fixed-target length orders
 candidate attempts. At equal height a competing suffix is checked before
@@ -207,13 +231,33 @@ After reconfirmation, Core generates 10,000 more blocks. Once the two
 Core tips agree, the test requires five nonempty pages, two concurrent
 body sources, 10,000 accepted downloads and 10,000 new block rows.
 It checks both Core UTXO digests, kills and restarts DogeGo at 11,088,
-stops one disposable Core peer and requires one new block from the
-survivor. Another restart at 11,089 checks the spent and detached parent
-index and duplicate behavior at orphan capacity. Separate stream tests
+stops one of two live Core peers and requires a new block from the
+survivor without a controller switch. The harness replaces the missing
+peer with a third node during the same session and extends again.
+Another restart at 11,090 checks the spent and detached parent index and
+duplicate behavior at orphan capacity. Separate stream tests
 interrupt a body batch and repeat a page across a continuation boundary.
 
+### 100,000-block sync
+
+A separate wallet-free Core Regtest fixture generates a single chain.
+Its Regtest clock starts six hours behind wall time and advances one
+second per five generated blocks at batch boundaries. This allows
+median time to advance without exceeding Core's two-hour future limit.
+Core returns to wall time before sync. Only this fixture
+disables the repeated debug block-index walk during generation. Core
+still validates blocks and runs a level-4 check of the last 288 blocks.
+The 10,000-block test retains Core's default index checks.
+
+DogeGo downloads 50 nonempty header pages and their bodies over loopback.
+The controller compares tip, chainwork, coin count and serialized digest
+with Core. After a forced exit, startup must read 11 bodies and replay
+none. Appending block 100,001 must write one body and one native coin
+without loading more history. A second restart checks the new receipt.
+Read counters measure logical block-body loads, not physical disk I/O.
+
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
-12,288 blocks after genesis, 16 MiB of active canonical blocks, 256 KiB
+110,000 blocks after genesis, 96 MiB of active canonical blocks, 256 KiB
 and 32 transactions per block, 28 native units per block and 32 pool
 entries. The database allows up to 262,144 combined coin and undo rows. The first 19
 blocks use direct scrypt proofs. From height 20 the only AuxPoW layout

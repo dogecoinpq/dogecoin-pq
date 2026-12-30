@@ -32,6 +32,7 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Opened, Reads, CoinWrites, Switches                                      int
 	Fast                                                                     bool
 	Replayed, Pages, Parallel                                                int
 	Epoch                                                                    uint64
@@ -45,6 +46,9 @@ type regReply struct {
 }
 
 type regSession struct {
+	retry                                                  map[uint16]regRetry
+	round                                                  int
+	switches                                               int
 	pages, parallel                                        int
 	orphans                                                *mempool.OrphanPool
 	peers                                                  []uint16
@@ -133,8 +137,15 @@ func (s *regSession) inv(cmd string, kind uint32, id [32]byte) error {
 // Core disconnects peers with more than 101 locator entries.
 func regLocator(ids [][32]byte) [][32]byte {
 	var locator [][32]byte
-	for i, step := len(ids)-1, 1; ; i = max(0, i-step) {
-		locator = append(locator, ids[i])
+	for _, h := range regHeights(len(ids) - 1) {
+		locator = append(locator, ids[h])
+	}
+	return locator
+}
+func regHeights(height int) []int {
+	var locator []int
+	for i, step := height, 1; ; i = max(0, i-step) {
+		locator = append(locator, i)
 		if i == 0 {
 			return locator
 		}
@@ -228,10 +239,13 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 		s.close()
 		return nil
 	}
-	if len(s.peers) > 0 {
+	if len(s.peers) > 0 && q.Op != "peers" {
 		return errors.New("stop automatic sync first")
 	}
-	if q.Op == "follow" {
+	if q.Op == "follow" || q.Op == "peers" {
+		if q.Op == "peers" && len(s.peers) == 0 {
+			return errors.New("not following")
+		}
 		if len(q.Ports) < 2 || len(q.Ports) > 4 {
 			return errors.New("peer count")
 		}
@@ -241,7 +255,19 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 			}
 		}
 		s.close()
+		retained := make(map[uint16]regRetry)
+		if q.Op == "peers" {
+			for _, port := range q.Ports {
+				retained[port] = s.retry[port]
+			}
+		}
+		s.retry = retained
 		s.peers = slices.Clone(q.Ports)
+		if q.Op == "peers" {
+			s.switches++
+			return nil
+		}
+		s.switches = 0
 		s.pages, s.parallel = 0, 0
 		s.polls, s.failures, s.autoBlocks, s.autoDetached, s.autoWritten = 0, 0, 0, 0, 0
 		return nil
@@ -371,6 +397,7 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			continue
 		}
 		r.Epoch, r.Receipt = db.epoch, hex.EncodeToString(db.seal[:])
+		r.Opened, r.Reads, r.CoinWrites, r.Switches = db.opened, db.reads, db.coinWrites, s.switches
 		r.Fast, r.Replayed, r.Pages, r.Parallel = db.fast, db.replayed, s.pages, s.parallel
 		r.Orphans = s.orphans.Count()
 		r.AutoWritten = s.autoWritten

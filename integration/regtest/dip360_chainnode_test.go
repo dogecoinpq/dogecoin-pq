@@ -24,6 +24,7 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Opened, Reads, CoinWrites, Switches                                      int
 	Fast                                                                     bool
 	Replayed, Pages, Parallel                                                int
 	Epoch                                                                    uint64
@@ -52,6 +53,8 @@ func TestDIP360DogeGoChain(t *testing.T)    { runDogeGoChain(t, 2) }
 func TestDIP360DogeGoRecovery(t *testing.T) { runDogeGoChain(t, 128) }
 
 func TestDIP360DogeGoThousand(t *testing.T) { runDogeGoChain(t, 1024) }
+
+func TestDIP360DogeGoHundredThousand(t *testing.T) { runDogeGoChain(t, 100000) }
 
 func chainTxID(tx nativeTx) string {
 	h := hash256(tx.stripped)
@@ -102,12 +105,50 @@ func runDogeGoChain(t *testing.T, depth int) {
 	if bin == "" {
 		t.Fatal("missing Regtest daemon")
 	}
-	opts := options{pq: true, dipVersion: 3, listen: true, wallet: true}
-	a, b := startNode(t, bin, opts), startNode(t, bin, opts)
-	history, coins := fundNativeSchemes(t, a, 3, []byte{1, 2, 1})
-	transfer(t, a, b, history)
+	bulkTest := depth == 100000
+	opts := options{pq: true, dipVersion: 3, listen: true, wallet: !bulkTest, bulkIndex: bulkTest}
+	a := startNode(t, bin, opts)
+	var b *node
+	if !bulkTest {
+		b = startNode(t, bin, opts)
+	}
+	if bulkTest {
+		// A mining batch may outlive the short default RPC timeout.
+		// Never retry a timed-out generation request.
+		a.client.Timeout = 2 * time.Minute
+		// Leave room for the monotonically increasing median timestamp.
+		start := time.Now().Unix() - 6*3600
+		a.must(t, "setmocktime", nil, start)
+		mineBlocks(t, a, 19, 0)
+		for height := 19; height < depth; {
+			// A frozen clock eventually puts the MTP successor more than
+			// two hours ahead of Core's adjusted time. Advance only this
+			// disposable node's clock, keeping the entire fixture in the past.
+			a.must(t, "setmocktime", nil, start+int64(height/5))
+			count := min(256, depth-height)
+			mineBlocks(t, a, count, 1)
+			height += count
+			if height/25000 != (height-count)/25000 {
+				t.Logf("Core fixture height %d", height)
+			}
+		}
+		a.must(t, "setmocktime", nil, 0)
+		var generated int
+		a.must(t, "getblockcount", &generated)
+		if generated != depth {
+			t.Fatalf("unexpected generated height %d", generated)
+		}
+		var verified bool
+		a.must(t, "verifychain", &verified, 4, 288)
+		if !verified {
+			t.Fatal("Core verification failed")
+		}
+		t.Log("Core generated 100,000 Regtest blocks, verified the last 288 at level 4")
+	}
 	limit := 6 * time.Minute
-	if scale {
+	if bulkTest {
+		limit = 22 * time.Minute
+	} else if scale {
 		// Keep Core's full Regtest index consistency checks enabled during
 		// bulk generation. Debug builds visit the growing index repeatedly.
 		limit = 16 * time.Minute
@@ -226,6 +267,12 @@ func runDogeGoChain(t *testing.T, depth int) {
 		launch()
 		restored := ask(chainCommand{Op: "status"}, "")
 		match(n, restored)
+		if restored.Height >= 256 && (restored.Opened != 11 || restored.Reads != 11) {
+			t.Fatalf("unexpected historical reads at %d: %d", restored.Height, restored.Reads)
+		}
+		if restored.Height >= 256 {
+			t.Logf("receipt startup height=%d history reads=%d live outputs=%d", restored.Height, restored.Opened, restored.Outputs)
+		}
 		if !restored.Fast || restored.Replayed != 0 || restored.Epoch != before.Epoch || !chainDigestEqual(restored.Receipt, before.Receipt) {
 			t.Fatal("receipt-bound fast start")
 		}
@@ -245,6 +292,27 @@ func runDogeGoChain(t *testing.T, depth int) {
 		n.must(t, "sendrawtransaction", &id, hex.EncodeToString(tx.wire))
 		return id
 	}
+	if bulkTest {
+		started := time.Now()
+		initial := syncFrom(a)
+		if initial.Height != depth || initial.Pages != 50 || initial.Downloaded != depth || initial.Written != depth || initial.CoinWrites != initial.Outputs {
+			t.Fatalf("initial sync: height=%d pages=%d downloaded=%d written=%d coins=%d", initial.Height, initial.Pages, initial.Downloaded, initial.Written, initial.CoinWrites)
+		}
+		match(a, initial)
+		t.Logf("100,000 blocks from Core, %d nonempty pages, %d live outputs, sync and comparison %s", initial.Pages, initial.Outputs, time.Since(started))
+		restart(a, initial)
+		mineBlocks(t, a, 1, 1)
+		plus := syncFrom(a)
+		if plus.Height != depth+1 || plus.Written != 1 || plus.Downloaded != 1 || plus.Reads != 11 || plus.CoinWrites != 1 {
+			t.Fatalf("append: height=%d writes=%d reads=%d coins=%d", plus.Height, plus.Written, plus.Reads, plus.CoinWrites)
+		}
+		match(a, plus)
+		t.Log("100,001: one new body, one native coin write, zero additional history reads")
+		restart(a, plus)
+		return
+	}
+	history, coins := fundNativeSchemes(t, a, 3, []byte{1, 2, 1})
+	transfer(t, a, b, history)
 	initial := syncFrom(a)
 	match(a, initial)
 	if initial.Written != 62 || initial.Downloaded != 62 || initial.Height != 62 || initial.Detached != 0 || len(initial.Pool) != 0 {
@@ -436,7 +504,12 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	if scale {
 		// Both peers advertise the same 10,000-block suffix before registration.
+		// Repeated debug index checks make later batches slower. Bound
+		// each generate call, and never retry a possibly completed batch.
+		previousTimeout := b.client.Timeout
+		b.client.Timeout = 2 * time.Minute
 		more := mine(b, 10000)
+		b.client.Timeout = previousTimeout
 		t.Log("Core generated the 10,000-block suffix")
 		awaitTip(t, a, more[len(more)-1])
 		bulk := follow(last.Height+len(more), func() {})
@@ -447,6 +520,12 @@ func runDogeGoChain(t *testing.T, depth int) {
 		}
 		t.Logf("10,000 blocks, %d full header pages, %d parallel body sources, height %d, UTXO matches both peers", bulk.Pages, bulk.Parallel, bulk.Height)
 		restart(b, bulk)
+		// Keep following while one of two synchronized peers goes
+		// away. Replace the failed peer without resetting the active session.
+		standby := startNode(t, bin, options{pq: true, dipVersion: 3, listen: true})
+		port := func(n *node) uint16 { return netip.MustParseAddrPort(n.peer).Port() }
+		ask(chainCommand{Op: "follow", Ports: []uint16{port(a), port(b)}}, "")
+		awaitNode(t, "healthy set", func() bool { r := ask(chainCommand{Op: "status"}, ""); return r.Polls >= 2 && r.Failures == 0 })
 		a.must(t, "stop", nil)
 		select {
 		case err := <-a.done:
@@ -457,19 +536,28 @@ func runDogeGoChain(t *testing.T, depth int) {
 		case <-time.After(20 * time.Second):
 			t.Fatal("isolated peer did not stop")
 		}
-		ports := []uint16{netip.MustParseAddrPort(a.peer).Port(), netip.MustParseAddrPort(b.peer).Port()}
-		ask(chainCommand{Op: "follow", Ports: ports}, "")
+		mine(b, 1)
+		awaitNode(t, "peer loss", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			return r.Failures >= 1 && r.Height == bulk.Height+1
+		})
+		ask(chainCommand{Op: "peers", Ports: []uint16{port(b), port(b)}}, "peer ports")
+		swapped := ask(chainCommand{Op: "peers", Ports: []uint16{port(b), port(standby)}}, "")
+		if swapped.Switches != 1 || swapped.Failures < 1 || swapped.Epoch != bulk.Epoch+1 {
+			t.Fatal("peer update reset follow state")
+		}
+		t.Log("automatic failover and live peer replacement retained the committed tip and poll counters")
 		mine(b, 1)
 		awaitNode(t, "fallback", func() bool {
 			r := ask(chainCommand{Op: "status"}, "")
-			return r.Height == bulk.Height+1 && r.Polls >= 3 && r.Failures >= 1
+			return r.Height == bulk.Height+2 && r.Polls >= 3 && r.Failures >= 1
 		})
 		moved := ask(chainCommand{Op: "unfollow"}, "")
 		match(b, moved)
-		if moved.AutoBlocks != 1 || moved.AutoWritten != 1 || moved.AutoDetached != 0 {
-			t.Fatal("fallback counter")
+		if moved.AutoBlocks != 2 || moved.AutoWritten != 2 || moved.AutoDetached != 0 || moved.CoinWrites != 1 || moved.Reads != 11 {
+			t.Fatalf("fallback: downloaded=%d written=%d detached=%d coins=%d reads=%d", moved.AutoBlocks, moved.AutoWritten, moved.AutoDetached, moved.CoinWrites, moved.Reads)
 		}
-		t.Logf("automatic failover: one Core offline, %d failed polls, one block downloaded and written at %d", moved.Failures, moved.Height)
+		t.Logf("automatic failover: one Core offline, %d failed polls, two incremental blocks through %d", moved.Failures, moved.Height)
 
 		restart(b, moved)
 		// The funding parent is fully spent on the active branch. The
@@ -499,6 +587,37 @@ func runDogeGoChain(t *testing.T, depth int) {
 			t.Fatal("full-queue duplicate")
 		}
 		t.Log("active spent and detached parents distinguished, full queue duplicate and witness conflict checked")
+	}
+	if depth == 2 {
+		// Only the replacement has the next two blocks. Neither original
+		// peer has a connection to it, so neither can serve the extension.
+		replacement := startNode(t, bin, options{pq: true, dipVersion: 3, listen: true})
+		var ids []string
+		for h := 1; h <= last.Height; h++ {
+			var id string
+			b.must(t, "getblockhash", &id, h)
+			ids = append(ids, id)
+		}
+		transfer(t, b, replacement, ids)
+		mine(replacement, 2)
+		port := func(n *node) uint16 { return netip.MustParseAddrPort(n.peer).Port() }
+		ask(chainCommand{Op: "follow", Ports: []uint16{port(a), port(b)}}, "")
+		awaitNode(t, "original peers polled", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			return r.Polls >= 2 && r.Height == last.Height && r.AutoBlocks == 0
+		})
+		ask(chainCommand{Op: "peers", Ports: []uint16{port(b), port(replacement)}}, "")
+		awaitNode(t, "replacement supplied its extension", func() bool {
+			return ask(chainCommand{Op: "status"}, "").Height == last.Height+2
+		})
+		updated := ask(chainCommand{Op: "unfollow"}, "")
+		if updated.Switches != 1 || updated.AutoBlocks != 2 || updated.AutoWritten != 2 || updated.AutoDetached != 0 || updated.Failures != 0 {
+			t.Fatal("live replacement accounting")
+		}
+		match(replacement, updated)
+		match(a, last)
+		match(b, last)
+		t.Log("live replacement supplied both new blocks at 68, original peers remained at 66")
 	}
 	t.Logf("DogeGo/Core reorg: depth %d replaced, %d surviving payments confirmed at %d, all UTXO hashes agree", depth, len(survivors), last.Height)
 }
