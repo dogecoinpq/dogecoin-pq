@@ -100,13 +100,17 @@ func (f *coinFold) add(k, v []byte) bool {
 func (f *coinFold) finish() coinBucket { return coinBucket{f.n, [32]byte(f.h.Sum(nil))} }
 
 func buildDirectory(c *regChain) (*coinDirectory, error) {
+	return foldDirectory(c, nil)
+}
+
+func foldDirectory(c *regChain, write func([]byte, []byte) bool) (*coinDirectory, error) {
 	var folds [bucketCount]coinFold
 	for i := range folds {
 		folds[i] = newFold(i)
 	}
 	dir := new(coinDirectory)
 	err := c.coins.DIP360Coins(func(k, v []byte) bool {
-		if !folds[bucketOf(k[1:])].add(k, v) {
+		if !folds[bucketOf(k[1:])].add(k, v) || (write != nil && !write(k, v)) {
 			return false
 		}
 		dir.count++
@@ -174,7 +178,7 @@ func sortedCoinKeys(rows regRows) []string {
 
 // Only the touched ranges are read and folded. Both versions of the
 // directory remain immutable for readers of earlier snapshots.
-func (d *regDB) updateDisk(batch *pebble.Batch, c *regChain, idx *regIndex) error {
+func (d *regDB) updateDisk(batch *regWrites, c *regChain, idx *regIndex) error {
 	dir := *d.index.live
 	var groups [bucketCount][][36]byte
 	for k := range c.dirty {
@@ -270,4 +274,39 @@ func (d *regDB) coreStats(tip [32]byte) (string, error) {
 	result := sha256.Sum256(h.Sum(nil))
 	slices.Reverse(result[:])
 	return hex.EncodeToString(result[:]), nil
+}
+
+// Rebuild only the derived rows. The source history, undo, parent counts,
+// pool, generation, external receipt and floor have already been checked.
+// A failed directory comparison leaves the batch completely unpublished.
+func (d *regDB) repairCoins(c *regChain) error {
+	if !d.repair || d.fast || d.replayed != d.index.height {
+		return errState
+	}
+	batch := d.writes()
+	defer batch.Close()
+	if err := batch.DeleteRange([]byte{'c'}, []byte{'d'}, nil); err != nil {
+		return err
+	}
+	var writeErr error
+	dir, err := foldDirectory(c, func(k, v []byte) bool {
+		writeErr = batch.Set(k, v, nil)
+		return writeErr == nil
+	})
+	if writeErr != nil {
+		return writeErr
+	}
+	if err != nil || !dir.equal(d.index.live) {
+		return errState
+	}
+	if err = batch.Commit(pebble.Sync); err != nil {
+		return err
+	}
+	for i := range dir.buckets {
+		if _, err = d.readBucket(i); err != nil {
+			return err
+		}
+	}
+	d.coinWrites = dir.count
+	return nil
 }

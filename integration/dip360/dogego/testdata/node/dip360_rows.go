@@ -10,7 +10,6 @@ import (
 
 	"dogego/consensus"
 	"dogego/store"
-	"github.com/cockroachdb/pebble"
 )
 
 const regMaxRows = 1 << 21
@@ -75,7 +74,7 @@ func (rows regRows) seal(base [32]byte) [32]byte {
 	return [32]byte(h.Sum(nil))
 }
 
-func (rows regRows) delta(batch *pebble.Batch, old regRows) error {
+func (rows regRows) delta(batch *regWrites, old regRows) error {
 	for k, v := range rows {
 		if bytes.Equal(v, old[k]) {
 			continue

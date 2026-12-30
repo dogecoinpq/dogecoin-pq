@@ -24,6 +24,7 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Window                                                                   int
 	Outages, Recoveries                                                      int
 	AuditReceipt                                                             string
 	Disk                                                                     bool
