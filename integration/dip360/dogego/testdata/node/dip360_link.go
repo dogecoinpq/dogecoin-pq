@@ -59,7 +59,7 @@ type regReply struct {
 
 type regSession struct {
 	progress                                               *streamProgress
-	continued                                              int
+	continued, advance                                     int
 	paused                                                 bool
 	limit, reused, requests, peak, drains                  int
 	store                                                  *regDB
@@ -295,6 +295,16 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 		return nil
 	}
 	var err error
+	if q.Op == "advance" {
+		// Only an explicit one-peer request can publish a prefix. Once
+		// bootstrapped, use bounded delta commits against the active index.
+		if s.store == nil || q.Limit < 1 || q.Limit > regMaxHeight || len(s.blocks) != 0 && q.Limit > diskHeight {
+			return errors.New("advance size")
+		}
+		s.advance = q.Limit
+		defer func() { s.advance = 0 }()
+		return s.syncPort(q.Port, r)
+	}
 	if q.Op == "checkpoint" {
 		if q.Limit < indexSpan || q.Limit > 65536 || q.Limit%indexSpan != 0 {
 			return errors.New("checkpoint size")
