@@ -16,12 +16,57 @@ var ErrTemplate = errors.New("checksigpq: malformed or unsupported draft script 
 // transaction under the pinned draft. It reconstructs the digest from raw
 // transaction bytes and caller-supplied prevouts. It does not check other
 // signatures, amounts against the chain, activation, or block validity.
+//
+// For multi-input transactions, prefer ParseTransaction followed by
+// (*ParsedTx).VerifyInputs (or VerifyInputs) so aggregate transaction digests
+// are computed once in O(N) time instead of once per input.
 func VerifyInput(raw []byte, index int, prev []Prevout) error {
-	tx, err := parseTx(raw, index, prev)
+	tx, err := ParseTransaction(raw, prev)
 	if err != nil {
 		return err
 	}
-	code := prev[index].ScriptPubKey
+	return tx.VerifyInput(index)
+}
+
+// VerifyInputs parses raw and prev once, caches the shared DogecoinPQSighash
+// aggregate digests, and verifies every selected input index in order.
+// Empty, duplicate, or out-of-range indices are rejected with ErrTransaction.
+func VerifyInputs(raw []byte, prev []Prevout, indices []int) error {
+	tx, err := ParseTransaction(raw, prev)
+	if err != nil {
+		return err
+	}
+	return tx.VerifyInputs(indices)
+}
+
+// VerifyInputs verifies every selected input index on a pre-parsed transaction
+// using its shared O(N) aggregate hash cache.
+func (tx *ParsedTx) VerifyInputs(indices []int) error {
+	if tx == nil || len(indices) == 0 {
+		return ErrTransaction
+	}
+	seen := make([]bool, len(tx.inputs))
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(tx.inputs) || seen[idx] {
+			return ErrTransaction
+		}
+		seen[idx] = true
+	}
+	for _, idx := range indices {
+		if err := tx.VerifyInput(idx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyInput checks one canonical bare or P2SH input on a pre-parsed
+// transaction using its shared DogecoinPQSighash aggregate digest cache.
+func (tx *ParsedTx) VerifyInput(index int) error {
+	if tx == nil || index < 0 || index >= len(tx.inputs) {
+		return ErrTransaction
+	}
+	code := tx.prev[index].ScriptPubKey
 	script := tx.inputs[index].script
 	if len(code) == 23 && code[0] == 0xa9 && code[1] == 20 && code[22] == 0x87 {
 		// The standard redeem script is a final direct push of 41, 44 or 45 bytes.
@@ -65,7 +110,7 @@ func VerifyInput(raw []byte, index int, prev []Prevout) error {
 	if sig == nil || key == nil || len(r) != 0 {
 		return ErrTemplate
 	}
-	digest, err := tx.digest(index, prev, code, sig[sigSize])
+	digest, err := tx.digest(index, code, sig[sigSize])
 	if err != nil {
 		return err
 	}

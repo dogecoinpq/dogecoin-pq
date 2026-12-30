@@ -45,9 +45,11 @@ recomputing the digest. Each prevout must correspond to the input at the same
 index. Amounts are integer koinu. Prevouts are supplied, not fetched.
 
 This is a bounded offline reader. Raw bytes and the sum of supplied prevout
-script lengths are each limited to 1,000,000 bytes. Each invocation parses one
-transaction and checks one input. Rechecking many inputs needs a shared digest
-cache before node integration. A successful call says nothing about the other
+script lengths are each limited to 1,000,000 bytes. `VerifyInput` checks one
+input; for multi-input transactions, `ParseTransaction` + `(*ParsedTx).VerifyInputs`
+(or `VerifyInputs`) parses and defensively snapshots the transaction once and
+reuses the precomputed `DogecoinPQSighash` aggregate digests across all selected
+inputs in linear `O(N)` time. A successful call says nothing about unchecked
 inputs, chain state, amount conservation, lock time, double spending, activation
 or relay. The CLI command `verify-draft` remains signature-only.
 
