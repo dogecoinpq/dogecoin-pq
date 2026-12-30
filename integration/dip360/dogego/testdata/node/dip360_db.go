@@ -28,6 +28,10 @@ var errRollback = errors.New("Regtest checkpoint does not match independent rece
 // Keep immutable references and native coin rows from the last commit.
 // Per-height block bodies and ordered pool rows are updated in one sync batch.
 type regDB struct {
+	view                      pebble.Reader // immutable background snapshot, otherwise use db
+	fault                     error
+	buckets                   int
+	metaHash                  [32]byte
 	index                     *regIndex
 	reads, opened, coinWrites int
 
@@ -148,7 +152,7 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 	if err != nil {
 		return nil, errState
 	}
-	if len(value) > 41 && value[0] == 3 {
+	if len(value) > 41 && (value[0] == 3 || value[0] == 4) {
 		if len(value) > regMaxBlock {
 			closer.Close()
 			return nil, errState
@@ -289,6 +293,9 @@ func (d *regDB) finishFloor(floor []byte) error {
 }
 
 func (d *regDB) commit(c *regChain) error {
+	if d.fault != nil {
+		return errState
+	}
 	if d.epoch == ^uint64(0) {
 		return errState
 	}

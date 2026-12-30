@@ -40,8 +40,8 @@ unset GIT_INDEX_FILE
   if "$relay"; then
     go vet -mod=readonly -tags=dip360regtest ./node ./store
     go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
-    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|PeerRotation|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
-    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex PeerRotation EqualHeightOrder PageBoundary LongChainLimits; do
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|PeerRotation|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk PeerRotation EqualHeightOrder PageBoundary LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
@@ -58,6 +58,11 @@ if "$relay"; then
       grep -Eq '^CoreDecodedVerify +1000 +[0-9]+ ns/op' "$work/core.log"
       grep -Eq '^BenchmarkDogeGoDecodedVerify[[:space:]]+1000[[:space:]]+' "$work/go.log"
     done
+  fi
+  if [[ ${DIP360_MILLION:-} == 1 ]]; then
+    DIP360_CHAIN_NODE="$work/chain-node" \
+      go test -race -count=1 -timeout=180m -v -run '^TestDIP360DogeGoMillion$' ./integration/regtest | tee "$work/million.log"
+    grep -q '^--- PASS: TestDIP360DogeGoMillion ' "$work/million.log"
   fi
   DIP360_CHAIN_NODE="$work/chain-node" \
     go test -race -count=1 -timeout=40m -v -run '^TestDIP360DogeGoHundredThousand$' ./integration/regtest | tee "$work/scale.log"

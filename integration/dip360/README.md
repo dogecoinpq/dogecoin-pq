@@ -68,7 +68,7 @@ The second [integration test](../regtest/dip360_chainnode_test.go) builds
 a [headless executable](dogego/testdata/full/main.go) against the pinned
 DogeGo `node` package in the disposable checkout. Its [Regtest entry
 point](dogego/testdata/node/dip360_link.go) uses the upstream message
-reader and writer, wire codec, in-memory UTXO cache, pool, legacy script
+reader and writer, wire codec, native UTXO cache, pool, legacy script
 engine and proof-of-work functions. The stock network selector only
 supports public networks. This executable never calls the production
 `node.Run`, starts a wallet, loads user configuration, accepts remote
@@ -103,7 +103,10 @@ to it. The harness compares observations with Core after each transition.
    A third, isolated peer receives the confirmed history and alone
    mines two more blocks. Replace one original peer during live follow.
    Require both new bodies from the replacement while both original
-   nodes stay at height 66.
+   nodes stay at height 66. Disable networking on both temporary peers
+   and verify the receipt stays unchanged. Restore just the replacement
+   on its original port. Require automatic recovery to height 70 without
+   changing registration, then restart and compare the recovered state.
 
 ### Restart and 128-block fork
 
@@ -136,8 +139,7 @@ Pebble dependency in a fresh locked directory. A single synced batch
 updates the changed block suffix, ordered pool slots, live coins, spent
 coin undo records and generation metadata. The [store overlay](dogego/testdata/store/dip360_coins.go)
 uses the pinned native coin key and value codecs in the same database.
-The active coin cache stays in memory. A staged branch reads unchanged
-coins from the active cache. Its private writes and spent outpoints are
+A staged branch reads unchanged coins from its parent view. Its private writes and spent outpoints are
 published only after the entire winning branch validates.
 
 The [paged index](dogego/testdata/node/dip360_index.go) starts at
@@ -155,16 +157,47 @@ generation, network, tip, ordered pool and sorted native coins including
 their creation heights and coinbase flags. The Core compatibility digest
 alone omits those maturity fields.
 
-With an independent matching receipt, the node loads the live coins and
+With an independent matching receipt, v3 loads the live coins and
 11 recent bodies for the time window and rechecks the pool. A sparse
 locator reads verified pages. A reorg loads old bodies and undo rows on
 demand. Damage to cold history may surface only at first access. Without
 the receipt the node replays the full history and compares derived coins,
 undo and parent counts. Neither mode serves state before the receipt and
 local floor checks finish. The fast path avoids a full history scan.
-It still allocates height-indexed slots and reads all active coins.
-Receipt computation still sorts and visits that set. Incoming branches
-are staged in memory up to the experiment limits.
+Height-indexed slots remain in memory. The incoming branch, its writes
+and the atomic batch can grow with the initial sync or a long fork.
+
+### Disk-backed active coins and incremental receipts
+
+At height 4,096 or on a later commit, [v4](dogego/testdata/node/dip360_disk.go)
+adds 2,048 contiguous ranges of native coin keys. The high 11 bits of
+the transaction ID select the range. Its digest covers the range number,
+ordered outpoints, canonical values, heights and coinbase flags. Each
+range is limited to 8,192 rows and 16 MiB of values. The receipt commits
+to all counts and digests in addition to the history and pool. Migration
+computes the first directory from the verified coin view.
+
+With a matching external receipt, v4 reads the directory and 11 bodies,
+then resolves only the inputs required to recheck pending payments.
+Each lookup verifies the entire selected range, including for absence.
+A commit verifies and folds touched ranges and skips unchanged rows or
+transient outputs. The node releases the staging cache after the commit.
+Without a receipt, opening still replays history, compares native rows
+and recomputes the directory. A wrong receipt stops recovery.
+
+Ordinary status returns the receipt and coin count. The explicit
+`stats` command streams all ranges for Core's `hash_serialized`, whose
+preimage begins with the current tip. This full comparison is separate
+from the incremental local receipt. No consensus digest changes.
+
+The `audit` command starts one [background check](dogego/testdata/node/dip360_audit.go)
+against a Pebble snapshot. It verifies metadata, pool, active coins,
+parent counts, history pages, bodies and undo records. Status identifies
+the audited height and receipt even when the live tip has advanced.
+A detected error stops the node. Shutdown cancels and joins the reader.
+The check verifies stored bytes against the pinned directory. It does
+not replay scripts or repair a damaged database. Untouched damage can
+remain latent until a lookup or audit.
 
 A valid [v1 checkpoint](dogego/testdata/node/dip360_state.go) can seed a
 fresh database once. It is never used to repair a damaged database.
@@ -235,13 +268,16 @@ stops one of two live Core peers and requires a new block from the
 survivor without a controller switch. The harness replaces the missing
 peer with a third node during the same session and extends again.
 Another restart at 11,090 checks the spent and detached parent index and
-duplicate behavior at orphan capacity. Separate stream tests
+duplicate behavior at orphan capacity. A payment from a persisted coin
+and its child share a block. Check pool recovery, three native row changes,
+a one-block reorg, reconfirmation and a further restart. Separate stream tests
 interrupt a body batch and repeat a page across a continuation boundary.
 
-### 100,000-block sync
+### 100,000 and 1,000,000 blocks
 
 A separate wallet-free Core Regtest fixture generates a single chain.
-Its Regtest clock starts six hours behind wall time and advances one
+Its clock starts 1,600 seconds plus one fifth of the target height in
+seconds behind wall time and advances one
 second per five generated blocks at batch boundaries. This allows
 median time to advance without exceeding Core's two-hour future limit.
 Core returns to wall time before sync. Only this fixture
@@ -249,17 +285,22 @@ disables the repeated debug block-index walk during generation. Core
 still validates blocks and runs a level-4 check of the last 288 blocks.
 The 10,000-block test retains Core's default index checks.
 
-DogeGo downloads 50 nonempty header pages and their bodies over loopback.
+The standard test downloads 50 nonempty header pages over loopback.
+Set `DIP360_MILLION=1` when running `check.sh` with `--relay` to also
+generate one million blocks and download 500 nonempty header pages.
+Allow extra time, disk and memory for the full incoming branch. The
+larger case runs separately from routine CI.
 The controller compares tip, chainwork, coin count and serialized digest
 with Core. After a forced exit, startup must read 11 bodies and replay
-none. Appending block 100,001 must write one body and one native coin
-without loading more history. A second restart checks the new receipt.
+none. Appending one more block must write one body, one native coin and
+update one coin bucket without loading more historical bodies. A second
+restart checks the receipt before a full background integrity pass.
 Read counters measure logical block-body loads, not physical disk I/O.
 
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
-110,000 blocks after genesis, 96 MiB of active canonical blocks, 256 KiB
+1,001,000 blocks after genesis, 768 MiB of active canonical blocks, 256 KiB
 and 32 transactions per block, 28 native units per block and 32 pool
-entries. The database allows up to 262,144 combined coin and undo rows. The first 19
+entries. The database allows up to 2,097,152 combined coin and undo rows. The first 19
 blocks use direct scrypt proofs. From height 20 the only AuxPoW layout
 is Core Regtest's generated single-parent coinbase with empty branches.
 The target is fixed at `0x207fffff`. Rewards halve at 150-block intervals

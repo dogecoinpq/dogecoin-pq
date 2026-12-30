@@ -49,7 +49,7 @@ func (s *regSession) missing(raw []byte) []string {
 		if s.pool.ContainsTxID(parent) {
 			return nil
 		}
-		if coin, ok := s.coins.LookupOutpoint(in.PrevHash, in.PrevIdx); ok {
+		if coin, ok := s.lookup(in.PrevHash, in.PrevIdx); ok {
 			if coin.Coinbase && int64(len(s.ids))-coin.Height < 60 {
 				return nil
 			}

@@ -269,6 +269,9 @@ type regRetry struct{ misses, after int }
 
 func (s *regSession) mark(port uint16, failed bool) {
 	if !failed {
+		if s.retry[port].misses > 0 {
+			s.recoveries++
+		}
 		delete(s.retry, port)
 		return
 	}
@@ -313,7 +316,25 @@ func (s *regSession) poll() (int, error) {
 	for _, p := range plans {
 		s.mark(p.port, p.err != nil || p.failed)
 	}
+	if len(plans) > 0 {
+		s.updateOutage()
+	}
 	return detached, err
+}
+
+// A peer can be in backoff while another fails for the first time.
+// Count each transition once, using the last result for every active port.
+func (s *regSession) updateOutage() {
+	for _, p := range s.peers {
+		if s.retry[p].misses == 0 {
+			s.offline = false
+			return
+		}
+	}
+	if !s.offline && len(s.peers) > 0 {
+		s.outages++
+		s.offline = true
+	}
 }
 
 // A synchronized source has no suffix. At equal height it must not

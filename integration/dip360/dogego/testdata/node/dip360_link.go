@@ -4,6 +4,7 @@ package node
 
 import (
 	"bufio"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,11 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Outages, Recoveries                                                      int
+	Disk                                                                     bool
+	Resident, Buckets, Audited                                               int
+	Auditing                                                                 bool
+	AuditReceipt                                                             string
 	Opened, Reads, CoinWrites, Switches                                      int
 	Fast                                                                     bool
 	Replayed, Pages, Parallel                                                int
@@ -46,6 +52,8 @@ type regReply struct {
 }
 
 type regSession struct {
+	offline                                                bool
+	outages, recoveries                                    int
 	retry                                                  map[uint16]regRetry
 	round                                                  int
 	switches                                               int
@@ -267,6 +275,8 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 			s.switches++
 			return nil
 		}
+		s.offline = false
+		s.outages, s.recoveries = 0, 0
 		s.switches = 0
 		s.pages, s.parallel = 0, 0
 		s.polls, s.failures, s.autoBlocks, s.autoDetached, s.autoWritten = 0, 0, 0, 0, 0
@@ -356,11 +366,26 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	enc := json.NewEncoder(out)
+	ctx, cancel := context.WithCancel(context.Background())
+	var audit <-chan auditResult
+	var last auditResult
+	defer func() {
+		cancel()
+		if audit != nil {
+			<-audit
+		}
+	}()
 	for {
 		var q regCommand
 		var r regReply
 		auto := false
 		select {
+		case last = <-audit:
+			audit = nil
+			if last.err != nil {
+				return last.err
+			}
+			continue
 		case req, ok := <-requests:
 			if !ok {
 				return nil
@@ -378,8 +403,26 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
 		if auto {
 			r.Detached, err = s.poll()
+		} else if q.Op == "audit" {
+			if !s.disk || audit != nil {
+				err = errors.New("audit unavailable")
+			} else {
+				audit = db.startAudit(ctx)
+				err = nil
+			}
+		} else if q.Op == "stats" {
+			err = nil
+			if s.disk {
+				r.UTXO, err = db.coreStats(priorTip)
+				if err != nil {
+					return err
+				}
+			}
 		} else {
 			err = s.do(q, &r)
+		}
+		if db.fault != nil {
+			return db.fault
 		}
 		if err != nil {
 			r.Error = err.Error()
@@ -399,6 +442,7 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		r.Epoch, r.Receipt = db.epoch, hex.EncodeToString(db.seal[:])
 		r.Opened, r.Reads, r.CoinWrites, r.Switches = db.opened, db.reads, db.coinWrites, s.switches
 		r.Fast, r.Replayed, r.Pages, r.Parallel = db.fast, db.replayed, s.pages, s.parallel
+		r.Outages, r.Recoveries = s.outages, s.recoveries
 		r.Orphans = s.orphans.Count()
 		r.AutoWritten = s.autoWritten
 		r.Polls, r.Failures, r.AutoBlocks, r.AutoDetached = s.polls, s.failures, s.autoBlocks, s.autoDetached
@@ -409,9 +453,17 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		}
 		r.Candidate = mempool.TxIDDisplayHex(s.candidate)
 		r.Tip = mempool.TxIDDisplayHex(s.ids[r.Height])
-		r.Outputs = s.coins.Count()
+		r.Resident = s.coins.Count()
+		r.Outputs = r.Resident
+		r.Disk, r.Buckets = s.disk, db.buckets
+		r.Auditing, r.Audited, r.AuditReceipt = audit != nil, last.height, last.receipt
+		if s.disk {
+			r.Outputs = db.index.live.count
+		} else {
+			r.UTXO = s.coins.SerializedHashLE(s.ids[r.Height])
+		}
 		r.Work = pow.ChainworkHex(s.work)
-		r.UTXO = s.coins.SerializedHashLE(s.ids[r.Height])
+
 		ids, err := s.pool.RawMemPoolTxIDs()
 		if err != nil {
 			return err
