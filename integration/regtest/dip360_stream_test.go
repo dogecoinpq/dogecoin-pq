@@ -94,18 +94,26 @@ func (c *streamClient) restart(t *testing.T) {
 	if err := c.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	c.in.Close()
-	if c.cmd.Wait() == nil {
-		t.Fatal("expected forced exit")
+	// Keep stdin open until Wait reaps the process. Closing it here
+	// races signal delivery with a normal EOF shutdown.
+	killed := c.cmd
+	c.cmd = nil
+	err := killed.Wait()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || c.ctx.Err() != nil {
+		t.Fatalf("expected forced exit: %v", err)
 	}
-	if usage, ok := c.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("unexpected termination: %v", err)
+	}
+	if usage, ok := killed.ProcessState.SysUsage().(*syscall.Rusage); ok {
 		peak := usage.Maxrss
 		if runtime.GOOS == "linux" {
 			peak *= 1024
 		}
 		t.Logf("peer peak RSS at %d: %d bytes", old.Height, peak)
 	}
-	c.cmd = nil
 	c.launch(t)
 	r := c.ask(t, chainCommand{Op: "status"})
 	if !r.Fast || r.Replayed != 0 || r.Height != old.Height || r.Epoch != old.Epoch || !chainDigestEqual(r.Receipt, old.Receipt) || r.Downloaded != 0 || r.Disk && (r.Opened != 11 || r.Resident != 0) {
@@ -124,10 +132,14 @@ func (c *streamClient) match(t *testing.T, want forkObservation) {
 }
 
 func TestDIP360DogeGoSoak(t *testing.T) {
-	if os.Getenv("DIP360_SOAK") != "1" {
-		t.Skip("opt-in one-hour loopback test")
+	hours := 1
+	if os.Getenv("DIP360_SOAK") == "2" {
+		hours = 2
+	} else if os.Getenv("DIP360_SOAK") != "1" {
+		t.Skip("opt-in one or two hour loopback test")
 	}
-	c := startStreamClient(t, 80*time.Minute)
+	duration := time.Duration(hours) * time.Hour
+	c := startStreamClient(t, duration+30*time.Minute)
 	bin := os.Getenv("DOGECOIND_PQ")
 	var nodes [3]*node
 	var ports []uint16
@@ -142,7 +154,18 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 		ports = append(ports, addr.Port())
 	}
 	const initial = 4096 // exercise disk-backed lookups during outages
-	ids := mineBlocks(t, nodes[0], 19, 0)
+	var ids []string
+	var coins []nativeCoin
+	value := uint64(512 * testCoin)
+	if hours == 2 {
+		seed := startNode(t, bin, options{wallet: true, pq: true, dipVersion: 3})
+		seed.client.Timeout = 2 * time.Minute
+		ids, coins = fundNativeValue(t, seed, 3, []byte{1, 2}, value)
+		nodes[0].client.CloseIdleConnections()
+		transfer(t, seed, nodes[0], ids)
+	} else {
+		ids = mineBlocks(t, nodes[0], 19, 0)
+	}
 	for len(ids) < initial {
 		ids = append(ids, mineBlocks(t, nodes[0], min(256, initial-len(ids)), 1)...)
 	}
@@ -153,12 +176,13 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 	if !c.ask(t, chainCommand{Op: "sync", Port: ports[0]}).Disk {
 		t.Fatal("expected disk-backed state")
 	}
+	nodes[0].client.CloseIdleConnections()
 	c.match(t, observeFork(t, nodes[0]))
 	follow := func() { c.ask(t, chainCommand{Op: "follow", Ports: ports}) }
 	follow()
 	start := time.Now()
 	rounds, losses, restarts := 0, 0, 0
-	for time.Since(start) < time.Hour {
+	for time.Since(start) < duration {
 		leader := rounds % 3
 		outage := rounds%10 == 0
 		// A sleep can outlast Core's HTTP keep-alive. Drop idle test
@@ -183,7 +207,13 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 			losses++
 			nodes[leader].must(t, "setnetworkactive", nil, true)
 		}
+		var want []string
+		if hours == 2 {
+			want = sendMixed(t, nodes[leader], coins, value)
+			value -= testCoin
+		}
 		mined := mineBlocks(t, nodes[leader], 1, 1)
+		checkMixed(t, nodes[leader], mined[0], want)
 		awaitNode(t, "rotating leader", func() bool { return c.ask(t, chainCommand{Op: "status"}).Height == before.Height+1 })
 		if c.state.Epoch != before.Epoch+1 || outage && c.state.Recoveries <= before.Recoveries {
 			t.Fatal("failover accounting")
@@ -203,15 +233,18 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 			follow()
 			t.Logf("elapsed %s, rounds %d, full outages %d, restarts %d", time.Since(start).Round(time.Second), rounds, losses, restarts)
 		}
-		time.Sleep(min(30*time.Second, time.Hour-time.Since(start)))
+		time.Sleep(min(30*time.Second, duration-time.Since(start)))
 	}
 	c.ask(t, chainCommand{Op: "unfollow"})
 	for _, n := range nodes {
 		n.client.CloseIdleConnections()
 		c.match(t, observeFork(t, n))
 	}
-	if rounds < 60 || losses < 6 || restarts < 3 || c.state.Height != initial+rounds {
+	if rounds < 60*hours || losses < 6*hours || restarts < 3*hours || c.state.Height != initial+rounds {
 		t.Fatal("insufficient soak progress")
+	}
+	if hours == 2 {
+		t.Logf("%d confirmed mixed native payments during failover", rounds*2)
 	}
 	t.Logf("three peers agree at %d after %s, rounds %d, full outages %d, restarts %d", c.state.Height, time.Since(start).Round(time.Second), rounds, losses, restarts)
 }
@@ -254,4 +287,41 @@ func runStreamFork(t *testing.T, pair [2]forkObservation) {
 	}
 	c.match(t, pair[1])
 	t.Log("shorter peer cannot roll the winning chain back")
+}
+
+func TestDIP360DogeGoMixed(t *testing.T) {
+	if os.Getenv("DIP360_CHAIN_NODE") == "" {
+		t.Skip("requires isolated DogeGo executable")
+	}
+	height := 16384
+	if os.Getenv("DIP360_MIXED_MILLION") == "1" {
+		height = 1000000
+	}
+	runMixed(t, mixedFork(t, height))
+}
+
+func runMixed(t *testing.T, fork forkObservation) {
+	c := startStreamClient(t, 180*time.Minute)
+	initial := c.ask(t, chainCommand{Op: "status"})
+	limit := min(65536, fork.Height/2)
+	start := time.Now()
+	paused := c.ask(t, chainCommand{Op: "checkpoint", Port: fork.Port, Limit: limit})
+	if !paused.Paused || paused.Reused != 0 || paused.Downloaded != limit || paused.Requests != limit/64 || paused.Drains == 0 || paused.Written != 0 || paused.Height != 0 || paused.Epoch != initial.Epoch || !chainDigestEqual(paused.Receipt, initial.Receipt) {
+		t.Fatalf("checkpoint changed active state or fetch count: height=%d downloaded=%d reused=%d requests=%d drains=%d", paused.Height, paused.Downloaded, paused.Reused, paused.Requests, paused.Drains)
+	}
+	t.Logf("synced checkpoint after %d downloads, active height and receipt unchanged", limit)
+	c.restart(t)
+	r := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})
+	if r.Paused || r.Height != fork.Height || r.Reused != limit || r.Downloaded != fork.Height-limit || r.Written != fork.Height || r.Detached != 0 || !r.Disk || r.Resident != 0 || r.Window != 256 || r.Epoch != initial.Epoch+1 || r.PeakDirty < 4096 || r.PeakDirty > 4100 || r.Drains < fork.Height/4096 || r.Requests != (r.Downloaded+63)/64 {
+		t.Fatalf("resumed height=%d downloaded=%d reused=%d requests=%d dirty=%d drains=%d", r.Height, r.Downloaded, r.Reused, r.Requests, r.PeakDirty, r.Drains)
+	}
+	c.match(t, fork)
+	t.Logf("mixed Core match at %d: revalidated %d cached, downloaded %d after restart, %d total body requests, peak dirty %d, %d coin flushes, elapsed %s", r.Height, r.Reused, r.Downloaded, paused.Requests+r.Requests, r.PeakDirty, r.Drains, time.Since(start))
+	c.restart(t)
+	c.match(t, fork)
+	tip := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})
+	if tip.Downloaded != 0 || tip.Reused != 0 || tip.Requests != 0 || !chainDigestEqual(tip.Receipt, r.Receipt) {
+		t.Fatal("mixed restart downloaded history")
+	}
+	t.Logf("mixed receipt restart at %d, 11 historical reads, zero replay or redownload", tip.Height)
 }
