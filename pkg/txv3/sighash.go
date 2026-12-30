@@ -582,14 +582,8 @@ func ValidateBlockV3(txs []*Tx) error {
 		}
 		wtxids[i] = wtxid
 	}
-	if totalWeight > MaxBlockWeight {
-		return fmt.Errorf("%w: block weight %d > %d", ErrLimitsExceeded, totalWeight, MaxBlockWeight)
-	}
-	if totalBase > MaxBlockBaseBytes {
-		return fmt.Errorf("%w: block base bytes %d > %d", ErrLimitsExceeded, totalBase, MaxBlockBaseBytes)
-	}
-	if totalSigOps > MaxBlockPQSigOps {
-		return fmt.Errorf("%w: block PQ SigOps %d > %d", ErrLimitsExceeded, totalSigOps, MaxBlockPQSigOps)
+	if err := checkBlockBudgets(totalWeight, totalBase, totalSigOps); err != nil {
+		return err
 	}
 
 	root := ComputeWitnessMerkleRoot(wtxids)
@@ -607,6 +601,20 @@ func ValidateBlockV3(txs []*Tx) error {
 	}
 	if matches != 1 {
 		return fmt.Errorf("%w: expected exactly 1 dpqw commitment output, found %d", ErrInvalidCommitment, matches)
+	}
+	return nil
+}
+
+// Test each ceiling independently even when a different resource runs out first.
+func checkBlockBudgets(totalWeight, totalBase, totalSigOps int) error {
+	if totalWeight > MaxBlockWeight {
+		return fmt.Errorf("%w: block weight %d > %d", ErrLimitsExceeded, totalWeight, MaxBlockWeight)
+	}
+	if totalBase > MaxBlockBaseBytes {
+		return fmt.Errorf("%w: block base bytes %d > %d", ErrLimitsExceeded, totalBase, MaxBlockBaseBytes)
+	}
+	if totalSigOps > MaxBlockPQSigOps {
+		return fmt.Errorf("%w: block PQ SigOps %d > %d", ErrLimitsExceeded, totalSigOps, MaxBlockPQSigOps)
 	}
 	return nil
 }

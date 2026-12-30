@@ -30,6 +30,15 @@ inline bool DualEnabled()
            GetBoolArg("-pqregtest", false) && GetBoolArg("-pqdual", false);
 }
 
+// Explicitly incompatible with the original one-in/one-out Regtest rule.
+inline bool MultiEnabled()
+{
+    return DualEnabled() && GetBoolArg("-pqmultidual", false);
+}
+
+constexpr size_t MAX_DUAL_INPUTS = 8;
+constexpr size_t MAX_DUAL_OUTPUTS = 9;
+
 using PublicKey = std::array<unsigned char, 1312>;
 using Signature = std::array<unsigned char, 2420>;
 using Bytes = std::vector<unsigned char>;
@@ -102,10 +111,10 @@ inline bool ReadChunks(const CScript& script, CScript::const_iterator& it,
 
 // The standard legacy signature commits to the locking script and outputs.
 // Bind the PQ signature to that digest, the UTXO amount and exact ECDSA proof.
-inline uint256 DualDigest(const CTransaction& tx, const CTxOut& prev, const Bytes& ec)
+inline uint256 DualDigest(const CTransaction& tx, const CTxOut& prev, const Bytes& ec, unsigned int index)
 {
     static const unsigned char tag[] = "dogecoin-pq:dual-spend:v1";
-    const uint256 legacy = SignatureHash(prev.scriptPubKey, tx, 0, SIGHASH_ALL, prev.nValue, SIGVERSION_BASE);
+    const uint256 legacy = SignatureHash(prev.scriptPubKey, tx, index, SIGHASH_ALL, prev.nValue, SIGVERSION_BASE);
     CDataStream s(SER_NETWORK, PROTOCOL_VERSION);
     s << legacy << prev.nValue << ec;
     uint256 digest;
@@ -120,11 +129,21 @@ inline bool CheckDual(const CTransaction& tx, const CCoinsViewCache& inputs,
                       CValidationState& state, unsigned int& flags, bool& checkScripts)
 {
     if (!DualEnabled()) return true;
-    for (const auto& in : tx.vin) {
-        const CTxOut& prev = inputs.GetOutputFor(in);
-        if (!IsDual(prev.scriptPubKey)) continue;
-        if (tx.nVersion != 2 || tx.vin.size() != 1 || tx.vout.size() != 1 || tx.HasWitness())
+    size_t matched = 0;
+    for (const auto& in : tx.vin)
+        if (IsDual(inputs.GetOutputFor(in).scriptPubKey)) ++matched;
+    if (!matched) return true;
+    if (tx.nVersion != 2 || tx.HasWitness() || matched != tx.vin.size())
+        return state.Invalid(false, REJECT_INVALID, "bad-pq-shape");
+    if (matched != 1 || tx.vout.size() != 1) {
+        if (!MultiEnabled() || matched > MAX_DUAL_INPUTS || tx.vout.empty() ||
+            tx.vout.size() > MAX_DUAL_OUTPUTS ||
+            !std::all_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& out) { return IsDual(out.scriptPubKey); }))
             return state.Invalid(false, REJECT_INVALID, "bad-pq-shape");
+    }
+    for (unsigned int index = 0; index < tx.vin.size(); ++index) {
+        const auto& in = tx.vin[index];
+        const CTxOut& prev = inputs.GetOutputFor(in);
 
         auto it = in.scriptSig.begin();
         opcodetype op;
@@ -140,7 +159,7 @@ inline bool CheckDual(const CTransaction& tx, const CCoinsViewCache& inputs,
             return state.Invalid(false, REJECT_INVALID, "bad-pq-framing");
         if (CRYPTO_memcmp(KeyHash(pub).begin(), &prev.scriptPubKey[6], 32) != 0)
             return state.Invalid(false, REJECT_INVALID, "bad-pq-commitment");
-        const Verdict result = Verify44(pub, sig, DualDigest(tx, prev, ec));
+        const Verdict result = Verify44(pub, sig, DualDigest(tx, prev, ec, index));
         if (result == Verdict::Error) return state.Error("ML-DSA-44 provider error");
         if (result != Verdict::Valid)
             return state.Invalid(false, REJECT_INVALID, "bad-pq-signature");

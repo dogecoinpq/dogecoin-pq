@@ -16,10 +16,29 @@ jobs:
           go-version: "1.25"
       - name: Check public P2PQH and HD address vectors independently
         run: python3 tools/check_p2pqh_vectors.py
+      - name: Check the offline migration report schema
+        run: node --test tools/check_migration_view.mjs
       - name: Vet
         run: go vet ./...
       - name: Test (race)
         run: go test -race -count=1 -v ./...
+      - name: Test the Regtest signer over a raw pseudo-terminal
+        run: python3 tools/check_device_link.py
+      - name: Sample verification costs on one logical CPU
+        run: |
+          go version
+          set -eo pipefail
+          python3 -B tools/test_verification_budget.py
+          go test -run '^$' -bench '^BenchmarkBlockInputVerification$' -benchtime=300ms -count=3 -cpu=1 ./pkg/txv3 | tee "$RUNNER_TEMP/native.log"
+          python3 tools/verification_budget.py --budget-ms 100 < "$RUNNER_TEMP/native.log"
+      - name: Sample constrained verification costs without timing thresholds
+        run: |
+          set -eo pipefail
+          CGO_ENABLED=0 go test -tags purego -c -o "$RUNNER_TEMP/portable.test" ./pkg/txv3
+          GOMAXPROCS=1 GOMEMLIMIT=32MiB GODEBUG=cpu.all=off "$RUNNER_TEMP/portable.test" \
+            -test.run '^$' -test.bench '^BenchmarkBlockInputVerification$' \
+            -test.benchtime=300ms -test.count=3 -test.cpu=1 | tee "$RUNNER_TEMP/portable.log"
+          python3 tools/verification_budget.py --budget-ms 100 < "$RUNNER_TEMP/portable.log"
       - name: Build CLI
         run: go build ./cmd/dogepq
 
@@ -53,13 +72,13 @@ jobs:
     container: debian:13-slim
     permissions:
       contents: read
-    timeout-minutes: 25
+    timeout-minutes: 65
     steps:
       - name: Prepare isolated Core build dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential python3 ca-certificates curl git patch pkg-config libevent-dev libssl-dev \
+            build-essential python3 ca-certificates curl git patch pkg-config libevent-dev libssl-dev libdb5.3++-dev \
             libboost-system-dev libboost-filesystem-dev libboost-thread-dev \
             libboost-chrono-dev libboost-program-options-dev
       - uses: actions/checkout@v4
@@ -74,5 +93,100 @@ jobs:
           pkg-config --atleast-version=3.5 libcrypto
           c++ -std=c++14 tools/hd_fixture.cpp -lcrypto -o "$RUNNER_TEMP/hd-fixture"
           python3 tools/check_p2pqh_vectors.py --openssl-oracle "$RUNNER_TEMP/hd-fixture"
-      - name: Compare stock Core and the C++ PQ Regtest overlay
+          DOGEPQ_HD_ORACLE="$RUNNER_TEMP/hd-fixture" go test -count=1 -v -run '^TestDualHDOracle$' ./pkg/recovery
+          DOGEPQ_HD_ORACLE="$RUNNER_TEMP/hd-fixture" go test -count=1 -v -run '^TestDIP360HDOracle$' ./pkg/address
+      - uses: actions/checkout@v4
+        with:
+          repository: DogeGo-org/dogego
+          ref: b254eba01df70de189f5686a8820f77e1150badf
+          path: .dogego
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /core/go.mod
+            /core/go.sum
+            /core/DIPs/
+            /core/analytics/
+            /core/applog/
+            /core/autostart/
+            /core/blockstats/
+            /core/bloom/
+            /core/chain/
+            /core/childproc/
+            /core/clock/
+            /core/config/
+            /core/consensus/
+            /core/diskspace/
+            /core/docs/
+            /core/extensions/
+            /core/founder/
+            /core/httptls/
+            /core/ibdconvergence/
+            /core/launch/
+            /core/mempool/
+            /core/mempressure/
+            /core/mining/
+            /core/netfw/
+            /core/node/
+            /core/offlinegate/
+            /core/operational/
+            /core/p2p/
+            /core/pools/
+            /core/pow/
+            /core/pqcrypto/
+            /core/primitives/
+            /core/rpc/
+            /core/runner/
+            /core/secp256k1/
+            /core/signer/
+            /core/store/
+            /core/ui/
+            /core/version/
+            /core/wallet/
+            /core/walletmigration/
+            /core/wire/
+            /core/zmqnotify/
+            /core/third_party/go-falcon/
+            !/core/extensions/catalog/*/dist/
+            !/core/node/*_test.go
+      - name: Compare stock Core, the C++ overlay and the DogeGo Regtest peer
+        env:
+          DIP360_DOGEGO: .dogego
         run: bash integration/regtest/core/run-linux.sh
+
+  dogego-interop:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: actions/checkout@v4
+        with:
+          repository: DogeGo-org/dogego
+          ref: b254eba01df70de189f5686a8820f77e1150badf
+          path: .dogego
+          persist-credentials: false
+          sparse-checkout: |
+            core/analytics
+            core/applog
+            core/chain
+            core/clock
+            core/consensus
+            core/mempool
+            core/pow
+            core/pqcrypto
+            core/primitives
+            core/secp256k1
+            core/store
+            core/third_party/go-falcon
+            core/version
+            core/wire
+      - name: Compare pinned DogeGo wire and consensus behavior
+        run: bash integration/dip360/dogego/check.sh .dogego -cpu=1 -bench='RoundTrip|DecodedVerify' -benchtime=1000x
