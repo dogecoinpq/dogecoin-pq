@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"testing"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 func TestContextBoundariesAndDefaultContextParity(t *testing.T) {
@@ -103,11 +105,43 @@ func TestHybridScalarOverflowZeroAndInvalidCurvePoint(t *testing.T) {
 		}
 	}
 
-	// Private key with secp256k1 scalar == N MUST fail Sign with ErrInvalidKeySize.
+	// Private key with secp256k1 scalar == N or == 0 MUST fail Sign with ErrInvalidKeySize.
 	badPriv := bytes.Clone(kp.PrivateKey)
 	copy(badPriv[:32], orderN)
 	if _, err := Sign(AlgHybridSecp256k1MLDSA44, badPriv, msg, ctx); !errors.Is(err, ErrInvalidKeySize) {
 		t.Fatalf("Sign(scalar == N) err = %v, want ErrInvalidKeySize", err)
+	}
+	zeroPriv := bytes.Clone(kp.PrivateKey)
+	copy(zeroPriv[:32], zero32)
+	if _, err := Sign(AlgHybridSecp256k1MLDSA44, zeroPriv, msg, ctx); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Sign(scalar == 0) err = %v, want ErrInvalidKeySize", err)
+	}
+
+	// High-S malleable ECDSA component (s' = N - s > N/2) MUST be rejected.
+	highS := bytes.Clone(sig)
+	var s secp256k1.ModNScalar
+	s.SetByteSlice(highS[32:64])
+	s.Negate()
+	sBytes := s.Bytes()
+	copy(highS[32:64], sBytes[:])
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, kp.PublicKey, msg, highS, ctx); err != nil || ok {
+		t.Fatalf("Verify(high-S) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Uncompressed 0x04 prefix on 33-byte slot MUST fail Verify with ErrInvalidKeySize.
+	uncompPub := bytes.Clone(kp.PublicKey)
+	uncompPub[0] = 0x04
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, uncompPub, msg, sig, ctx); ok || !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Verify(0x04 prefix) = (%v, %v), want (false, ErrInvalidKeySize)", ok, err)
+	}
+
+	// Off-curve compressed point (x = 5 -> 5^3 + 7 = 132 is non-residue mod p) MUST fail Verify.
+	offCurvePub := bytes.Clone(kp.PublicKey)
+	offCurvePub[0] = 0x02
+	clear(offCurvePub[1:secp256k1PubKeySize])
+	offCurvePub[32] = 0x05
+	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, offCurvePub, msg, sig, ctx); ok || !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("Verify(off-curve x=5) = (%v, %v), want (false, ErrInvalidKeySize)", ok, err)
 	}
 
 	// Compressed pubkey with x >= field prime p (0x02 || 0xff*32) MUST fail Verify with ErrInvalidKeySize.
@@ -118,6 +152,47 @@ func TestHybridScalarOverflowZeroAndInvalidCurvePoint(t *testing.T) {
 	}
 	if ok, err := Verify(AlgHybridSecp256k1MLDSA44, badPub, msg, sig, ctx); ok || !errors.Is(err, ErrInvalidKeySize) {
 		t.Fatalf("Verify(x >= p) = (%v, %v), want (false, ErrInvalidKeySize)", ok, err)
+	}
+}
+
+func TestParseAlgorithmAliasesAndCrossAlgorithmIsolation(t *testing.T) {
+	aliases := map[string]AlgorithmID{
+		"hybrid-mldsa44":    AlgHybridSecp256k1MLDSA44,
+		" Hybrid ":          AlgHybridSecp256k1MLDSA44,
+		"secp256k1+mldsa44": AlgHybridSecp256k1MLDSA44,
+		"ML-DSA-44":         AlgMLDSA44,
+		"dilithium2":        AlgMLDSA44,
+		"ml-dsa-65":         AlgMLDSA65,
+		"DILITHIUM3":        AlgMLDSA65,
+		"slh-dsa-sha2-128s": AlgSLHDSASHA2128s,
+		"sphincs+":          AlgSLHDSASHA2128s,
+	}
+	for raw, want := range aliases {
+		got, err := ParseAlgorithm(raw)
+		if err != nil || got != want {
+			t.Fatalf("ParseAlgorithm(%q) = (0x%02x, %v), want 0x%02x", raw, byte(got), err, byte(want))
+		}
+	}
+	for _, bad := range []string{"", "   ", "fn-dsa-512", "falcon-512", "ml-dsa-87", "ecdsa"} {
+		if _, err := ParseAlgorithm(bad); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("ParseAlgorithm(%q) err = %v, want ErrUnsupportedAlgorithm", bad, err)
+		}
+	}
+
+	// Cross-algorithm key/sig substitution must always fail cleanly.
+	msg := []byte("cross-alg isolation")
+	kp44, err := GenerateKey(AlgMLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig44, err := Sign(AlgMLDSA44, kp44.PrivateKey, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []AlgorithmID{AlgMLDSA65, AlgSLHDSASHA2128s, AlgHybridSecp256k1MLDSA44} {
+		if ok, err := Verify(other, kp44.PublicKey, msg, sig44, nil); ok || err == nil {
+			t.Fatalf("Verify(0x%02x with ML-DSA-44 key/sig) = (%v, %v), want rejection", byte(other), ok, err)
+		}
 	}
 }
 
