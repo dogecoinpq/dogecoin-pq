@@ -104,6 +104,7 @@ func launchCore(t *testing.T, bin string, enablePQ bool) *node {
 }
 
 type options struct {
+	bulkIndex                          bool
 	dipLimits, dipDynamic, dipScale    bool
 	dipPersist                         bool
 	strippedRPC, benchLog              bool
@@ -190,6 +191,11 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		cmd.Args = append(cmd.Args, "-listen=1", "-bind="+peer, "-onlynet=ipv4")
 	} else {
 		cmd.Args = append(cmd.Args, "-listen=0")
+	}
+	if opts.bulkIndex {
+		// Only the isolated bulk fixture skips Core's quadratic debug
+		// index walk. Keep all block validity and mempool checks enabled.
+		cmd.Args = append(cmd.Args, "-checkblockindex=0")
 	}
 	if opts.benchLog {
 		cmd.Args = append(cmd.Args, "-debug=bench")

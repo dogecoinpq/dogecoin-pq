@@ -1,0 +1,257 @@
+//go:build darwin || linux
+
+package regtest
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type streamClient struct {
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	enc      *json.Encoder
+	dec      *json.Decoder
+	dir, bin string
+	state    chainReply
+	ctx      context.Context
+}
+
+func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
+	t.Helper()
+	bin := os.Getenv("DIP360_CHAIN_NODE")
+	if bin == "" {
+		t.Skip("requires isolated DogeGo executable")
+	}
+	if !filepath.IsAbs(bin) {
+		t.Fatal("absolute executable required")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	c := &streamClient{dir: dir, bin: bin, ctx: ctx}
+	t.Cleanup(func() {
+		defer cancel()
+		if c.cmd != nil {
+			c.in.Close()
+			if err := c.cmd.Wait(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	c.launch(t)
+	return c
+}
+func (c *streamClient) launch(t *testing.T) {
+	t.Helper()
+	cmd := exec.CommandContext(c.ctx, c.bin)
+	cmd.Env = []string{"GOMAXPROCS=2", "DIP360_RECEIPT=" + c.state.Receipt}
+	cmd.Dir = c.dir
+	cmd.Stderr = os.Stderr
+	w, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	c.cmd, c.in, c.enc, c.dec = cmd, w, json.NewEncoder(w), json.NewDecoder(r)
+}
+func (c *streamClient) ask(t *testing.T, q chainCommand) chainReply {
+	t.Helper()
+	if err := c.enc.Encode(q); err != nil {
+		t.Fatal(err)
+	}
+	var r chainReply
+	if err := c.dec.Decode(&r); err != nil {
+		t.Fatal(q.Op, err)
+	}
+	if r.Error != "" || r.Epoch == 0 || r.Epoch < c.state.Epoch || len(r.Receipt) != 64 ||
+		(r.Epoch == c.state.Epoch && !chainDigestEqual(c.state.Receipt, r.Receipt)) {
+		t.Fatalf("invalid state after %s: %s", q.Op, r.Error)
+	}
+	c.state = r
+	return r
+}
+func (c *streamClient) restart(t *testing.T) {
+	t.Helper()
+	old := c.state
+	if err := c.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	c.in.Close()
+	if c.cmd.Wait() == nil {
+		t.Fatal("expected forced exit")
+	}
+	if usage, ok := c.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+		peak := usage.Maxrss
+		if runtime.GOOS == "linux" {
+			peak *= 1024
+		}
+		t.Logf("peer peak RSS at %d: %d bytes", old.Height, peak)
+	}
+	c.cmd = nil
+	c.launch(t)
+	r := c.ask(t, chainCommand{Op: "status"})
+	if !r.Fast || r.Replayed != 0 || r.Height != old.Height || r.Epoch != old.Epoch || !chainDigestEqual(r.Receipt, old.Receipt) || r.Downloaded != 0 || r.Disk && (r.Opened != 11 || r.Resident != 0) {
+		t.Fatal("stream restart")
+	}
+}
+func (c *streamClient) match(t *testing.T, want forkObservation) {
+	t.Helper()
+	r := c.state
+	if r.Disk {
+		r = c.ask(t, chainCommand{Op: "stats"})
+	}
+	if r.Height != want.Height || r.Outputs != want.Outputs || r.Work != want.Work || !chainDigestEqual(r.Tip, want.Tip) || !chainDigestEqual(r.UTXO, want.UTXO) {
+		t.Fatalf("stream mismatch at height %d, expected %d", r.Height, want.Height)
+	}
+}
+
+func TestDIP360DogeGoSoak(t *testing.T) {
+	if os.Getenv("DIP360_SOAK") != "1" {
+		t.Skip("opt-in one-hour loopback test")
+	}
+	c := startStreamClient(t, 80*time.Minute)
+	bin := os.Getenv("DOGECOIND_PQ")
+	var nodes [3]*node
+	var ports []uint16
+	for i := range nodes {
+		n := startNode(t, bin, options{pq: true, dipVersion: 3, listen: true, bulkIndex: true})
+		n.client.Timeout = 2 * time.Minute
+		nodes[i] = n
+		addr := netip.MustParseAddrPort(n.peer)
+		if !addr.Addr().IsLoopback() {
+			t.Fatal("loopback only")
+		}
+		ports = append(ports, addr.Port())
+	}
+	const initial = 4096 // exercise disk-backed lookups during outages
+	ids := mineBlocks(t, nodes[0], 19, 0)
+	for len(ids) < initial {
+		ids = append(ids, mineBlocks(t, nodes[0], min(256, initial-len(ids)), 1)...)
+	}
+	for _, n := range nodes[1:] {
+		n.client.CloseIdleConnections()
+		transfer(t, nodes[0], n, ids)
+	}
+	if !c.ask(t, chainCommand{Op: "sync", Port: ports[0]}).Disk {
+		t.Fatal("expected disk-backed state")
+	}
+	c.match(t, observeFork(t, nodes[0]))
+	follow := func() { c.ask(t, chainCommand{Op: "follow", Ports: ports}) }
+	follow()
+	start := time.Now()
+	rounds, losses, restarts := 0, 0, 0
+	for time.Since(start) < time.Hour {
+		leader := rounds % 3
+		outage := rounds%10 == 0
+		// A sleep can outlast Core's HTTP keep-alive. Drop idle test
+		// connections instead of retrying any state-changing RPC.
+		for _, n := range nodes {
+			n.client.CloseIdleConnections()
+		}
+		before := c.ask(t, chainCommand{Op: "status"})
+		for i, n := range nodes {
+			if outage || i != leader {
+				n.must(t, "setnetworkactive", nil, false)
+			}
+		}
+		if outage {
+			awaitNode(t, "all peers unavailable", func() bool {
+				r := c.ask(t, chainCommand{Op: "status"})
+				if !chainDigestEqual(r.Receipt, before.Receipt) {
+					t.Fatal("outage advanced state")
+				}
+				return r.Outages > before.Outages
+			})
+			losses++
+			nodes[leader].must(t, "setnetworkactive", nil, true)
+		}
+		mined := mineBlocks(t, nodes[leader], 1, 1)
+		awaitNode(t, "rotating leader", func() bool { return c.ask(t, chainCommand{Op: "status"}).Height == before.Height+1 })
+		if c.state.Epoch != before.Epoch+1 || outage && c.state.Recoveries <= before.Recoveries {
+			t.Fatal("failover accounting")
+		}
+		c.match(t, observeFork(t, nodes[leader]))
+		for i, n := range nodes {
+			if i != leader {
+				transfer(t, nodes[leader], n, mined)
+				n.must(t, "setnetworkactive", nil, true)
+			}
+		}
+		rounds++
+		if rounds%20 == 0 {
+			c.ask(t, chainCommand{Op: "unfollow"})
+			c.restart(t)
+			restarts++
+			follow()
+			t.Logf("elapsed %s, rounds %d, full outages %d, restarts %d", time.Since(start).Round(time.Second), rounds, losses, restarts)
+		}
+		time.Sleep(min(30*time.Second, time.Hour-time.Since(start)))
+	}
+	c.ask(t, chainCommand{Op: "unfollow"})
+	for _, n := range nodes {
+		n.client.CloseIdleConnections()
+		c.match(t, observeFork(t, n))
+	}
+	if rounds < 60 || losses < 6 || restarts < 3 || c.state.Height != initial+rounds {
+		t.Fatal("insufficient soak progress")
+	}
+	t.Logf("three peers agree at %d after %s, rounds %d, full outages %d, restarts %d", c.state.Height, time.Since(start).Round(time.Second), rounds, losses, restarts)
+}
+
+func TestDIP360DogeGoStream(t *testing.T) {
+	if os.Getenv("DIP360_CHAIN_NODE") == "" {
+		t.Skip("requires Regtest node")
+	}
+	depth := 16384
+	if os.Getenv("DIP360_DEEP_MILLION") == "1" {
+		depth = 1000000
+	}
+	runStreamFork(t, makeForkPair(t, depth))
+}
+func runStreamFork(t *testing.T, pair [2]forkObservation) {
+	timeout := 25 * time.Minute
+	if pair[0].Height >= 1000000 {
+		timeout = 150 * time.Minute
+	}
+	c := startStreamClient(t, timeout)
+	if pair[0].Height+1 != pair[1].Height || chainDigestEqual(pair[0].First, pair[1].First) {
+		t.Fatal("fork depth")
+	}
+	for i, want := range pair {
+		started := time.Now()
+		r := c.ask(t, chainCommand{Op: "sync", Port: want.Port})
+		if r.Height != want.Height || r.Detached != i*pair[0].Height || r.Downloaded != want.Height || r.Written != want.Height || r.Pages != (want.Height+1999)/2000 || r.Window != 256 || !r.Disk || r.Resident != 0 {
+			t.Fatalf("height=%d detached=%d downloads=%d writes=%d pages=%d window=%d", r.Height, r.Detached, r.Downloaded, r.Written, r.Pages, r.Window)
+		}
+		c.match(t, want)
+		t.Logf("Core match at %d: detached=%d, downloaded=%d, pages=%d, window=%d, elapsed=%s", r.Height, r.Detached, r.Downloaded, r.Pages, r.Window, time.Since(started))
+		c.restart(t)
+		c.match(t, want)
+		t.Logf("receipt restart at %d: 11 historical reads, zero replay", r.Height)
+	}
+	last := c.state
+	shorter := c.ask(t, chainCommand{Op: "sync", Port: pair[0].Port})
+	if shorter.Downloaded != 0 || !chainDigestEqual(shorter.Receipt, last.Receipt) {
+		t.Fatal("shorter fork changed chain")
+	}
+	c.match(t, pair[1])
+	t.Log("shorter peer cannot roll the winning chain back")
+}

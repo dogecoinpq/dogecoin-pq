@@ -3,6 +3,7 @@
 #include "pqdip360.h"
 #include "policy/policy.h"
 #include "utilstrencodings.h"
+#include "validation.h"
 #include <univalue.h>
 #include <algorithm>
 #include <chrono>
@@ -60,7 +61,7 @@ static CMutableTransaction Parse(const Bytes& raw)
     return tx;
 }
 
-// Reuse the stripped transaction, but the earlier digest-only fixture
+// Reuse the signed transaction, but the earlier digest-only fixture
 // has synthetic repeated-byte programs, not the signed fixture's keys.
 static void Digests(const CTransaction& tx, const UniValue& hashes)
 {
@@ -164,6 +165,14 @@ try {
     if (argc == 4) {
         Measure("CoreRoundTrip", [&] { Require(Encode(Parse(raw)) == raw, "round trip"); });
         Measure("CoreDecodedCheck", [&] { Check(tx, view, true); });
+        // Same workload as BenchmarkDogeGoDecodedVerify. Retain the
+        // narrower CoreDecodedCheck above for historical comparisons.
+        Measure("CoreDecodedVerify", [&] {
+            CValidationState state;
+            Require(CheckTransaction(tx, state, true), "context-free checks");
+            Require(view.GetValueIn(tx)-tx.GetValueOut() == 100, "fee");
+            Check(tx, view, true);
+        });
     }
     return 0;
 } catch (const std::exception& e) {
