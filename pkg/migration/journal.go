@@ -30,11 +30,13 @@ var ErrJournal = errors.New("migration: journal unavailable, inconsistent or sta
 // or a previously saved digest for a checked read, append or export.
 type JournalRequest struct {
 	Directory, PlanID, Head string
+	Anchor                  string // Optional independent private receipt directory.
 	Append                  io.Reader
 	Restore                 string
 }
 
 type JournalStatus struct {
+	Anchored      bool    `json:"anchored,omitempty"`
 	Count         int     `json:"count"`
 	Head          string  `json:"head"`
 	InspectedOnly bool    `json:"inspect_only"`
@@ -54,7 +56,7 @@ func privateRoot(path string) (*os.Root, error) {
 		return nil, ErrJournal
 	}
 	actual, err := root.Stat(".")
-	if err != nil || !os.SameFile(info, actual) {
+	if err != nil || actual.Mode().Perm() != 0700 || !os.SameFile(info, actual) {
 		root.Close()
 		return nil, ErrJournal
 	}
@@ -64,6 +66,22 @@ func privateRoot(path string) (*os.Root, error) {
 // JournalRegtest verifies the complete chain before returning or appending.
 // Errors after publishing may leave a committed record: inspect before retry.
 func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
+	var previous *Checkpoint
+	return journal(req, key, "", "dogecoin-pq:journal:regtest:v1\x00", func(data []byte) (*Report, error) {
+		var c Checkpoint
+		if readDocument(bytes.NewReader(data), maxSnapshot, 5, &c) != nil {
+			return nil, ErrJournal
+		}
+		report, err := checkSnapshot(&c, req.PlanID)
+		if err != nil || !continuous(previous, &c) {
+			return nil, ErrJournal
+		}
+		previous = &c
+		return report, nil
+	})
+}
+
+func journal(req JournalRequest, key []byte, parent, domain string, validate func([]byte) (*Report, error)) (*JournalStatus, error) {
 	if len(key) != 32 || len(req.PlanID) != 64 || req.Head == "" || (req.Append != nil && req.Restore != "") ||
 		(req.Head == "inspect" && (req.Append != nil || req.Restore != "")) {
 		return nil, ErrJournal
@@ -107,16 +125,28 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 	if count > maxRecords {
 		return nil, ErrJournal
 	}
+	var receipts *receiptLog
+	if req.Anchor != "" {
+		receipts, err = openReceipts(req, count, plan, key)
+		if err != nil {
+			return nil, err
+		}
+		defer receipts.close()
+	} else if req.Head == "anchored" {
+		return nil, ErrAnchor
+	}
 	status := &JournalStatus{Head: "empty", InspectedOnly: req.Head == "inspect"}
 	var prev [32]byte
-	var previous *Checkpoint
 	var latest []byte
 	defer func() { clear(latest) }()
 	total := 0
 	for seq := 1; seq <= count+1; seq++ {
 		appending := seq > count
 		if appending {
-			if !status.InspectedOnly && !(req.Head == "empty" && count == 0) && !sameID(req.Head, status.Head) {
+			if parent != "" && !sameID(parent, status.Head) {
+				return nil, ErrJournal
+			}
+			if req.Head != "anchored" && !status.InspectedOnly && !(req.Head == "empty" && count == 0) && !sameID(req.Head, status.Head) {
 				return nil, ErrJournal
 			}
 			if req.Append == nil {
@@ -127,7 +157,7 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 			}
 		}
 		name := fmt.Sprintf("%06d.dpqj", seq)
-		aad := append([]byte("dogecoin-pq:journal:regtest:v1\x00"), plan...)
+		aad := append([]byte(domain), plan...)
 		aad = binary.BigEndian.AppendUint32(aad, uint32(seq))
 		aad = append(aad, prev[:]...)
 		clear(latest)
@@ -152,12 +182,8 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 		if total > maxJournalSize {
 			return nil, ErrJournal
 		}
-		var c Checkpoint
-		if readDocument(bytes.NewReader(latest), maxSnapshot, 5, &c) != nil {
-			return nil, ErrJournal
-		}
-		report, err := checkSnapshot(&c, req.PlanID)
-		if err != nil || !continuous(previous, &c) {
+		report, err := validate(latest)
+		if err != nil {
 			return nil, ErrJournal
 		}
 		if appending && publishRecord(root, name, sealed) != nil {
@@ -168,8 +194,16 @@ func JournalRegtest(req JournalRequest, key []byte) (*JournalStatus, error) {
 		h.Write(aad)
 		h.Write(sealed)
 		prev = [32]byte(h.Sum(nil))
+		if receipts != nil && receipts.check(seq, prev) != nil {
+			return nil, ErrAnchor
+		}
 		status.Count, status.Head, status.Report = seq, hex.EncodeToString(prev[:]), report
-		previous = &c
+	}
+	if receipts != nil {
+		if err := receipts.commit(); err != nil {
+			return nil, err
+		}
+		status.Anchored = true
 	}
 	if req.Restore != "" {
 		if status.Count == 0 || filepath.Clean(req.Restore) != req.Restore || strings.HasPrefix(filepath.Base(req.Restore), ".pending-") || strings.HasSuffix(req.Restore, ".dpqj") {
@@ -219,7 +253,7 @@ func readRecord(root *os.Root, name string, limit int) ([]byte, error) {
 	}
 	defer f.Close()
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(st, actual) {
+	if err != nil || actual.Mode().Perm() != 0600 || !os.SameFile(st, actual) {
 		return nil, ErrJournal
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))

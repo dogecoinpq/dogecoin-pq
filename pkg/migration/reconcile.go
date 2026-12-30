@@ -66,9 +66,16 @@ func checkSnapshot(c *Checkpoint, expected string) (*Report, error) {
 	if err != nil || !sameID(expected, plan.Digest) || len(c.Observations) != len(plan.Batches) {
 		return nil, ErrCheckpoint
 	}
+	return checkObservations(plan.Batches, c.Observations)
+}
+
+func checkObservations(batches []Batch, observations []Observation) (*Report, error) {
+	if len(batches) == 0 || len(batches) != len(observations) {
+		return nil, ErrCheckpoint
+	}
 	report := &Report{AllConfirmed: true}
-	for i, b := range plan.Batches {
-		o := c.Observations[i]
+	for i, b := range batches {
+		o := observations[i]
 		if len(o.Inputs) != len(b.Inputs) || o.InPool == nil || o.Confirmations == nil || o.WasConfirmed == nil {
 			return nil, ErrCheckpoint
 		}
