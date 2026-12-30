@@ -24,6 +24,8 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Fast                                                                     bool
+	Replayed, Pages, Parallel                                                int
 	Epoch                                                                    uint64
 	Receipt                                                                  string
 	Written, Orphans, Polls, Failures, AutoBlocks, AutoDetached, AutoWritten int
@@ -86,7 +88,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 		t.Helper()
 		var ids []string
 		for count > 0 {
-			batch := min(count, 64)
+			batch := min(count, 32)
 			ids = append(ids, mineBlocks(t, n, batch, 1)...)
 			count -= batch
 		}
@@ -104,7 +106,13 @@ func runDogeGoChain(t *testing.T, depth int) {
 	a, b := startNode(t, bin, opts), startNode(t, bin, opts)
 	history, coins := fundNativeSchemes(t, a, 3, []byte{1, 2, 1})
 	transfer(t, a, b, history)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	limit := 6 * time.Minute
+	if scale {
+		// Keep Core's full Regtest index consistency checks enabled during
+		// bulk generation. Debug builds visit the growing index repeatedly.
+		limit = 16 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -218,6 +226,9 @@ func runDogeGoChain(t *testing.T, depth int) {
 		launch()
 		restored := ask(chainCommand{Op: "status"}, "")
 		match(n, restored)
+		if !restored.Fast || restored.Replayed != 0 || restored.Epoch != before.Epoch || !chainDigestEqual(restored.Receipt, before.Receipt) {
+			t.Fatal("receipt-bound fast start")
+		}
 		if !chainPool(restored.Pool, before.Pool) || restored.Downloaded != 0 {
 			t.Fatal("offline pool recovery")
 		}
@@ -226,7 +237,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 		if synced.Downloaded != 0 || !chainPool(synced.Pool, before.Pool) {
 			t.Fatal("redundant download")
 		}
-		t.Logf("offline recovery at %d, %d pool entries, no block redownload", restored.Height, len(restored.Pool))
+		t.Logf("zero blocks replayed, offline recovery at %d, %d pool entries, no block redownload", restored.Height, len(restored.Pool))
 	}
 	submit := func(n *node, tx nativeTx) string {
 		t.Helper()
@@ -265,17 +276,25 @@ func runDogeGoChain(t *testing.T, depth int) {
 		// Neither invalid signatures nor queued orphans may enter a durable pool.
 		bad := bytes.Clone(invalidated[0].wire)
 		bad[invalidated[0].sigStart] ^= 1
+		// This sibling competes with the valid child but is also
+		// waiting on an unrelated unknown parent.
+		shared, unknown := coins[1], coins[0]
+		shared.point = [36]byte{}
+		h := hash256(second.stripped)
+		copy(shared.point[:], h[:])
+		unknown.point[0] ^= 1
+		sibling := nativeSpendValue(t, []nativeCoin{shared, unknown}, 9*testCoin, 1, 1)
 		prior := epoch
-		for i, raw := range [][]byte{bad, survivors[2].wire, survivors[1].wire, survivors[1].wire} {
+		for i, raw := range [][]byte{bad, survivors[2].wire, survivors[1].wire, sibling.wire, survivors[1].wire} {
 			r := ask(chainCommand{Op: "offer", Raw: raw}, "")
-			if r.Orphans != min(i+1, 3) || len(r.Pool) != 0 || r.Epoch != prior {
+			if r.Orphans != min(i+1, 4) || len(r.Pool) != 0 || r.Epoch != prior {
 				t.Fatal("orphan quarantine")
 			}
 		}
 	}
 	firstID := submit(a, first)
 	got := ask(chainCommand{Op: "receive"}, "")
-	if scale && got.Orphans != 2 {
+	if scale && got.Orphans != 3 {
 		t.Fatal("invalid orphan promoted or retained")
 	}
 	if !bytes.Equal(got.Received, first.wire) || len(got.Pool) != 1 || !chainDigestEqual(got.Pool[0], firstID) {
@@ -305,7 +324,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	if deep {
 		if scale {
-			t.Log("orphans: duplicate deduplicated, bad signature discarded, two descendants promoted in parent order")
+			t.Log("orphans: duplicate deduplicated, bad signature discarded, two descendants promoted in parent order, conflicting multi-input sibling evicted")
 		}
 		bad := bytes.Clone(survivors[1].wire)
 		bad[survivors[1].sigStart] ^= 1
@@ -352,10 +371,22 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	otherID := submit(b, conflict)
 	side := mine(b, depth)
-	tie := syncFrom(b)
+	var tie chainReply
+	var fetched int
+	if scale {
+		// The already synchronized peer is deliberately registered first.
+		tie = follow(62+depth, func() {})
+		if tie.AutoWritten != 0 || tie.AutoDetached != 0 {
+			t.Fatal("changed tip on tie")
+		}
+		fetched = tie.AutoBlocks
+	} else {
+		tie = syncFrom(b)
+		fetched = tie.Downloaded
+	}
 	match(a, tie)
-	if tie.Written != 0 || tie.Downloaded != depth || tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[depth-1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
-		t.Fatalf("equal-work fork: downloaded %d, detached %d", tie.Downloaded, tie.Detached)
+	if tie.Written != 0 || fetched != depth || tie.Detached != 0 || !chainDigestEqual(tie.Candidate, side[depth-1]) || chainDigestEqual(tie.Tip, tie.Candidate) {
+		t.Fatalf("equal-work fork: downloaded %d, detached %d", fetched, tie.Detached)
 	}
 	var tip string
 	var winner chainReply
@@ -375,7 +406,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 	if !chainPool(winner.Pool, survivorIDs) {
 		t.Fatal("detached pool")
 	}
-	t.Logf("validated %d competing blocks at equal work, downloaded 1 new block to switch", tie.Downloaded)
+	t.Logf("validated %d competing blocks at equal work, downloaded 1 new block to switch", fetched)
 	if scale {
 		syncFrom(b)
 	}
@@ -402,6 +433,72 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	if deep {
 		restart(b, last)
+	}
+	if scale {
+		// Both peers advertise the same 10,000-block suffix before registration.
+		more := mine(b, 10000)
+		t.Log("Core generated the 10,000-block suffix")
+		awaitTip(t, a, more[len(more)-1])
+		bulk := follow(last.Height+len(more), func() {})
+		match(a, bulk)
+		match(b, bulk)
+		if bulk.AutoBlocks != len(more) || bulk.AutoWritten != len(more) || bulk.AutoDetached != 0 || bulk.Pages != 5 || bulk.Parallel != 2 {
+			t.Fatalf("bulk pages=%d parallel=%d downloads=%d writes=%d", bulk.Pages, bulk.Parallel, bulk.AutoBlocks, bulk.AutoWritten)
+		}
+		t.Logf("10,000 blocks, %d full header pages, %d parallel body sources, height %d, UTXO matches both peers", bulk.Pages, bulk.Parallel, bulk.Height)
+		restart(b, bulk)
+		a.must(t, "stop", nil)
+		select {
+		case err := <-a.done:
+			a.stopped = true
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("isolated peer did not stop")
+		}
+		ports := []uint16{netip.MustParseAddrPort(a.peer).Port(), netip.MustParseAddrPort(b.peer).Port()}
+		ask(chainCommand{Op: "follow", Ports: ports}, "")
+		mine(b, 1)
+		awaitNode(t, "fallback", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			return r.Height == bulk.Height+1 && r.Polls >= 3 && r.Failures >= 1
+		})
+		moved := ask(chainCommand{Op: "unfollow"}, "")
+		match(b, moved)
+		if moved.AutoBlocks != 1 || moved.AutoWritten != 1 || moved.AutoDetached != 0 {
+			t.Fatal("fallback counter")
+		}
+		t.Logf("automatic failover: one Core offline, %d failed polls, one block downloaded and written at %d", moved.Failures, moved.Height)
+
+		restart(b, moved)
+		// The funding parent is fully spent on the active branch. The
+		// disconnected parent of its child must be absent from the index.
+		ask(chainCommand{Op: "offer", Raw: first.wire}, "missing, immature or nonfinal input")
+		child := invalidated[0]
+		if r := ask(chainCommand{Op: "offer", Raw: child.wire}, ""); r.Orphans != 1 {
+			t.Fatal("detached parent index")
+		}
+		for i := 1; i <= 16; i++ {
+			coin := coins[0]
+			coin.point[0] ^= byte(i)
+			orphan := nativeSpend(t, []nativeCoin{coin}, 1)
+			reason := ""
+			if i == 16 {
+				reason = "orphan limit"
+			}
+			r := ask(chainCommand{Op: "offer", Raw: orphan.wire}, reason)
+			if r.Orphans != min(i+1, 16) || r.Epoch != moved.Epoch || len(r.Pool) != 0 {
+				t.Fatal("orphan capacity")
+			}
+		}
+		ask(chainCommand{Op: "offer", Raw: child.wire}, "")
+		bad := bytes.Clone(child.wire)
+		bad[child.sigStart] ^= 1
+		if r := ask(chainCommand{Op: "offer", Raw: bad}, "orphan witness conflict"); r.Orphans != 16 || r.Epoch != moved.Epoch {
+			t.Fatal("full-queue duplicate")
+		}
+		t.Log("active spent and detached parents distinguished, full queue duplicate and witness conflict checked")
 	}
 	t.Logf("DogeGo/Core reorg: depth %d replaced, %d surviving payments confirmed at %d, all UTXO hashes agree", depth, len(survivors), last.Height)
 }
