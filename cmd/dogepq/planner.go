@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"strconv"
 
 	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 )
@@ -49,4 +50,19 @@ func reconcileRegtest(args []string, src io.Reader, dst io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(dst).Encode(report)
+}
+
+func batchRegtest(args []string, src io.Reader, dst io.Writer) error {
+	if len(args) != 4 || args[0] != "-expect" || args[2] != "-index" {
+		return migration.ErrBatchReview
+	}
+	index, err := strconv.Atoi(args[3])
+	if err != nil || strconv.Itoa(index) != args[3] {
+		return migration.ErrBatchReview
+	}
+	batch, err := migration.ReviewBatchRegtest(src, args[1], index)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(dst).Encode(batch)
 }

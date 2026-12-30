@@ -93,6 +93,27 @@ func TestReconcileCheckpoint(t *testing.T) {
 			t.Fatal("accepted inconsistent snapshot")
 		}
 	}
+	review := func(idx int, fresh []Coin, ok bool) {
+		t.Helper()
+		raw, err := json.Marshal(BatchRequest{Checkpoint: c, Unspent: fresh})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := ReviewBatchRegtest(bytes.NewReader(raw), p.Digest, idx)
+		if (err == nil) != ok || (ok && (batch == nil || batch.Unsigned != p.Batches[idx].Unsigned)) || (!ok && batch != nil) {
+			t.Fatal("unexpected batch preview", idx, err)
+		}
+	}
+	fresh := []Coin{inv.Unspent[1], inv.Unspent[2], inv.Unspent[5]}
+	review(0, fresh, true)
+	review(1, fresh[1:2], false)
+	review(-1, fresh, false)
+	review(2, fresh, false)
+	review(0, append(slices.Clone(fresh), fresh[0]), false)
+	shiftedAmounts := slices.Clone(fresh)
+	shiftedAmounts[0].Amount = json.RawMessage("1.00000002")
+	shiftedAmounts[2].Amount = json.RawMessage("1.00000000")
+	review(0, shiftedAmounts, false) // identical output total but different source amounts
 	check("untracked_review", false)
 	if read(strings.Repeat("a", 64)) != nil {
 		t.Fatal("wrong plan")
@@ -147,16 +168,21 @@ func TestReconcileCheckpoint(t *testing.T) {
 	reject()
 	set(signed)
 	check("signed_unseen", false)
+	review(0, fresh, false)
 	*o.InPool = true
 	reject()
 	for _, in := range o.Inputs {
 		*in.Available = false
 	}
 	check("mempool", false)
+	review(1, fresh[1:2], false)
 	*o.Confirmations = 1
 	reject()
 	*o.InPool = false
 	check("confirmed", false)
+	review(1, fresh[1:2], true)
+	review(0, fresh, false)
+	review(1, fresh, false)
 	// Durable recovery must not forget a signed transaction or a prior confirmation.
 	journalKey := make([]byte, 32)
 	rand.Read(journalKey)

@@ -30,6 +30,8 @@ func main() {
 		cmdDecodeAddr(os.Args[2:])
 	case "journal-regtest":
 		must(journalRegtest(os.Args[2:], os.Stdin, os.Stdout))
+	case "batch-regtest":
+		must(batchRegtest(os.Args[2:], os.Stdin, os.Stdout))
 	case "reconcile-regtest":
 		must(reconcileRegtest(os.Args[2:], os.Stdin, os.Stdout))
 	case "plan-regtest":
@@ -66,6 +68,7 @@ Usage:
   dogepq keygen         [-alg hybrid-mldsa44|mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq] [-show-private]
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
   dogepq journal-regtest -dir <private-dir> -expect <plan-id> -head empty|inspect|anchored|<digest> [-anchor <receipt-dir>] [-append <checkpoint>|-restore <new-file>] < binary-journal-key
+  dogepq batch-regtest -expect <plan-id> -index <zero-based> < batch-review.json
   dogepq reconcile-regtest -expect <plan-id> < checkpoint.json
   dogepq plan-regtest   -fee-koinu <per-batch> [-batch-size 1] [-expect <plan-id>] < inventory.json
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]

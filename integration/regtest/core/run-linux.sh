@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build a disposable Core overlay and compare it with the official Linux binary.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --deep-hour ]]; then
+  echo "Usage: run-linux.sh [--deep-hour]" >&2
+  exit 2
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../.."
 [[ "$(uname -sm)" == 'Linux x86_64' ]] || { echo 'Requires Linux x86_64' >&2; exit 1; }
@@ -24,14 +28,38 @@ tar -xzf "$work/dogecoin-1.14.9.tar.gz" --strip-components=1 -C "$work/src"
 (
   cd "$work/src"
   patch --batch --fuzz=0 -p1 < "$here/core.patch"
+  patch --batch --fuzz=0 -p1 < "$here/custody.patch"
   cp "$here/pqregtest.h" src/rpc/
-  cp "$here/pqdual.h" src/
+  patch --batch --fuzz=0 -p1 < "$here/dip360.patch"
+  cp "$here/pqdual.h" "$here/pqdip360.h" src/
+  cp "$here/pqnativehd.h" "$here/pqnative.h" "$here/pqwallet.h" "$here/pqcustody.h" "$here/pqhdwallet.h" "$here/pqhdderive.h" "$here/pqselection.h" src/wallet/
   CXXFLAGS="-O0 -g0 -std=c++14 -Wno-deprecated-declarations" \
-    ./configure --disable-wallet --disable-tests --disable-bench --disable-zmq \
+    ./configure --enable-wallet --disable-tests --disable-bench --disable-zmq \
     --without-gui --without-miniupnpc --without-utils
-  make -j"${JOBS:-3}" -C src dogecoind
+  # Optimize the work proof loop for the 100k fixture without changing
+  # the lightweight build flags for the rest of Core.
+  printf '%s\n' 'crypto/libdogecoin_crypto_a-scrypt.o crypto/libdogecoin_crypto_a-scrypt-sse2.o: CXXFLAGS += -O2' |
+    make -j"${JOBS:-3}" -C src -f Makefile -f - dogecoind
 )
 export DOGECOIND="$work/dogecoin-1.14.9/bin/dogecoind"
 export DOGECOIND_WALLET="$DOGECOIND"
 export DOGECOIND_PQ="$work/src/src/dogecoind"
-go test -race -count=1 -timeout=5m -v ./integration/regtest
+export DOGECOIND_NATIVE_WALLET="$DOGECOIND_PQ"
+if [[ ${1:-} == --deep-hour ]]; then
+  DOGEPQ_DIP360_SOAK=deep-hour go test -race -count=1 -timeout=78m -v -run '^TestDIP360Soak$' ./integration/regtest | tee "$work/soak.log"
+  # Reject a skipped test, an empty selection or the short default run.
+  grep -Fq 'DIP360 soak: nodes=3 duration=1h' "$work/soak.log"
+  grep -q '^--- PASS: TestDIP360Soak ' "$work/soak.log"
+else
+  fixture="$PWD/integration/dip360/core"
+  make -C "$work/src/src" -f Makefile -f "$fixture/interop.mk" INTEROP_SRC="$fixture/interop.cpp" dip360-interop
+  if [[ -n ${DIP360_DOGEGO:-} ]]; then
+    DIP360_CORE_BENCH="$work/src/src/dip360-interop" bash integration/dip360/dogego/check.sh "$DIP360_DOGEGO" --relay
+  else
+    "$work/src/src/dip360-interop" vectors/dip360_interop.json vectors/dip360_digest.json --bench
+  fi
+  go test -run '^TestInteropTransaction$' -cpu=1 -bench=InteropVerify -benchtime=1s -count=1 ./pkg/dip360
+  # One deadline covers the entire serial suite, including wallet recovery
+  # and node teardown. The bulk sync fixture runs separately above.
+  go test -race -count=1 -timeout=18m -v ./integration/regtest
+fi

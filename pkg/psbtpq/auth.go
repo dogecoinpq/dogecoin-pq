@@ -35,7 +35,7 @@ type DevicePin struct {
 	MLDSA44        []byte
 }
 
-// SimulatorIdentity is disposable, independent of wallet keys and not a
+// SimulatorIdentity is independent of wallet keys and is not a
 // manufacturer credential. Close after all sessions have ended.
 type SimulatorIdentity struct {
 	certificate tls.Certificate
@@ -111,24 +111,43 @@ func (d *SimulatorIdentity) ServeAuthenticated(conn net.Conn, deadline time.Time
 		return ErrAuthentication
 	}
 	defer conn.Close()
-	if d == nil || len(d.private) == 0 || startLink(conn, deadline) != nil {
+	channel, err := d.prove(conn, deadline)
+	if err != nil {
+		return err
+	}
+	return ServeDevice(channel, deadline, wallets, trusted, confirm)
+}
+
+// ProveIdentity authenticates a replacement without loading a wallet or
+// accepting any transaction. The proof is bound to this TLS session.
+func (d *SimulatorIdentity) ProveIdentity(conn net.Conn, deadline time.Time) error {
+	if conn == nil {
 		return ErrAuthentication
+	}
+	defer conn.Close()
+	_, err := d.prove(conn, deadline)
+	return err
+}
+
+func (d *SimulatorIdentity) prove(conn net.Conn, deadline time.Time) (*tls.Conn, error) {
+	if d == nil || len(d.private) == 0 || startLink(conn, deadline) != nil {
+		return nil, ErrAuthentication
 	}
 	cfg := deviceTLS()
 	cfg.Certificates = []tls.Certificate{d.certificate}
 	channel := tls.Server(conn, cfg)
 	msg, err := deviceBinding(channel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	proof, err := pqc.Sign(pqc.AlgMLDSA44, d.private, msg, []byte(deviceDomain))
 	if err != nil {
-		return ErrAuthentication
+		return nil, ErrAuthentication
 	}
 	if n, err := channel.Write(proof); err != nil || n != len(proof) {
-		return ErrAuthentication
+		return nil, ErrAuthentication
 	}
-	return ServeDevice(channel, deadline, wallets, trusted, confirm)
+	return channel, nil
 }
 
 func authenticateDevice(conn net.Conn, deadline time.Time, pin DevicePin) (*tls.Conn, error) {
