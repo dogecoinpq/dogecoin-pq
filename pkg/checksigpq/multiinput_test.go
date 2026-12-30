@@ -389,3 +389,51 @@ func TestMultiInputSharedCacheBareP2SHAndAllSigHashModes(t *testing.T) {
 		t.Fatalf("nilTx.VerifyInputs err = %v, want ErrTransaction", err)
 	}
 }
+
+func BenchmarkDigestMultiInputCache(b *testing.B) {
+	const numInputs = 32
+	inputs := make([]rawInputSpec, numInputs)
+	prev := make([]Prevout, numInputs)
+	code := bytes.Repeat([]byte{0x51}, 41)
+	for i := 0; i < numInputs; i++ {
+		var pt [36]byte
+		pt[0] = byte(i + 1)
+		inputs[i] = rawInputSpec{point: pt, script: []byte{0x51}, sequence: 0xffffffff}
+		prev[i] = Prevout{Koinu: int64(100_000_000 + i), ScriptPubKey: code}
+	}
+	outputs := []rawOutputSpec{
+		{koinu: 2_000_000_000, script: []byte{0x51}},
+		{koinu: 1_000_000_000, script: []byte{0x52}},
+	}
+	raw := serializeLegacyTx(2, inputs, outputs, 0)
+
+	b.Run("Cached_32Inputs", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			parsed, err := ParseTransaction(raw, prev)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for idx := 0; idx < numInputs; idx++ {
+				if _, err := parsed.digest(idx, code, 0x01); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+
+	b.Run("ReparsedPerInput_32Inputs", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for idx := 0; idx < numInputs; idx++ {
+				parsed, err := parseTx(raw, idx, prev)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := parsed.digest(idx, code, 0x01); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+}
