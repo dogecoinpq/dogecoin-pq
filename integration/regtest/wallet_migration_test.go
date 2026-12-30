@@ -1,6 +1,7 @@
 package regtest
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +13,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 )
 
 func wireID(t *testing.T, id string) [32]byte {
@@ -159,6 +162,7 @@ func expectWalletError(t *testing.T, n *node, code int, method string, args ...a
 
 func runWalletMigration(t *testing.T, bin, old string) {
 	t.Helper()
+	cli := buildWalletCLI(t)
 	sourceBin := bin
 	if old != "" {
 		sourceBin = old
@@ -201,7 +205,39 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
 
 	program, restore := prepareDual(t)
-	unsigned := migrationTemplate(wireID(t, funding), program, changeScript)
+	// Plan from the restored wallet while it is still locked. Cross-check
+	// the wire transaction against the independent legacy fixture builder.
+	var rows json.RawMessage
+	wallet.must(t, "listunspent", &rows, 1, 9999999, []string{source})
+	snapshot, err := json.Marshal(map[string]any{"chain": "regtest", "unspent": rows, "targets": []migration.Target{{Dual: hex.EncodeToString(program), Change: change, Keep: 10 * testCoin}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := migration.ReadInventory(bytes.NewReader(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := migration.PlanRegtest(inv, 1, testCoin)
+	if err != nil || len(plan.Batches) != 1 {
+		t.Fatalf("legacy planning failed: %v", err)
+	}
+	// Re-read Core immediately before signing. A stale plan must not
+	// produce bytes for the wallet, even if the input is otherwise valid.
+	rows = nil
+	wallet.must(t, "listunspent", &rows, 1, 9999999, []string{source})
+	fresh, err := json.Marshal(map[string]any{"chain": "regtest", "unspent": rows, "targets": inv.Targets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned := cli.plan(t, fresh, plan.Digest).Batches[0].Unsigned
+	if unsigned != plan.Batches[0].Unsigned {
+		t.Fatal("CLI and in-process plan disagree")
+	}
+	wallet.must(t, "backupwallet", nil, backupName)
+	if unsigned != migrationTemplate(wireID(t, funding), program, changeScript) {
+		t.Fatal("unexpected migration template")
+	}
+	t.Log("automated preview matched the independent transaction template")
 	if old != "" {
 		expectWalletError(t, wallet, -13, "signrawtransaction", unsigned)
 		expectWalletError(t, wallet, -14, "walletpassphrase", rand.Text(), 60)
@@ -227,6 +263,55 @@ func runWalletMigration(t *testing.T, bin, old string) {
 	}
 	var id string
 	wallet.must(t, "sendrawtransaction", &id, signed)
+	// Persist each verified observation, then reopen and export it before
+	// rechecking the restored snapshot. No in-memory history is required.
+	journalDir, exportDir, anchorDir := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, dir := range []string{journalDir, exportDir, anchorDir} {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journalKey := make([]byte, 32)
+	rand.Read(journalKey)
+	defer clear(journalKey)
+	sequence := 0
+
+	reconcile := func(n *node, blockID string, was, confirmed bool) {
+		t.Helper()
+		var txout *struct{ Confirmations int64 }
+		n.must(t, "gettxout", &txout, funding, 0, true)
+		available := txout != nil
+		pool := inPool(t, n, id)
+		depth := int64(0)
+		if blockID != "" {
+			var info struct {
+				Tx            []string
+				Confirmations int64
+			}
+			n.must(t, "getblock", &info, blockID, 1)
+			if !slices.Contains(info.Tx, id) {
+				t.Fatal("missing migration transaction")
+			}
+			depth = max(info.Confirmations, 0)
+		}
+		vout := uint32(0)
+		obs := migration.Observation{SignedHex: signed, TxID: id, InPool: &pool, Confirmations: &depth, WasConfirmed: &was, Inputs: []migration.InputCheck{{TxID: funding, Vout: &vout, Available: &available}}}
+		raw, err := json.Marshal(migration.Checkpoint{Inventory: inv, Fee: testCoin, BatchSize: 1, Observations: []migration.Observation{obs}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sequence++
+		report := cli.checkpoint(t, journalKey, raw, plan.Digest, journalDir, anchorDir, exportDir, sequence)
+		if len(report.Batches) != 1 || report.AllConfirmed != confirmed || report.Batches[0].LostConfirmation != (was && !confirmed) {
+			t.Fatal("checkpoint mismatch")
+		}
+		status := report.Batches[0].State
+		if !confirmed && status != "mempool" && !(was && status == "reorg_review") {
+			t.Fatalf("unexpected recovery state %s", status)
+		}
+		t.Logf("checkpoint state=%s lost_confirmation=%v", status, report.Batches[0].LostConfirmation)
+	}
+	reconcile(wallet, "", false, false)
 	mined := mineBlocks(t, wallet, 1, 1)
 	transfer(t, wallet, up, mined)
 	for _, n := range []*node{wallet, up} {
@@ -234,13 +319,28 @@ func runWalletMigration(t *testing.T, bin, old string) {
 		checkCoin(t, n, id, 0, program, migrated/testCoin)
 		checkCoin(t, n, id, 1, changeScript, 10)
 	}
+	reconcile(up, mined[0], false, true)
 	up.must(t, "invalidateblock", nil, mined[0])
+	reconcile(up, mined[0], true, false)
 	checkCoin(t, up, funding, 0, sourceScript, fixtureAmount/testCoin)
 	checkCoin(t, up, id, 0, nil, 0)
 	checkCoin(t, up, id, 1, nil, 0)
 	up.must(t, "reconsiderblock", nil, mined[0])
 	awaitTip(t, up, mined[0])
+	reconcile(up, mined[0], true, true)
 	t.Log("restored stock wallet signed the migration; rollback restored the legacy UTXO")
+
+	// Discard in-process wallet state. A new stock node must discover
+	// the change from a backup that predates signing and replay alone.
+	wallet = startNode(t, bin, options{wallet: true, restore: wallet, savedBackup: true})
+	transfer(t, miner, wallet, history)
+	transfer(t, up, wallet, mined)
+	checkCoin(t, wallet, funding, 0, nil, 0)
+	checkCoin(t, wallet, id, 1, changeScript, 10)
+	if !bytes.Equal(ownedScript(t, wallet, change), changeScript) {
+		t.Fatal("lost change ownership")
+	}
+	t.Log("pre-signing backup recovered the confirmed legacy change on a fresh wallet node")
 
 	// Spend each side independently. Rotate the dual destination and return
 	// legacy change to a new address in the restored wallet.
