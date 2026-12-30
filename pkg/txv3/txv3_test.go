@@ -241,6 +241,43 @@ func TestBlockV3CoinbaseWitnessCommitmentAndBudgets(t *testing.T) {
 		t.Fatalf("ValidateBlockV3 valid: %v", err)
 	}
 
+	// Verify a real input separately. Reuse only its serialized size below,
+	// where the block checker deliberately has no UTXO or uniqueness checks.
+	if err := VerifyAllP2PQHInputs(spend, prevouts, address.Regtest); err != nil {
+		t.Fatal(err)
+	}
+	weight, base, _, err := spend.Weight()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbWeight, cbBase, _, err := coinbase.Weight()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := spend.PQSigOps()
+	if err != nil || ops != 2 {
+		t.Fatalf("hybrid cost = %d, %v", ops, err)
+	}
+	n := (MaxBlockWeight - cbWeight) / weight
+	if cbBase+(n+1)*base > MaxBlockBaseBytes || (n+1)*ops > MaxBlockPQSigOps {
+		t.Fatal("fixture no longer isolates the weight ceiling")
+	}
+	txs := []*Tx{coinbase}
+	ids := [][32]byte{{}}
+	for i := 0; i < n; i++ {
+		txs = append(txs, spend)
+		ids = append(ids, spendWTxID)
+	}
+	coinbase.Outputs[1].ScriptPubKey = BuildCoinbaseCommitmentScript(ComputeWitnessMerkleRoot(ids), nonce)
+	if err := ValidateBlockV3(txs); err != nil {
+		t.Fatal(err)
+	}
+	coinbase.Outputs[1].ScriptPubKey = BuildCoinbaseCommitmentScript(ComputeWitnessMerkleRoot(append(ids, spendWTxID)), nonce)
+	if err := ValidateBlockV3(append(txs, spend)); !errors.Is(err, ErrLimitsExceeded) {
+		t.Fatalf("overweight aggregate: %v", err)
+	}
+	coinbase.Outputs[1].ScriptPubKey = commitScript
+
 	// Round-trip coinbase serialization with 0xFE nonce
 	cbRaw, err := coinbase.SerializeFull()
 	if err != nil {
@@ -607,5 +644,27 @@ func TestSignP2PQHInputRejectsBadStateWithoutMutation(t *testing.T) {
 	}
 	if !reflect.DeepEqual(txBatchFail, after0) {
 		t.Fatal("batch signing error mutated transaction")
+	}
+}
+
+func TestBlockV3BudgetEdges(t *testing.T) {
+	// DIP-PQ-0003 §5.2 totals, independent of individual transaction relay limits.
+	for _, tc := range []struct {
+		name              string
+		weight, base, ops int
+		over              bool
+	}{
+		{"below", 7999999, 999999, 3999, false},
+		{"exact", 8000000, 1000000, 4000, false},
+		{"weight", 8000001, 1000000, 4000, true},
+		{"base", 8000000, 1000001, 4000, true},
+		{"verification", 8000000, 1000000, 4001, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkBlockBudgets(tc.weight, tc.base, tc.ops)
+			if tc.over && !errors.Is(err, ErrLimitsExceeded) || !tc.over && err != nil {
+				t.Fatalf("budget error = %v", err)
+			}
+		})
 	}
 }

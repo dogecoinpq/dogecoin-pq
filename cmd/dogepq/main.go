@@ -28,12 +28,22 @@ func main() {
 		cmdKeyGen(os.Args[2:])
 	case "decode-addr":
 		cmdDecodeAddr(os.Args[2:])
+	case "journal-regtest":
+		must(journalRegtest(os.Args[2:], os.Stdin, os.Stdout))
+	case "batch-regtest":
+		must(batchRegtest(os.Args[2:], os.Stdin, os.Stdout))
+	case "reconcile-regtest":
+		must(reconcileRegtest(os.Args[2:], os.Stdin, os.Stdout))
+	case "plan-regtest":
+		must(planRegtest(os.Args[2:], os.Stdin, os.Stdout))
 	case "migrate-commit":
 		cmdMigrateCommit(os.Args[2:])
 	case "migrate-verify":
 		cmdMigrateVerify(os.Args[2:])
 	case "bench":
 		cmdBench(os.Args[2:])
+	case "sign-message", "verify-message":
+		must(messageCommand(os.Args[1] == "sign-message", os.Args[2:], os.Stdin, os.Stdout))
 	case "verify-draft":
 		if len(os.Args) != 2 {
 			usage()
@@ -57,8 +67,14 @@ func usage() {
 Usage:
   dogepq keygen         [-alg hybrid-mldsa44|mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq] [-show-private]
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
+  dogepq journal-regtest -dir <private-dir> -expect <plan-id> -head empty|inspect|anchored|<digest> [-anchor <receipt-dir>] [-append <checkpoint>|-restore <new-file>] < binary-journal-key
+  dogepq batch-regtest -expect <plan-id> -index <zero-based> < batch-review.json
+  dogepq reconcile-regtest -expect <plan-id> < checkpoint.json
+  dogepq plan-regtest   -fee-koinu <per-batch> [-batch-size 1] [-expect <plan-id>] < inventory.json
   dogepq migrate-commit -legacy <D...> -dest <dq1...> -txid <64hex> [-vout 0]
   dogepq migrate-verify -commit-hash <64hex> -proof-file <reveal.json>
+  dogepq sign-message   -net rdq -addr <P2PQH> -message-file <file> -snapshot <backup> [-account 0] [-index 0] < binary-recovery-key
+  dogepq verify-message -net rdq -addr <P2PQH> -message-file <file> < proof.b64
   dogepq verify-draft   < public-proof.json  (draft signature only, no transaction checks)
   dogepq audit-exposure (-snapshot <file.json> | -rpc-url <url>) [-format json|markdown]
   dogepq bench          [-n 5]`)

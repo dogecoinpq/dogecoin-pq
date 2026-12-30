@@ -12,6 +12,24 @@
 > Dogecoin consensus. The following chain rules are hypothetical. See the
 > [upstream comparison](upstream-interop.md) before evaluating migration.
 
+### Legacy address compatibility
+
+Check the intended chain independently before constructing an intent. The
+reference validator checks Base58Check against the destination HRP using
+[Core 1.14.9 chain parameters](https://github.com/dogecoin/dogecoin/blob/v1.14.9/src/chainparams.cpp).
+
+| Destination | Legacy P2PKH version | Legacy P2SH version |
+|---|---|---|
+| `dq` | 0x1e | 0x16 |
+| `tdq` | 0x71 | 0xc4 |
+| `rdq` | 0x6f | 0xc4 |
+
+Earlier prototype versions also allowed 0x71 with `rdq`. Stock Regtest
+rejects it. Recreate any such experimental intents on the correct network.
+Testnet and Regtest share the P2SH version. Check the actual outpoint and
+script on the selected chain. Address validation alone proves neither
+ownership nor redeemability. Stock Core cannot pay a draft P2PQH address.
+
 ## 1. The Mempool Front-Running Problem
 
 Suppose a user holds DOGE in a **never-spent** `P2PKH` address `D...`. Its `secp256k1` public key is hidden behind `HASH160(pubkey)`, so it is safe from offline Shor attacks while dormant.

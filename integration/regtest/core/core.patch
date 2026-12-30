@@ -1,0 +1,50 @@
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -1347,3 +1347,5 @@
+ /* ************************************************************************** */
+-
++
++#include "rpc/pqregtest.h"
++
+ static const CRPCCommand commands[] =
+@@ -1371,4 +1373,5 @@
+ void RegisterMiningRPCCommands(CRPCTable &t)
+ {
++    pqregtest::Register(t);
+     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+         t.appendCommand(commands[vcidx].name, &commands[vcidx]);
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -35,4 +35,5 @@
+ #include "undo.h"
+ #include "util.h"
++#include "pqdual.h"
+ #include "utilmoneystr.h"
+ #include "utilstrencodings.h"
+@@ -1466,5 +1467,7 @@
+         if (!Consensus::CheckTxInputs(Params(), tx, state, inputs, GetSpendHeight(inputs)))
+             return false;
+-
++        if (!pqregtest::CheckDual(tx, inputs, state, flags, fScriptChecks))
++            return false;
++
+         if (pvChecks)
+             pvChecks->reserve(tx.vin.size());
+--- a/src/wallet/rpcwallet.cpp
++++ b/src/wallet/rpcwallet.cpp
+@@ -3220,4 +3220,6 @@
+ extern UniValue importmulti(const JSONRPCRequest& request);
+-
++
++#include "wallet/pqwallet.h"
++
+ static const CRPCCommand commands[] =
+ { //  category              name                        actor (function)           okSafeMode
+@@ -3279,5 +3281,6 @@
+     if (GetBoolArg("-disablewallet", false))
+         return;
+-
++
++    pqregtest::RegisterWalletPreview(t);
+     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+         t.appendCommand(commands[vcidx].name, &commands[vcidx]);
