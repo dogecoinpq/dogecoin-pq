@@ -182,6 +182,27 @@ func testDeviceExchange(t *testing.T, wire []byte, wallets *recovery.MultiWallet
 			t.Cleanup(func() { f.Close() })
 			return f
 		}
+		if os.Getenv("DPQ_TEST_PTY_MODE") == "paired" {
+			id, pin, err := NewSimulatorIdentity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer id.Close()
+			host, device := serialConn{endpoint("DPQ_TEST_PTY_HOST")}, serialConn{endpoint("DPQ_TEST_PTY_DEVICE")}
+			limit := time.Now().Add(20 * time.Second)
+			done := make(chan error, 1)
+			go func() {
+				done <- id.ServeAuthenticated(device, limit, wallets, trusted, func(r DeviceReview) bool {
+					return len(r.Paths) == 2 && r.Summary.VerifiedChangeKoinu == 30000000 && r.Summary.FeeKoinu == 10000000
+				})
+			}()
+			reply, err := ExchangeAuthenticated(host, limit, pin, wire)
+			if deviceErr := <-done; err != nil || deviceErr != nil || len(reply) == 0 {
+				t.Fatalf("paired PTY host=%v device=%v", err, deviceErr)
+			}
+			t.Logf("paired PTY exchange passed (%d request bytes, %d signed response bytes)", len(wire), len(reply))
+			return
+		}
 		run(endpoint("DPQ_TEST_PTY_HOST"), endpoint("DPQ_TEST_PTY_DEVICE"), true, trusted, nil)
 		t.Log("raw PTY exchange passed")
 	}
@@ -190,3 +211,9 @@ func testDeviceExchange(t *testing.T, wire []byte, wallets *recovery.MultiWallet
 type bufferedLink struct{ bytes.Buffer }
 
 func (*bufferedLink) SetDeadline(time.Time) error { return nil }
+
+// Only the serial byte stream and deadlines are used by TLS in this test.
+type serialConn struct{ *os.File }
+
+func (serialConn) LocalAddr() net.Addr  { return &net.UnixAddr{Net: "pty"} }
+func (serialConn) RemoteAddr() net.Addr { return &net.UnixAddr{Net: "pty"} }
