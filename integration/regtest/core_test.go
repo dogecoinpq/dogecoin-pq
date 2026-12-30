@@ -193,7 +193,7 @@ func startNode(t *testing.T, bin string, opts options) *node {
 		cmd.Args = append(cmd.Args, "-listen=0")
 	}
 	if opts.bulkIndex {
-		// Only the separate 100k fixture skips Core's quadratic debug
+		// Only the isolated bulk fixture skips Core's quadratic debug
 		// index walk. Keep all block validity and mempool checks enabled.
 		cmd.Args = append(cmd.Args, "-checkblockindex=0")
 	}

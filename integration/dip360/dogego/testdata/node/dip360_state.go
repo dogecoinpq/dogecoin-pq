@@ -26,6 +26,9 @@ const regStateMax = 16 << 20
 var errState = errors.New("invalid Regtest checkpoint")
 
 func (c *regChain) snapshot() ([]byte, error) {
+	if c.disk {
+		return nil, errState
+	} // legacy snapshots require a complete in-memory view
 	data := append([]byte(regStateDomain), regMagic[:]...)
 	data = append(data, c.ids[0][:]...)
 	tip := c.ids[len(c.ids)-1]

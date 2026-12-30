@@ -25,8 +25,8 @@ import (
 
 const (
 	regBits       = 0x207fffff
-	regMaxHeight  = 110000
-	regHistoryMax = 96 << 20
+	regMaxHeight  = 1001000
+	regHistoryMax = 768 << 20
 	regMaxBlock   = 256 << 10
 )
 
@@ -36,8 +36,9 @@ var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
 	cold   *regDB
-	prefix int              // unchanged committed block count
-	parent *store.UtxoCache // read-only while staging
+	prefix int // unchanged committed block count
+	disk   bool
+	parent *regChain // read-only while staging
 	dirty  map[[36]byte]bool
 
 	known   map[[32]byte]int    // active transaction occurrences, including fully spent parents
@@ -275,6 +276,9 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 				return errors.New("overwritten coin")
 			}
 		}
+		if c.disk && c.cold.fault != nil {
+			return errState
+		}
 		if i == 0 {
 			continue
 		}
@@ -402,8 +406,14 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 
 // A branch holds only its writes and tombstones until it wins.
 func (c *regChain) lookup(id [32]byte, n uint32) (store.UtxoEntry, bool) {
-	if c.parent != nil && !c.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: n})] {
-		return c.parent.LookupOutpoint(id, n)
+	k := regPoint(wire.TxIn{PrevHash: id, PrevIdx: n})
+	if !c.dirty[k] {
+		if c.parent != nil {
+			return c.parent.lookup(id, n)
+		}
+		if c.disk {
+			return c.cold.coin(k)
+		}
 	}
 	return c.coins.LookupOutpoint(id, n)
 }
@@ -422,7 +432,8 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 		}
 	}
 	next := newRegChain()
-	next.parent = c.coins
+	next.parent = c
+	next.disk = c.disk
 	next.prefix = min(c.prefix, fork)
 	next.cold = c.cold
 	next.known = maps.Clone(c.known)
@@ -476,6 +487,9 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 			return 0, fmt.Errorf("connect %d: %w", len(next.ids), err)
 		}
 	}
+	if c.disk && c.cold.fault != nil {
+		return 0, errState
+	}
 	if next.work.Cmp(c.work) <= 0 {
 		return 0, nil
 	}
@@ -491,14 +505,22 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 	for _, raw := range c.ordered {
 		_ = next.admit(raw)
 	}
+	if c.disk && c.cold.fault != nil {
+		return 0, errState
+	}
 	depth := len(c.blocks) - fork
 	// All checks have finished. Publish the overlay in one owner turn.
-	for k := range next.dirty {
-		id, n := [32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:])
-		if e, ok := next.coins.LookupOutpoint(id, n); ok {
-			c.coins.RestoreMissingOutpoint(id, n, e)
-		} else {
-			c.coins.RemoveSpentOutpoint(id, n)
+	if len(c.blocks) == 0 && c.coins.Count() == 0 {
+		// A first sync has no older coins to merge into the staged view.
+		c.coins = next.coins
+	} else {
+		for k := range next.dirty {
+			id, n := [32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:])
+			if e, ok := next.coins.LookupOutpoint(id, n); ok {
+				c.coins.RestoreMissingOutpoint(id, n, e)
+			} else {
+				c.coins.RemoveSpentOutpoint(id, n)
+			}
 		}
 	}
 	for k := range c.dirty {

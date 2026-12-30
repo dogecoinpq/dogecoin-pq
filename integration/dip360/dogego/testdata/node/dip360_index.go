@@ -25,6 +25,7 @@ const indexWidth = 72 // block ID, body/undo digest, cumulative bytes and undo c
 const hotDepth = 11
 
 type regIndex struct {
+	live    *coinDirectory
 	height  int
 	pages   [][32]byte
 	parents [256][32]byte
@@ -50,18 +51,26 @@ func (idx *regIndex) metadata(c *regChain, epoch uint64) ([]byte, [32]byte, erro
 	// Core's hash_serialized omits coin height and coinbase status.
 	// Bind canonical native rows, including both maturity fields.
 	h := sha256.New()
-	h.Write([]byte("dogecoin-pq:dip360-regtest-view:v3\x00"))
+	if idx.live != nil {
+		b[0] = 4
+		b = idx.live.encode(b)
+		h.Write([]byte("dogecoin-pq:dip360-regtest-view:v4\x00"))
+	} else {
+		h.Write([]byte("dogecoin-pq:dip360-regtest-view:v3\x00"))
+	}
 	h.Write(regMagic[:])
 	h.Write(c.ids[0][:])
 	h.Write(c.ids[len(c.ids)-1][:])
-	h.Write(binary.LittleEndian.AppendUint32(nil, uint32(c.coins.Count())))
-	if err := c.coins.DIP360Coins(func(k, v []byte) bool {
-		h.Write(k)
-		h.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(v))))
-		h.Write(v)
-		return true
-	}); err != nil {
-		return nil, [32]byte{}, err
+	if idx.live == nil {
+		h.Write(binary.LittleEndian.AppendUint32(nil, uint32(c.coins.Count())))
+		if err := c.coins.DIP360Coins(func(k, v []byte) bool {
+			h.Write(k)
+			h.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(v))))
+			h.Write(v)
+			return true
+		}); err != nil {
+			return nil, [32]byte{}, err
+		}
 	}
 	for _, raw := range c.ordered {
 		h.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(raw))))
@@ -73,7 +82,7 @@ func (idx *regIndex) metadata(c *regChain, epoch uint64) ([]byte, [32]byte, erro
 }
 
 func (d *regDB) get(key []byte, limit int) ([]byte, error) {
-	v, closer, err := d.db.Get(key)
+	v, closer, err := d.reader().Get(key)
 	if err != nil {
 		return nil, errState
 	}
@@ -144,7 +153,7 @@ func (c *regChain) header(h int, r *regCursor) ([32]byte, int, error) {
 }
 
 func (d *regDB) scan(lo, hi []byte, visit func([]byte, []byte) error) error {
-	it, err := d.db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+	it, err := d.reader().NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
 	if err != nil {
 		return err
 	}
@@ -293,7 +302,14 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 		return nil, errState
 	}
 	n := (height + indexSpan - 1) / indexSpan
-	if len(raw) != 13+(n+256+1)*32 {
+	size := 13 + (n+256+1)*32
+	if raw[0] == 4 {
+		if height < diskHeight {
+			return nil, errState
+		}
+		size += bucketCount * 36
+	}
+	if len(raw) != size {
 		return nil, errState
 	}
 	idx := &regIndex{height: height, pages: make([][32]byte, n)}
@@ -305,6 +321,14 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 	for i := range idx.parents {
 		idx.parents[i] = [32]byte(data[:32])
 		data = data[32:]
+	}
+	if raw[0] == 4 {
+		var err error
+		idx.live, err = decodeDirectory(data[:bucketCount*36])
+		if err != nil {
+			return nil, err
+		}
+		data = data[bucketCount*36:]
 	}
 	d.index = idx
 	d.fast = expected != ""
@@ -335,34 +359,45 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 			return nil, err
 		}
 	}
-	// Core-compatible serialized UTXO hashes still require the live set.
-	count, total := 0, 0
-	err := d.scan([]byte{'c'}, []byte{'d'}, func(k, v []byte) error {
-		count++
-		total += len(v)
-		if len(k) != 37 || count > regMaxRows || total > 2*regHistoryMax {
-			return errState
+	// A trusted receipt authenticates the directory. Unanchored opens
+	// still compare all native rows against independently replayed coins.
+	if idx.live != nil && d.fast {
+		c.disk = true
+	} else {
+		count, total := 0, 0
+		err := d.scan([]byte{'c'}, []byte{'d'}, func(k, v []byte) error {
+			count++
+			total += len(v)
+			if len(k) != 37 || count > regMaxRows || total > 2*regHistoryMax {
+				return errState
+			}
+			if d.fast {
+				return c.loadCoin(k, v)
+			}
+			e, ok := c.coins.LookupOutpoint([32]byte(k[1:33]), binary.LittleEndian.Uint32(k[33:]))
+			if !ok || !bytes.Equal(v, store.DIP360CoinValue(e)) {
+				return errState
+			}
+			return nil
+		})
+		if err != nil || count != c.coins.Count() {
+			return nil, errState
 		}
-		if d.fast {
-			return c.loadCoin(k, v)
+		if idx.live != nil {
+			want, err := buildDirectory(c)
+			if err != nil || !want.equal(idx.live) {
+				return nil, errState
+			}
 		}
-		e, ok := c.coins.LookupOutpoint([32]byte(k[1:33]), binary.LittleEndian.Uint32(k[33:]))
-		if !ok || !bytes.Equal(v, store.DIP360CoinValue(e)) {
-			return errState
-		}
-		return nil
-	})
-	if err != nil || count != c.coins.Count() {
-		return nil, errState
 	}
 	c.coins.DIP360RestoredHeight(int64(height))
-	err = d.scan([]byte{'P'}, []byte{'Q'}, func(k, v []byte) error {
+	err := d.scan([]byte{'P'}, []byte{'Q'}, func(k, v []byte) error {
 		if !bytes.Equal(k, regKey('P', len(c.ordered))) || len(v) > regMaxBlock {
 			return errState
 		}
 		return c.admit(bytes.Clone(v))
 	})
-	if err != nil {
+	if err != nil || d.fault != nil {
 		return nil, errState
 	}
 	_, d.seal, err = idx.metadata(c, d.epoch)
@@ -376,6 +411,7 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 		return nil, err
 	}
 	d.pool = slices.Clone(c.ordered)
+	d.metaHash = indexHash([]byte("M"), raw)
 	d.opened = d.reads
 	c.freeze(d)
 	return c, nil
@@ -428,9 +464,15 @@ func (d *regDB) replayIndex(c *regChain) error {
 
 func (c *regChain) freeze(d *regDB) {
 	c.cold = d
+	if d.index.live != nil {
+		c.disk = true
+		c.coins = store.NewUtxoCache()
+		c.coins.DIP360RestoredHeight(int64(len(c.blocks)))
+	}
 	c.prefix = len(c.blocks)
-	clear(c.known)
-	clear(c.dirty)
+	// Release the first sync's large overlay tables as well as the coins.
+	c.known = make(map[[32]byte]int)
+	c.dirty = make(map[[36]byte]bool)
 	for i := 0; i < len(c.blocks)-hotDepth; i++ {
 		c.blocks[i], c.undo[i] = nil, nil
 	}
@@ -524,8 +566,26 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 	if err := d.updateParents(batch, idx, c.known); err != nil {
 		return err
 	}
-	if err := d.updateCoins(batch, c); err != nil {
-		return err
+	d.buckets = 0
+	if c.disk {
+		if err := d.updateDisk(batch, c, idx); err != nil {
+			return err
+		}
+	} else {
+		if err := d.updateCoins(batch, c); err != nil {
+			return err
+		}
+		if h >= diskHeight {
+			var err error
+			idx.live, err = buildDirectory(c)
+			if err != nil {
+				return err
+			}
+			d.buckets = bucketCount
+		}
+	}
+	if idx.live != nil && idx.live.count+undoCount > regMaxRows {
+		return errState
 	}
 	if err := d.updatePool(batch, c); err != nil {
 		return err
@@ -537,6 +597,7 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 	if err := d.flush(batch, meta, seal); err != nil {
 		return err
 	}
+	d.metaHash = indexHash([]byte("M"), meta)
 	d.index = idx
 	d.written = h - c.prefix
 	d.blocks, d.rows, d.hashes = nil, nil, nil

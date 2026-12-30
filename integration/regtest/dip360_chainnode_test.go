@@ -24,6 +24,11 @@ type chainCommand struct {
 	ID    string
 }
 type chainReply struct {
+	Outages, Recoveries                                                      int
+	AuditReceipt                                                             string
+	Disk                                                                     bool
+	Resident, Buckets, Audited                                               int
+	Auditing                                                                 bool
 	Opened, Reads, CoinWrites, Switches                                      int
 	Fast                                                                     bool
 	Replayed, Pages, Parallel                                                int
@@ -55,6 +60,13 @@ func TestDIP360DogeGoRecovery(t *testing.T) { runDogeGoChain(t, 128) }
 func TestDIP360DogeGoThousand(t *testing.T) { runDogeGoChain(t, 1024) }
 
 func TestDIP360DogeGoHundredThousand(t *testing.T) { runDogeGoChain(t, 100000) }
+
+func TestDIP360DogeGoMillion(t *testing.T) {
+	if os.Getenv("DIP360_MILLION") != "1" {
+		t.Skip("opt-in million-block Regtest")
+	}
+	runDogeGoChain(t, 1000000)
+}
 
 func chainTxID(tx nativeTx) string {
 	h := hash256(tx.stripped)
@@ -105,7 +117,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 	if bin == "" {
 		t.Fatal("missing Regtest daemon")
 	}
-	bulkTest := depth == 100000
+	bulkTest := depth >= 100000
 	opts := options{pq: true, dipVersion: 3, listen: true, wallet: !bulkTest, bulkIndex: bulkTest}
 	a := startNode(t, bin, opts)
 	var b *node
@@ -117,7 +129,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 		// Never retry a timed-out generation request.
 		a.client.Timeout = 2 * time.Minute
 		// Leave room for the monotonically increasing median timestamp.
-		start := time.Now().Unix() - 6*3600
+		start := time.Now().Unix() - int64(depth/5) - 1600
 		a.must(t, "setmocktime", nil, start)
 		mineBlocks(t, a, 19, 0)
 		for height := 19; height < depth; {
@@ -128,7 +140,7 @@ func runDogeGoChain(t *testing.T, depth int) {
 			count := min(256, depth-height)
 			mineBlocks(t, a, count, 1)
 			height += count
-			if height/25000 != (height-count)/25000 {
+			if height/(depth/4) != (height-count)/(depth/4) {
 				t.Logf("Core fixture height %d", height)
 			}
 		}
@@ -143,10 +155,12 @@ func runDogeGoChain(t *testing.T, depth int) {
 		if !verified {
 			t.Fatal("Core verification failed")
 		}
-		t.Log("Core generated 100,000 Regtest blocks, verified the last 288 at level 4")
+		t.Logf("Core generated %d Regtest blocks, verified the last 288 at level 4", depth)
 	}
 	limit := 6 * time.Minute
-	if bulkTest {
+	if depth == 1000000 {
+		limit = 100 * time.Minute
+	} else if bulkTest {
 		limit = 22 * time.Minute
 	} else if scale {
 		// Keep Core's full Regtest index consistency checks enabled during
@@ -241,6 +255,13 @@ func runDogeGoChain(t *testing.T, depth int) {
 	}
 	match := func(n *node, r chainReply) {
 		t.Helper()
+		if r.Disk {
+			stats := ask(chainCommand{Op: "stats"}, "")
+			if !chainDigestEqual(stats.Receipt, r.Receipt) || stats.Height != r.Height || stats.Outputs != r.Outputs {
+				t.Fatal("state changed during comparison")
+			}
+			r.UTXO = stats.UTXO
+		}
 		var stat struct {
 			Height, Txouts int
 			BestBlock      string
@@ -267,11 +288,14 @@ func runDogeGoChain(t *testing.T, depth int) {
 		launch()
 		restored := ask(chainCommand{Op: "status"}, "")
 		match(n, restored)
+		if restored.Height >= 4096 && (!restored.Disk || restored.Resident != 0 || restored.Buckets != 0) {
+			t.Fatal("unexpected resident coins or startup writes")
+		}
 		if restored.Height >= 256 && (restored.Opened != 11 || restored.Reads != 11) {
 			t.Fatalf("unexpected historical reads at %d: %d", restored.Height, restored.Reads)
 		}
 		if restored.Height >= 256 {
-			t.Logf("receipt startup height=%d history reads=%d live outputs=%d", restored.Height, restored.Opened, restored.Outputs)
+			t.Logf("receipt startup height=%d history reads=%d live outputs=%d resident=%d", restored.Height, restored.Opened, restored.Outputs, restored.Resident)
 		}
 		if !restored.Fast || restored.Replayed != 0 || restored.Epoch != before.Epoch || !chainDigestEqual(restored.Receipt, before.Receipt) {
 			t.Fatal("receipt-bound fast start")
@@ -295,20 +319,30 @@ func runDogeGoChain(t *testing.T, depth int) {
 	if bulkTest {
 		started := time.Now()
 		initial := syncFrom(a)
-		if initial.Height != depth || initial.Pages != 50 || initial.Downloaded != depth || initial.Written != depth || initial.CoinWrites != initial.Outputs {
+		if initial.Height != depth || initial.Pages != depth/2000 || !initial.Disk || initial.Resident != 0 || initial.Downloaded != depth || initial.Written != depth || initial.CoinWrites != initial.Outputs {
 			t.Fatalf("initial sync: height=%d pages=%d downloaded=%d written=%d coins=%d", initial.Height, initial.Pages, initial.Downloaded, initial.Written, initial.CoinWrites)
 		}
 		match(a, initial)
-		t.Logf("100,000 blocks from Core, %d nonempty pages, %d live outputs, sync and comparison %s", initial.Pages, initial.Outputs, time.Since(started))
+		t.Logf("%d blocks from Core, %d nonempty pages, %d live outputs, sync and comparison %s", depth, initial.Pages, initial.Outputs, time.Since(started))
 		restart(a, initial)
 		mineBlocks(t, a, 1, 1)
 		plus := syncFrom(a)
-		if plus.Height != depth+1 || plus.Written != 1 || plus.Downloaded != 1 || plus.Reads != 11 || plus.CoinWrites != 1 {
+		if plus.Height != depth+1 || plus.Written != 1 || plus.Downloaded != 1 || plus.Reads != 11 || plus.CoinWrites != 1 || plus.Buckets != 1 || plus.Resident != 0 {
 			t.Fatalf("append: height=%d writes=%d reads=%d coins=%d", plus.Height, plus.Written, plus.Reads, plus.CoinWrites)
 		}
 		match(a, plus)
-		t.Log("100,001: one new body, one native coin write, zero additional history reads")
+		t.Logf("%d: one new body, one native coin write, one updated bucket, zero additional history reads", depth+1)
 		restart(a, plus)
+		started = time.Now()
+		report := ask(chainCommand{Op: "audit"}, "")
+		for report.Auditing && time.Since(started) < 15*time.Minute {
+			time.Sleep(250 * time.Millisecond)
+			report = ask(chainCommand{Op: "status"}, "")
+		}
+		if report.Auditing || report.Audited != depth+1 || !chainDigestEqual(report.AuditReceipt, plus.Receipt) || !chainDigestEqual(report.Receipt, plus.Receipt) {
+			t.Fatalf("snapshot audit at %d", report.Audited)
+		}
+		t.Logf("background snapshot audit through %d in %s", report.Audited, time.Since(started))
 		return
 	}
 	history, coins := fundNativeSchemes(t, a, 3, []byte{1, 2, 1})
@@ -587,6 +621,43 @@ func runDogeGoChain(t *testing.T, depth int) {
 			t.Fatal("full-queue duplicate")
 		}
 		t.Log("active spent and detached parents distinguished, full queue duplicate and witness conflict checked")
+		// Spend a persisted output after restart, including a child in the
+		// same block. Only the final output, coinbase and spent parent
+		// should reach the batch. The transient output gets no tombstone.
+		payment := chainChild(t, coins[1], survivors[2], 7*testCoin)
+		change := chainChild(t, coins[1], payment, 6*testCoin)
+		for _, tx := range []nativeTx{payment, change} {
+			pending := ask(chainCommand{Op: "admit", Raw: tx.wire}, "")
+			if pending.CoinWrites != 0 || pending.Buckets != 0 || !pending.Disk {
+				t.Fatal("pool-only coin writes")
+			}
+			submit(b, tx)
+		}
+		pending := ask(chainCommand{Op: "status"}, "")
+		restart(b, pending)
+		mine(b, 1)
+		paid := syncFrom(b)
+		match(b, paid)
+		if paid.CoinWrites != 3 || paid.Buckets < 1 || paid.Buckets > 3 || paid.Resident != 0 || paid.LastTxs != 3 || len(paid.Pool) != 0 {
+			t.Fatalf("disk spend: writes=%d buckets=%d txs=%d", paid.CoinWrites, paid.Buckets, paid.LastTxs)
+		}
+		restart(b, paid)
+		ask(chainCommand{Op: "admit", Raw: payment.wire}, "missing, immature or nonfinal input")
+		t.Log("disk spend and same-block child: 3 coin mutations, no transient delete, pool and tip recovered")
+		// Replace that block at the same height with a different timestamp.
+		// Both transactions must be eligible again against restored undo.
+		b.must(t, "invalidateblock", nil, paid.Tip)
+		awaitNode(t, "detached disk spends", func() bool { return inPool(t, b, chainTxID(payment)) && inPool(t, b, chainTxID(change)) })
+		b.must(t, "setmocktime", nil, time.Now().Unix()+60)
+		mine(b, 2)
+		b.must(t, "setmocktime", nil, 0)
+		reorg := syncFrom(b)
+		match(b, reorg)
+		if reorg.Detached != 1 || reorg.Written != 2 || reorg.Height != paid.Height+1 || len(reorg.Pool) != 0 || reorg.Resident != 0 {
+			t.Fatal("disk reorg")
+		}
+		restart(b, reorg)
+		t.Log("disk-backed reorg: spent parent restored, both payments reconfirmed and restarted")
 	}
 	if depth == 2 {
 		// Only the replacement has the next two blocks. Neither original
@@ -618,6 +689,32 @@ func runDogeGoChain(t *testing.T, depth int) {
 		match(a, last)
 		match(b, last)
 		t.Log("live replacement supplied both new blocks at 68, original peers remained at 66")
+		// Disable only the disposable Core peers. No ports or controller
+		// receipt change during the outage or the automatic rejoin.
+		for _, n := range []*node{b, replacement} {
+			n.must(t, "setnetworkactive", nil, false)
+		}
+		ask(chainCommand{Op: "follow", Ports: []uint16{port(b), port(replacement)}}, "")
+		awaitNode(t, "both peers offline", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			if !chainDigestEqual(r.Receipt, updated.Receipt) || r.Height != updated.Height || r.AutoWritten != 0 {
+				t.Fatal("outage changed committed state")
+			}
+			return r.Outages > 0 && r.Failures >= 2
+		})
+		mine(replacement, 2)
+		replacement.must(t, "setnetworkactive", nil, true)
+		awaitNode(t, "same port returned", func() bool {
+			r := ask(chainCommand{Op: "status"}, "")
+			return r.Recoveries >= 1 && r.Height == updated.Height+2
+		})
+		rejoined := ask(chainCommand{Op: "unfollow"}, "")
+		if rejoined.AutoBlocks != 2 || rejoined.AutoWritten != 2 || rejoined.Switches != 0 || rejoined.Epoch != updated.Epoch+1 {
+			t.Fatal("rejoin accounting")
+		}
+		match(replacement, rejoined)
+		restart(replacement, rejoined)
+		t.Log("both peers offline, same-port rejoin and receipt recovery at 70")
 	}
 	t.Logf("DogeGo/Core reorg: depth %d replaced, %d surviving payments confirmed at %d, all UTXO hashes agree", depth, len(survivors), last.Height)
 }

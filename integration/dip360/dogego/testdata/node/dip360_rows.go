@@ -13,7 +13,7 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
-const regMaxRows = 1 << 18
+const regMaxRows = 1 << 21
 
 type regRows map[string][]byte
 
