@@ -53,6 +53,10 @@ func (d *regDB) scrub(ctx context.Context) error {
 	}); err != nil || n != len(d.pool) {
 		return errState
 	}
+	return d.scrubRows(ctx)
+}
+
+func (d *regDB) scrubRows(ctx context.Context) error {
 	for i := range d.index.live.buckets {
 		if ctx.Err() != nil {
 			return ctx.Err()

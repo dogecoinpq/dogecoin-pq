@@ -33,6 +33,8 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Repaired                                                                 bool
+	Window                                                                   int
 	Outages, Recoveries                                                      int
 	Disk                                                                     bool
 	Resident, Buckets, Audited                                               int
@@ -52,6 +54,8 @@ type regReply struct {
 }
 
 type regSession struct {
+	store                                                  *regDB
+	window                                                 int
 	offline                                                bool
 	outages, recoveries                                    int
 	retry                                                  map[uint16]regRetry
@@ -324,12 +328,16 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return err
 	}
-	db, chain, err := regOpen(dir, os.Getenv("DIP360_RECEIPT"))
+	mode := os.Getenv("DIP360_REPAIR_COINS")
+	if mode != "" && mode != "1" {
+		return errState
+	}
+	db, chain, err := openMode(dir, os.Getenv("DIP360_RECEIPT"), mode == "1")
 	if err != nil {
 		return err
 	}
 	defer db.db.Close()
-	s := regSession{regChain: chain, orphans: mempool.NewOrphanPool(16)}
+	s := regSession{store: db, regChain: chain, orphans: mempool.NewOrphanPool(16)}
 	defer s.close()
 	// Only the reader goroutine handles the pipe. The owner serializes
 	// every peer, pool, database and status transition.
@@ -400,6 +408,7 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			}
 			auto = true
 		}
+		s.downloaded, s.window = 0, 0
 		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
 		if auto {
 			r.Detached, err = s.poll()
@@ -447,6 +456,8 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		r.AutoWritten = s.autoWritten
 		r.Polls, r.Failures, r.AutoBlocks, r.AutoDetached = s.polls, s.failures, s.autoBlocks, s.autoDetached
 		r.Downloaded = s.downloaded
+		r.Repaired = db.repair
+		r.Window = s.window
 		r.Height = len(s.blocks)
 		if r.Height > 0 {
 			r.LastTxs = len(s.blocks[r.Height-1].Txs)

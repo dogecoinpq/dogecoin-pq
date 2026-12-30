@@ -116,9 +116,10 @@ parent. The parent must already be in the local pool or
 appear earlier in the block. Block checks never use the pool. A block
 containing the five spends and coinbase clears the pool.
 
-Online sync uses a sparse locator and skips the shared prefix. It copies
+Online sync uses a sparse locator and skips the shared prefix on the wire.
+For fewer than 16,384 new bodies it copies
 the current UTXO view, undoes only the detached suffix, then validates
-the candidate suffix in order. A single validated equal-work suffix
+the candidate suffix in order. A single short, validated equal-work suffix
 stays in memory. Extending it by one block downloads one new body and
 rechecks the candidate. The old branch is replaced only after validation.
 Detached transactions are rechecked in block order before existing pool
@@ -135,7 +136,7 @@ Both Core nodes and DogeGo must agree again at height 192.
 ### Incremental storage and rollback detection
 
 The [database](dogego/testdata/node/dip360_db.go) uses DogeGo's existing
-Pebble dependency in a fresh locked directory. A single synced batch
+Pebble dependency in a fresh locked directory. For short branches a single synced batch
 updates the changed block suffix, ordered pool slots, live coins, spent
 coin undo records and generation metadata. The [store overlay](dogego/testdata/store/dip360_coins.go)
 uses the pinned native coin key and value codecs in the same database.
@@ -164,8 +165,37 @@ demand. Damage to cold history may surface only at first access. Without
 the receipt the node replays the full history and compares derived coins,
 undo and parent counts. Neither mode serves state before the receipt and
 local floor checks finish. The fast path avoids a full history scan.
-Height-indexed slots remain in memory. The incoming branch, its writes
-and the atomic batch can grow with the initial sync or a long fork.
+Height-indexed slots remain in memory.
+
+### Streamed branches and recovery
+
+For 16,384 or more incoming blocks, the [streaming path](dogego/testdata/node/dip360_stream.go)
+validates at most 256 downloaded bodies at a time and retains 11 recent
+bodies for median time. It replays any shared prefix from local storage.
+A fixed-target tie cannot win, so the streaming path skips its bodies
+until the competing chain extends. On a disconnect, unfinished batches
+move to another peer advertising the same suffix. A failed block check
+backs off the supplying peer, including after reassignment. A local
+readback or storage error stops the owner.
+It writes history, undo, pages, parent counts and coins to the inactive
+key space, draining batches at 4 MiB. Metadata selects the original v4
+layout or the prefixed v5 layout. Its version is covered by the receipt.
+The node reads the staged rows back before switching metadata, replacing
+the pool and deleting the old ranges in one synced batch. A failed fetch,
+invalid fork or tie leaves the active branch selected. The next attempt
+clears the inactive ranges and starts again. Plan for temporary disk space
+for both branches. Header IDs, height slots, candidate coins and parent
+counts still grow with the chain. The window bounds body count only.
+
+On startup, an explicit `DIP360_REPAIR_COINS=1` requires a matching
+independently held `DIP360_RECEIPT`, a single matching local floor and a
+readable v4 or v5 database. Only the derived live coin rows are replaced.
+The node checks history, undo, parent counts and pending payments by
+replay, recomputes the coin directory and requires an exact match before
+a single synced replacement. It then reads back all coin ranges. Allow
+memory for replay and the full coin batch. Missing receipts, ambiguous
+generations and damaged source rows stop recovery. Preserve the original
+directory for diagnosis if replay or storage checks fail.
 
 ### Disk-backed active coins and incremental receipts
 
@@ -280,15 +310,15 @@ Its clock starts 1,600 seconds plus one fifth of the target height in
 seconds behind wall time and advances one
 second per five generated blocks at batch boundaries. This allows
 median time to advance without exceeding Core's two-hour future limit.
-Core returns to wall time before sync. Only this fixture
-disables the repeated debug block-index walk during generation. Core
+Core returns to wall time before sync. These large fixtures, including the fork pair below,
+disable the repeated debug block-index walk during generation. Core
 still validates blocks and runs a level-4 check of the last 288 blocks.
 The 10,000-block test retains Core's default index checks.
 
 The standard test downloads 50 nonempty header pages over loopback.
 Set `DIP360_MILLION=1` when running `check.sh` with `--relay` to also
 generate one million blocks and download 500 nonempty header pages.
-Allow extra time, disk and memory for the full incoming branch. The
+Allow extra time, disk space and memory for the candidate state. The
 larger case runs separately from routine CI.
 The controller compares tip, chainwork, coin count and serialized digest
 with Core. After a forced exit, startup must read 11 bodies and replay
@@ -296,6 +326,23 @@ none. Appending one more block must write one body, one native coin and
 update one coin bucket without loading more historical bodies. A second
 restart checks the receipt before a full background integrity pass.
 Read counters measure logical block-body loads, not physical disk I/O.
+
+The standard [fork test](../regtest/dip360_stream_test.go) uses two
+wallet-free, loopback Core nodes with distinct reward addresses and
+independent branches of 16,384 and 16,385 blocks. Set `DIP360_DEEP_MILLION=1`
+with `--relay` to increase those heights to 1,000,000 and 1,000,001.
+The test compares tip, work, output count and UTXO digest after each
+sync and forced restart, logs peak RSS of each DogeGo child on Linux
+and macOS and checks that the shorter fork cannot roll back the winner.
+This measures a fixed-target, coinbase-only workload on an isolated host.
+
+Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
+They start from 4,096 shared blocks to exercise disk-backed state.
+Each round rotates the only available source, checks one new block and
+catches up the other two peers. Every tenth round interrupts all sources.
+Every twentieth round forces a DogeGo restart. The test requires at least
+60 rounds, six full outages, three restarts and final agreement with all
+three peers. Both extended tests are opt-in and use Regtest only.
 
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
 1,001,000 blocks after genesis, 768 MiB of active canonical blocks, 256 KiB

@@ -35,6 +35,7 @@ var errRegInput = errors.New("missing, immature or nonfinal input")
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
+	staged *regIndex
 	cold   *regDB
 	prefix int // unchanged committed block count
 	disk   bool

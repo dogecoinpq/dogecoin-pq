@@ -25,6 +25,7 @@ const indexWidth = 72 // block ID, body/undo digest, cumulative bytes and undo c
 const hotDepth = 11
 
 type regIndex struct {
+	alt     bool
 	live    *coinDirectory
 	height  int
 	pages   [][32]byte
@@ -53,6 +54,9 @@ func (idx *regIndex) metadata(c *regChain, epoch uint64) ([]byte, [32]byte, erro
 	h := sha256.New()
 	if idx.live != nil {
 		b[0] = 4
+		if idx.alt {
+			b[0] = 5
+		}
 		b = idx.live.encode(b)
 		h.Write([]byte("dogecoin-pq:dip360-regtest-view:v4\x00"))
 	} else {
@@ -82,7 +86,7 @@ func (idx *regIndex) metadata(c *regChain, epoch uint64) ([]byte, [32]byte, erro
 }
 
 func (d *regDB) get(key []byte, limit int) ([]byte, error) {
-	v, closer, err := d.reader().Get(key)
+	v, closer, err := d.reader().Get(physical(d.alt(), key))
 	if err != nil {
 		return nil, errState
 	}
@@ -153,13 +157,17 @@ func (c *regChain) header(h int, r *regCursor) ([32]byte, int, error) {
 }
 
 func (d *regDB) scan(lo, hi []byte, visit func([]byte, []byte) error) error {
-	it, err := d.reader().NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+	it, err := d.reader().NewIter(&pebble.IterOptions{LowerBound: physical(d.alt(), lo), UpperBound: physical(d.alt(), hi)})
 	if err != nil {
 		return err
 	}
 	defer it.Close()
 	for ok := it.First(); ok; ok = it.Next() {
-		if err = visit(it.Key(), it.Value()); err != nil {
+		key := it.Key()
+		if d.alt() {
+			key = key[1:]
+		}
+		if err = visit(key, it.Value()); err != nil {
 			return err
 		}
 	}
@@ -251,7 +259,7 @@ func (c *regChain) knownParent(id [32]byte) bool {
 	return err != nil || counts[id]+c.known[id] > 0
 }
 
-func (d *regDB) updateParents(batch *pebble.Batch, idx *regIndex, changes map[[32]byte]int) error {
+func (d *regDB) updateParents(batch *regWrites, idx *regIndex, changes map[[32]byte]int) error {
 	var groups [256][][32]byte
 	for id := range changes {
 		groups[id[0]] = append(groups[id[0]], id)
@@ -303,7 +311,7 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 	}
 	n := (height + indexSpan - 1) / indexSpan
 	size := 13 + (n+256+1)*32
-	if raw[0] == 4 {
+	if raw[0] == 4 || raw[0] == 5 {
 		if height < diskHeight {
 			return nil, errState
 		}
@@ -312,7 +320,7 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 	if len(raw) != size {
 		return nil, errState
 	}
-	idx := &regIndex{height: height, pages: make([][32]byte, n)}
+	idx := &regIndex{alt: raw[0] == 5, height: height, pages: make([][32]byte, n)}
 	data := raw[13:]
 	for i := range idx.pages {
 		idx.pages[i] = [32]byte(data[:32])
@@ -322,7 +330,7 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 		idx.parents[i] = [32]byte(data[:32])
 		data = data[32:]
 	}
-	if raw[0] == 4 {
+	if raw[0] == 4 || raw[0] == 5 {
 		var err error
 		idx.live, err = decodeDirectory(data[:bucketCount*36])
 		if err != nil {
@@ -331,8 +339,8 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 		data = data[bucketCount*36:]
 	}
 	d.index = idx
-	d.fast = expected != ""
-	if d.fast {
+	d.fast = expected != "" && !d.repair
+	if expected != "" {
 		var want [32]byte
 		if len(expected) != 64 {
 			return nil, errRollback
@@ -340,6 +348,9 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 		if _, err := hex.Decode(want[:], []byte(expected)); err != nil || subtle.ConstantTimeCompare(want[:], data) != 1 {
 			return nil, errRollback
 		}
+	}
+	if d.repair && (idx.live == nil || len(floor) != 32 || subtle.ConstantTimeCompare(floor, data) != 1) {
+		return nil, errRollback
 	}
 	c := newRegChain()
 	c.cold = d
@@ -363,7 +374,7 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 	// still compare all native rows against independently replayed coins.
 	if idx.live != nil && d.fast {
 		c.disk = true
-	} else {
+	} else if !d.repair {
 		count, total := 0, 0
 		err := d.scan([]byte{'c'}, []byte{'d'}, func(k, v []byte) error {
 			count++
@@ -410,6 +421,11 @@ func (d *regDB) restoreIndex(raw, floor []byte, expected string) (*regChain, err
 	if err = d.finishFloor(floor); err != nil {
 		return nil, err
 	}
+	if d.repair {
+		if err = d.repairCoins(c); err != nil {
+			return nil, err
+		}
+	}
 	d.pool = slices.Clone(c.ordered)
 	d.metaHash = indexHash([]byte("M"), raw)
 	d.opened = d.reads
@@ -434,6 +450,11 @@ func (d *regDB) replayIndex(c *regChain) error {
 		if err != nil || c.connect(b) != nil {
 			return errState
 		}
+		if i >= hotDepth {
+			c.blocks[i-hotDepth] = nil
+			c.undo[i-hotDepth] = nil
+		}
+		clear(c.dirty)
 		d.replayed++
 		undoCount += len(rows)
 		entry, err := r.entry(i)
@@ -478,7 +499,7 @@ func (c *regChain) freeze(d *regDB) {
 	}
 }
 
-func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
+func (d *regDB) commitIndex(c *regChain, batch *regWrites) error {
 	h := len(c.blocks)
 	if h > regMaxHeight {
 		return errState
@@ -493,6 +514,7 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 		}
 		copy(idx.pages, d.index.pages)
 		idx.parents = d.index.parents
+		idx.alt = d.index.alt
 	}
 	// Indexing starts at genesis on upgrade, but already committed
 	// bodies and native rows in the common prefix stay in place.
@@ -549,10 +571,7 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 			}
 			undoCount += len(rows)
 			sum := rows.seal(bodyHash)
-			page = append(page, c.ids[i+1][:]...)
-			page = append(page, sum[:]...)
-			page = binary.LittleEndian.AppendUint32(page, uint32(c.sizes[i+1]))
-			page = binary.LittleEndian.AppendUint32(page, uint32(undoCount))
+			page = appendIndexEntry(page, c, i, sum, undoCount)
 		}
 		key := regKey('H', n)
 		idx.pages[n] = indexHash(key, page)
@@ -590,6 +609,11 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 	if err := d.updatePool(batch, c); err != nil {
 		return err
 	}
+	return d.finishIndex(c, batch, idx)
+}
+
+func (d *regDB) finishIndex(c *regChain, batch *regWrites, idx *regIndex) error {
+	h := len(c.blocks)
 	meta, seal, err := idx.metadata(c, d.epoch+1)
 	if err != nil {
 		return err
@@ -606,7 +630,7 @@ func (d *regDB) commitIndex(c *regChain, batch *pebble.Batch) error {
 	return nil
 }
 
-func (d *regDB) updateCoins(batch *pebble.Batch, c *regChain) error {
+func (d *regDB) updateCoins(batch *regWrites, c *regChain) error {
 	d.coinWrites = 0
 	if d.index == nil && len(d.rows) == 0 {
 		// Fresh or legacy body-only state has no native view to update.
@@ -639,4 +663,12 @@ func (d *regDB) updateCoins(batch *pebble.Batch, c *regChain) error {
 		d.coinWrites++
 	}
 	return nil
+}
+
+func appendIndexEntry(page []byte, c *regChain, i int, sum [32]byte, undoCount int) []byte {
+	page = append(page, c.ids[i+1][:]...)
+	page = append(page, sum[:]...)
+	page = binary.LittleEndian.AppendUint32(page, uint32(c.sizes[i+1]))
+	page = binary.LittleEndian.AppendUint32(page, uint32(undoCount))
+	return page
 }

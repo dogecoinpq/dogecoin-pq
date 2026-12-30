@@ -28,6 +28,7 @@ var errRollback = errors.New("Regtest checkpoint does not match independent rece
 // Keep immutable references and native coin rows from the last commit.
 // Per-height block bodies and ordered pool rows are updated in one sync batch.
 type regDB struct {
+	repair                    bool
 	view                      pebble.Reader // immutable background snapshot, otherwise use db
 	fault                     error
 	buckets                   int
@@ -97,6 +98,15 @@ func readFloor() ([]byte, error) {
 }
 
 func regOpen(dir *os.File, expected string) (*regDB, *regChain, error) {
+	return openMode(dir, expected, false)
+}
+
+// Recovery is explicit. It never creates a database, accepts a missing
+// controller receipt or guesses between generations after a torn commit.
+func openMode(dir *os.File, expected string, repair bool) (*regDB, *regChain, error) {
+	if repair && len(expected) != 64 {
+		return nil, nil, errRollback
+	}
 	info, err := os.Lstat(regDBPath)
 	fresh := errors.Is(err, os.ErrNotExist)
 	if !fresh && (err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0) {
@@ -134,7 +144,7 @@ func regOpen(dir *os.File, expected string) (*regDB, *regChain, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	d := &regDB{db: db, dir: dir}
+	d := &regDB{db: db, dir: dir, repair: repair}
 	if fresh {
 		err = d.commit(c)
 	} else {
@@ -152,7 +162,11 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 	if err != nil {
 		return nil, errState
 	}
-	if len(value) > 41 && (value[0] == 3 || value[0] == 4) {
+	if d.repair && (len(value) <= 41 || (value[0] != 4 && value[0] != 5)) {
+		closer.Close()
+		return nil, errState
+	}
+	if len(value) > 41 && (value[0] == 3 || value[0] == 4 || value[0] == 5) {
 		if len(value) > regMaxBlock {
 			closer.Close()
 			return nil, errState
@@ -197,6 +211,13 @@ func (d *regDB) restore(floor []byte, expected string) (*regChain, error) {
 	total := 0
 	for valid := it.First(); valid; valid = it.Next() {
 		k, v := it.Key(), it.Value()
+		// An interrupted first sync can leave invisible staging rows.
+		if len(k) > 0 && k[0] == alternate {
+			if it.SeekGE([]byte{alternate + 1}) {
+				return nil, errState // no other high-bit keys are valid
+			}
+			break
+		}
 		if len(k) > 41 || len(v) == 0 || len(v) > regMaxBlock {
 			return nil, errState
 		}
@@ -305,8 +326,11 @@ func (d *regDB) commit(c *regChain) error {
 			return errRollback
 		}
 	}
-	batch := d.db.NewBatch()
+	batch := d.writes()
 	defer batch.Close()
+	if c.staged != nil {
+		return d.publish(c, batch)
+	}
 	if len(c.blocks) >= indexSpan {
 		return d.commitIndex(c, batch)
 	}
@@ -354,7 +378,7 @@ func (d *regDB) commit(c *regChain) error {
 	return nil
 }
 
-func (d *regDB) updatePool(batch *pebble.Batch, c *regChain) error {
+func (d *regDB) updatePool(batch *regWrites, c *regChain) error {
 	for i, raw := range c.ordered {
 		if i < len(d.pool) && bytes.Equal(raw, d.pool[i]) {
 			continue
@@ -370,7 +394,7 @@ func (d *regDB) updatePool(batch *pebble.Batch, c *regChain) error {
 	}
 	return nil
 }
-func (d *regDB) flush(batch *pebble.Batch, meta []byte, seal [32]byte) error {
+func (d *regDB) flush(batch *regWrites, meta []byte, seal [32]byte) error {
 	if err := batch.Set([]byte("M"), meta, nil); err != nil {
 		return err
 	}
