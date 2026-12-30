@@ -60,9 +60,12 @@ func (b *regWrites) drain() error {
 	b.Batch = b.stage.NewBatch()
 	return nil
 }
-func (b *regWrites) clearSlot(alt bool) error {
+func (b *regWrites) clearSlot(alt, keepCache bool) error {
 	// Never include M. A crash can leave a partial, invisible stage.
-	for _, kind := range []byte{'B', 'H', 'K', 'P', 'c', 'u'} {
+	for _, kind := range []byte{'B', 'R', 'H', 'K', 'P', 'c', 'u'} {
+		if keepCache && (kind == 'B' || kind == 'R') {
+			continue
+		}
 		if err := b.Batch.DeleteRange(physical(alt, []byte{kind}), physical(alt, []byte{kind + 1}), nil); err != nil {
 			return err
 		}
@@ -71,10 +74,11 @@ func (b *regWrites) clearSlot(alt bool) error {
 }
 
 type regStream struct {
-	idx  *regIndex
-	rows *regWrites
-	page []byte
-	undo int
+	idx      *regIndex
+	rows     *regWrites
+	page     []byte
+	undo     int
+	lastHash [32]byte
 }
 
 func (d *regDB) beginStream(height int) (*regStream, error) {
@@ -84,7 +88,7 @@ func (d *regDB) beginStream(height int) (*regStream, error) {
 	rows := d.writes()
 	rows.alt = !rows.alt
 	rows.stage = d.db
-	if err := rows.clearSlot(rows.alt); err != nil {
+	if err := rows.clearSlot(rows.alt, true); err != nil {
 		rows.Close()
 		return nil, err
 	}
@@ -92,8 +96,11 @@ func (d *regDB) beginStream(height int) (*regStream, error) {
 }
 
 // Retain only the time window and the current fetch window. IDs and
-// native coins are still needed until the candidate is fully validated.
+// coin digests are retained until the candidate is fully validated.
 func (st *regStream) add(c *regChain, b *wire.ParsedBlock) error {
+	if c.spill == nil {
+		st.bind(c)
+	}
 	if err := c.connect(b); err != nil {
 		return err
 	}
@@ -111,13 +118,14 @@ func (st *regStream) persist(c *regChain, b *wire.ParsedBlock) error {
 	}
 	undo := undoRows(i+1, c.undo[i])
 	st.undo += len(undo)
-	if st.undo+c.coins.Count() > regMaxRows {
+	if st.undo+c.spill.total > regMaxRows {
 		return errState
 	}
 	if err = undo.delta(st.rows, nil); err != nil {
 		return err
 	}
-	st.page = appendIndexEntry(st.page, c, i, undo.seal(regBodyHash(raw)), st.undo)
+	st.lastHash = regBodyHash(raw)
+	st.page = appendIndexEntry(st.page, c, i, undo.seal(st.lastHash), st.undo)
 	if (i+1)%indexSpan == 0 || i+1 == st.idx.height {
 		k := regKey('H', i/indexSpan)
 		if err = st.rows.Set(k, st.page, nil); err != nil {
@@ -130,8 +138,7 @@ func (st *regStream) persist(c *regChain, b *wire.ParsedBlock) error {
 		c.blocks[i-hotDepth] = nil
 		c.undo[i-hotDepth] = nil
 	}
-	clear(c.dirty)
-	return nil
+	return st.spillCoins(c)
 }
 
 func (st *regStream) seal(c *regChain) error {
@@ -142,21 +149,17 @@ func (st *regStream) seal(c *regChain) error {
 	if err := new(regDB).updateParents(st.rows, st.idx, c.known); err != nil {
 		return err
 	}
-	var writeErr error
-	dir, err := foldDirectory(c, func(k, v []byte) bool {
-		writeErr = st.rows.Set(k, v, nil)
-		return writeErr == nil
-	})
-	if writeErr != nil {
-		return writeErr
+	if c.spill == nil || len(c.dirty) != 0 {
+		return errState
 	}
+	if err := st.rows.drain(); err != nil {
+		return err
+	}
+	dir, err := c.spill.directory()
 	if err != nil {
 		return err
 	}
 	st.idx.live = dir
-	if err = st.rows.drain(); err != nil {
-		return err
-	}
 	// Detect damaged or missing staged rows before publishing the receipt.
 	view := &regDB{db: st.rows.stage, index: st.idx}
 	return view.scrubRows(context.Background())
@@ -164,13 +167,19 @@ func (st *regStream) seal(c *regChain) error {
 
 func (d *regDB) publish(c *regChain, batch *regWrites) error {
 	idx := c.staged
-	if idx.alt == d.alt() || idx.height != len(c.blocks) || idx.live == nil {
+	if c.spill == nil || c.spill.view.fault != nil || idx.alt == d.alt() || idx.height != len(c.blocks) || idx.live == nil {
 		return errState
 	}
-	if err := batch.clearSlot(d.alt()); err != nil {
+	if err := batch.clearSlot(d.alt(), false); err != nil {
 		return err
 	}
 	batch.alt = idx.alt
+	if err := batch.DeleteRange([]byte{'R'}, []byte{'S'}, nil); err != nil {
+		return err
+	}
+	if err := batch.DeleteRange(regKey('B', idx.height), []byte{'C'}, nil); err != nil {
+		return err
+	}
 	for i, raw := range c.ordered {
 		if err := batch.Set(regKey('P', i), raw, nil); err != nil {
 			return err
@@ -180,6 +189,7 @@ func (d *regDB) publish(c *regChain, batch *regWrites) error {
 		return err
 	}
 	d.buckets, d.coinWrites = bucketCount, idx.live.count
+	c.spill = nil
 	c.staged = nil
 	return nil
 }
@@ -205,6 +215,7 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 	}
 	defer func() { st.rows.Close() }()
 	next := newRegChain()
+	st.bind(next)
 	next.ids = append(make([][32]byte, 0, total+1), next.ids[0])
 	next.sizes = make([]int, 1, total+1)
 	next.blocks = make([]*wire.ParsedBlock, 0, total)
@@ -237,26 +248,51 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 		if len(live) == 0 {
 			return 0, errors.New("no remaining body source")
 		}
-		blocks := make([]*wire.ParsedBlock, len(part))
+		start := p.fork + off
+		blocks := st.cached(s.store.seal, start, part)
 		sources := make([]*regPlan, len(part))
-		if err = s.fetchWindow(live, part, blocks, next.sizes[len(next.blocks)], sources); err != nil {
-			return 0, err
-		}
-		s.window = max(s.window, len(blocks))
-		for j, b := range blocks {
-			// Attribute invalid bodies to their actual sender, including
-			// reassigned batches. Local storage errors stop the owner.
-			if err = next.connect(b); err != nil {
-				sources[j].failed = true
+		if blocks == nil {
+			blocks = make([]*wire.ParsedBlock, len(part))
+			if err = s.fetchWindow(live, part, blocks, next.sizes[len(next.blocks)], sources); err != nil {
 				return 0, err
 			}
-			if st.undo+len(next.undo[len(next.undo)-1])+next.coins.Count() > regMaxRows {
-				sources[j].failed = true
-				return 0, errState
+		} else {
+			s.reused += len(part)
+		}
+		s.window = max(s.window, len(blocks))
+		hashes := make([][32]byte, len(part))
+		for j, work := range windowWork(blocks, start+1) {
+			err = next.connectWork(work)
+			if next.spill.view.fault != nil {
+				return localFailure(next.spill.view.fault)
 			}
-			if err = st.persist(next, b); err != nil {
+			if err == nil && !st.fits(next) {
+				err = errState
+			}
+			if err != nil {
+				if sources[j] != nil {
+					sources[j].failed = true
+				} else if e := st.rows.stage.Delete(physical(st.idx.alt, regKey('R', start)), pebble.Sync); e != nil {
+					return localFailure(e)
+				}
+				return 0, err
+			}
+			if err = st.persist(next, work.b); err != nil {
 				return localFailure(err)
 			}
+			hashes[j] = st.lastHash
+		}
+		sum := resumeHash(s.store.seal, start, part, hashes)
+		if err = st.rows.Set(regKey('R', start), sum[:], nil); err != nil {
+			return localFailure(err)
+		}
+		s.peak, s.drains = next.spill.peak, next.spill.drains
+		if off+len(part) < len(p.ids) && s.limit > 0 && s.downloaded >= s.limit {
+			if err = st.rows.Commit(pebble.Sync); err != nil {
+				return localFailure(err)
+			}
+			s.paused = true
+			return 0, nil
 		}
 	}
 	if next.work.Cmp(s.work) <= 0 {

@@ -161,6 +161,9 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 		return 0, nil
 	}
 	s.candidate = ids[len(ids)-1]
+	if s.limit > 0 && len(ids) < streamThreshold {
+		return 0, errors.New("checkpoint requires a long branch")
+	}
 	if s.store != nil && len(ids) >= streamThreshold {
 		return s.stream(plans)
 	}
@@ -318,6 +321,10 @@ func (s *regSession) choose(available []*regPlan) (int, error) {
 
 func (s *regSession) fetchWindow(plans []*regPlan, ids [][32]byte, branch []*wire.ParsedBlock, size int, sources []*regPlan) error {
 	type span struct{ start, end int }
+	batch := regBatch
+	if sources != nil {
+		batch = 64
+	}
 	var todo []span
 	for i := 0; i < len(ids); {
 		if branch[i] != nil {
@@ -325,7 +332,7 @@ func (s *regSession) fetchWindow(plans []*regPlan, ids [][32]byte, branch []*wir
 			continue
 		}
 		end := i + 1
-		for end < len(ids) && end < i+regBatch && branch[end] == nil {
+		for end < len(ids) && end < i+batch && branch[end] == nil {
 			end++
 		}
 		todo = append(todo, span{i, end})
@@ -336,6 +343,7 @@ func (s *regSession) fetchWindow(plans []*regPlan, ids [][32]byte, branch []*wir
 			return errors.New("no remaining body source")
 		}
 		n := min(len(todo), len(plans))
+		s.requests += n
 		chunks := make([]regChunk, n)
 		var wg sync.WaitGroup
 		for i := 0; i < n; i++ {

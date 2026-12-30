@@ -66,6 +66,38 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	// An invalid stage must not be published even after a flush.
 	check(st.rows.drain())
 	view := &regDB{db: d.db, index: st.idx}
+	if next.spill.drains != 1 || len(next.spill.live) != diskHeight || next.coins.Count() != 0 || len(next.dirty) != 0 {
+		t.Fatal("candidate coin cache not released")
+	}
+	if coin, ok := next.lookup(first, 0); !ok || coin.Height != 1 || !coin.Coinbase {
+		t.Fatal("cold candidate lookup")
+	}
+	// Only digests remain in memory. Spilled outputs still count.
+	st.undo = regMaxRows - diskHeight
+	if !st.fits(next) {
+		t.Fatal("rejected exact combined row bound")
+	}
+	st.undo++
+	if st.fits(next) {
+		t.Fatal("ignored flushed coins in combined row bound")
+	}
+	st.undo = 0
+	stagedKey := append(append([]byte{'c'}, first[:]...), 0, 0, 0, 0)
+	original, err := view.get(stagedKey, 10013)
+	check(err)
+	altered := bytes.Clone(original)
+	altered[0] ^= 1
+	check(d.db.Set(physical(st.idx.alt, stagedKey), altered, pebble.Sync))
+	probe := *next.spill
+	var cold [36]byte
+	copy(cold[:], stagedKey[1:])
+	if _, ok := probe.lookup(cold); ok || probe.view.fault == nil {
+		t.Fatal("cold staged coin tamper accepted")
+	}
+	if st.seal(next) == nil || d.alt() || d.epoch != 1 {
+		t.Fatal("corrupt staged coin accepted")
+	}
+	check(d.db.Set(physical(st.idx.alt, stagedKey), original, pebble.Sync))
 	bodyKey := regKey('B', 0)
 	body, err := view.get(bodyKey, regMaxBlock)
 	check(err)
@@ -80,6 +112,9 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	check(d.commit(next))
 	if !d.alt() || d.written != diskHeight {
 		t.Fatal("expected v5 publication")
+	}
+	if _, err = d.get(regKey('R', 0), 32); err == nil || next.spill != nil {
+		t.Fatal("published a temporary cache")
 	}
 	firstReceipt := hex.EncodeToString(d.seal[:])
 	check(d.db.Close())
