@@ -1,0 +1,107 @@
+{
+  "schema": "dogecoin-pq/p2pqmr-vectors/v1",
+  "leaf_tag": "dogecoin-pq:p2pqmr-leaf:v1",
+  "branch_tag": "dogecoin-pq:p2pqmr-branch:v1",
+  "trees": [
+    {
+      "name": "dual_assumption_vault_mainnet",
+      "network": "dq",
+      "leaves": [
+        {
+          "version": 0,
+          "alg_id": 17,
+          "relative_lock_blocks": 0,
+          "pubkey_hash_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "version": 0,
+          "alg_id": 3,
+          "relative_lock_blocks": 43200,
+          "pubkey_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      ],
+      "leaf_hashes_hex": [
+        "e7e1449ce36fc0471cded93a888a98ebc8d34f75db8215bcc9f2f7f2ee26483a",
+        "e3685eb0a685157e6e7a4747d2c0c80949ab6345b81ac5ba77adadb187b863bf"
+      ],
+      "merkle_root_hex": "c0328055f2b781bdd1610fe3f2bd76d7fd6e98347c4e251fe818a0a28175726f",
+      "address": "dq1q8qr9qz472mcr0w3vy878u4awmtl6m5cx37yufglaqv2pg5pw4ex7ad442z",
+      "script_pubkey_hex": "512101c0328055f2b781bdd1610fe3f2bd76d7fd6e98347c4e251fe818a0a28175726f",
+      "proofs": [
+        [
+          "e3685eb0a685157e6e7a4747d2c0c80949ab6345b81ac5ba77adadb187b863bf"
+        ],
+        [
+          "e7e1449ce36fc0471cded93a888a98ebc8d34f75db8215bcc9f2f7f2ee26483a"
+        ]
+      ]
+    },
+    {
+      "name": "three_leaf_odd_promotion_regtest",
+      "network": "rdq",
+      "leaves": [
+        {
+          "version": 0,
+          "alg_id": 17,
+          "relative_lock_blocks": 0,
+          "pubkey_hash_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "version": 0,
+          "alg_id": 3,
+          "relative_lock_blocks": 43200,
+          "pubkey_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "version": 0,
+          "alg_id": 2,
+          "relative_lock_blocks": 1440,
+          "pubkey_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      ],
+      "leaf_hashes_hex": [
+        "e7e1449ce36fc0471cded93a888a98ebc8d34f75db8215bcc9f2f7f2ee26483a",
+        "e3685eb0a685157e6e7a4747d2c0c80949ab6345b81ac5ba77adadb187b863bf",
+        "529479bde72907d31410723503994c0215a5b62b557dc261850f9fdbe56178bf"
+      ],
+      "merkle_root_hex": "d16cd69e3eccab4f0773402b56655f8337c69ef7d85025a4671d4e252b31d42e",
+      "address": "rdq1q8gke4578mx2knc8wdqzk4n9t7pn03577lv9qfdyvuw5ufftx82zu5qac3f",
+      "script_pubkey_hex": "512101d16cd69e3eccab4f0773402b56655f8337c69ef7d85025a4671d4e252b31d42e",
+      "proofs": [
+        [
+          "e3685eb0a685157e6e7a4747d2c0c80949ab6345b81ac5ba77adadb187b863bf",
+          "529479bde72907d31410723503994c0215a5b62b557dc261850f9fdbe56178bf"
+        ],
+        [
+          "e7e1449ce36fc0471cded93a888a98ebc8d34f75db8215bcc9f2f7f2ee26483a",
+          "529479bde72907d31410723503994c0215a5b62b557dc261850f9fdbe56178bf"
+        ],
+        [
+          "c0328055f2b781bdd1610fe3f2bd76d7fd6e98347c4e251fe818a0a28175726f"
+        ]
+      ]
+    }
+  ],
+  "invalid_addresses": [
+    {
+      "name": "corrupted_checksum",
+      "address": "dq1q8qr9qz472mcr0w3vy878u4awmtl6m5cx37yufglaqv2pg5pw4ex7ad442q",
+      "reason": "invalid bech32m checksum"
+    },
+    {
+      "name": "wrong_version_0x00_33B",
+      "address": "dq1qrqr9qz472mcr0w3vy878u4awmtl6m5cx37yufglaqv2pg5pw4ex78jq2f4",
+      "reason": "P2PQMR requires version 0x01"
+    },
+    {
+      "name": "p2pqh_v0_34B_rejected",
+      "address": "dq1qqquqv5q2het0qda69sslcljh4md0ltwnq68cn39rl5p3g9zs96hymcgh5y9v",
+      "reason": "P2PQH 34B payload must not decode as P2PQMR"
+    },
+    {
+      "name": "upstream_dpq_hrp_rejected",
+      "address": "dpq1q8qr9qz472mcr0w3vy878u4awmtl6m5cx37yufglaqv2pg5pw4ex7s7dlkh",
+      "reason": "upstream dpq HRP isolated from local dq/tdq/rdq"
+    }
+  ]
+}
