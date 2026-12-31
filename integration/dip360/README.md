@@ -451,8 +451,15 @@ digest must still match. The node revalidates the cached replacement
 bodies, switches branches and rejects the old shorter chain. By default
 the test detaches 16,384 blocks. Set `DIP360_BURST_REORG_MILLION=1` to
 detach 1,000,000 blocks with 49,152 payments on each branch. The follower
-uses a 288 MiB Go runtime target. Allow disk space for both full branches
-and the follower's staging database.
+uses a 288 MiB Go runtime target. The standalone experimental peer sets
+GOGC to 40 at runtime targets of 288 MiB or less, unless the caller has
+set GOGC explicitly in the peer environment. The isolated test controller
+starts the peer with a clean environment and does not forward shell GOGC.
+This trades additional collections for less transient
+heap. It leaves the memory limit and the imported node package unchanged.
+Compare peak RSS and elapsed time on the same branch and host. Neither
+the soft target nor this collection policy guarantees an RSS ceiling.
+Allow disk space for both full branches and the follower's staging database.
 
 Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
 They start from 4,096 shared blocks to exercise disk-backed state.

@@ -39,11 +39,13 @@ unset GIT_INDEX_FILE
   go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
   if "$relay"; then
     go vet -mod=readonly -tags=dip360regtest ./node ./store
-    go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
+    go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go" "$here/testdata/full/main_test.go"
     go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|Resume|Compact|StreamRecovery|PeerRotation|EqualHeightOrder|PageBoundary|Advance|LongChainLimits)$' ./node | tee "$work/state.log"
     for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk Resume Compact StreamRecovery PeerRotation EqualHeightOrder PageBoundary Advance LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
+    go test -mod=readonly -tags=dip360regtest -count=1 -v "$here/testdata/full/main.go" "$here/testdata/full/main_test.go" | tee "$work/heap.log"
+    grep -q "^--- PASS: TestPeerHeapPolicy " "$work/heap.log"
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
     go test -mod=readonly -tags=dip360regtest -c -o "$work/peer" "${tests[@]}"
   fi
