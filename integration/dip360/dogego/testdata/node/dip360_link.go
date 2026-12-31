@@ -26,6 +26,7 @@ import (
 // coins, block hashes, network selector or peer discovery in the interface.
 type regCommand struct {
 	Op    string
+	Limit int
 	Port  uint16
 	Ports []uint16
 	Raw   []byte
@@ -33,6 +34,9 @@ type regCommand struct {
 }
 
 type regReply struct {
+	Continued                                                                int
+	Paused                                                                   bool
+	Reused, Requests, PeakDirty, Drains                                      int
 	Repaired                                                                 bool
 	Window                                                                   int
 	Outages, Recoveries                                                      int
@@ -54,6 +58,10 @@ type regReply struct {
 }
 
 type regSession struct {
+	progress                                               *streamProgress
+	continued, advance                                     int
+	paused                                                 bool
+	limit, reused, requests, peak, drains                  int
 	store                                                  *regDB
 	window                                                 int
 	offline                                                bool
@@ -287,6 +295,24 @@ func (s *regSession) do(q regCommand, r *regReply) error {
 		return nil
 	}
 	var err error
+	if q.Op == "advance" {
+		// Only an explicit one-peer request can publish a prefix. Once
+		// bootstrapped, use bounded delta commits against the active index.
+		if s.store == nil || q.Limit < 1 || q.Limit > regMaxHeight || len(s.blocks) != 0 && q.Limit > diskHeight {
+			return errors.New("advance size")
+		}
+		s.advance = q.Limit
+		defer func() { s.advance = 0 }()
+		return s.syncPort(q.Port, r)
+	}
+	if q.Op == "checkpoint" {
+		if q.Limit < indexSpan || q.Limit > 65536 || q.Limit%indexSpan != 0 {
+			return errors.New("checkpoint size")
+		}
+		s.limit = q.Limit
+		defer func() { s.limit = 0 }()
+		return s.syncPort(q.Port, r)
+	}
 	if q.Op == "sync" {
 		return s.syncPort(q.Port, r)
 	}
@@ -329,10 +355,11 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		return err
 	}
 	mode := os.Getenv("DIP360_REPAIR_COINS")
-	if mode != "" && mode != "1" {
+	restore := os.Getenv("DIP360_RESTORE_FLOOR")
+	if mode != "" && mode != "1" || restore != "" && restore != "1" {
 		return errState
 	}
-	db, chain, err := openMode(dir, os.Getenv("DIP360_RECEIPT"), mode == "1")
+	db, chain, err := openRecovery(dir, os.Getenv("DIP360_RECEIPT"), mode == "1", restore == "1")
 	if err != nil {
 		return err
 	}
@@ -408,6 +435,12 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 			}
 			auto = true
 		}
+		s.paused = false
+		s.continued = 0
+		if auto || (q.Op != "status" && q.Op != "checkpoint" && q.Op != "sync") {
+			s.progress = nil
+		}
+		s.reused, s.requests, s.peak, s.drains = 0, 0, 0, 0
 		s.downloaded, s.window = 0, 0
 		priorTip, count := s.ids[len(s.ids)-1], len(s.ordered)
 		if auto {
@@ -458,6 +491,8 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		r.Downloaded = s.downloaded
 		r.Repaired = db.repair
 		r.Window = s.window
+		r.Continued = s.continued
+		r.Paused, r.Reused, r.Requests, r.PeakDirty, r.Drains = s.paused, s.reused, s.requests, s.peak, s.drains
 		r.Height = len(s.blocks)
 		if r.Height > 0 {
 			r.LastTxs = len(s.blocks[r.Height-1].Txs)

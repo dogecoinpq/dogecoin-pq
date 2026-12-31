@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dogecoinpq/dogecoin-pq/internal/strictjson"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 )
 
@@ -80,7 +81,7 @@ func readDocument(r io.Reader, limit int64, depth int, dst any) error {
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	if !uniqueFields(d, depth) {
+	if !strictjson.UniqueFields(d, depth) {
 		return ErrInventory
 	}
 	d = json.NewDecoder(bytes.NewReader(data))
@@ -89,44 +90,6 @@ func readDocument(r io.Reader, limit int64, depth int, dst any) error {
 		return ErrInventory
 	}
 	return nil
-}
-
-func uniqueFields(d *json.Decoder, remaining int) bool {
-	if remaining < 0 {
-		return false
-	}
-	tok, err := d.Token()
-	if err != nil || tok == nil {
-		return false
-	}
-	if tok != json.Delim('{') && tok != json.Delim('[') {
-		return true
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		if tok == json.Delim('{') {
-			k, err := d.Token()
-			key, ok := k.(string)
-			if err != nil || !ok {
-				return false
-			}
-			for _, c := range key {
-				if c > 127 {
-					return false
-				}
-			}
-			key = strings.ToLower(key)
-			if seen[key] {
-				return false
-			}
-			seen[key] = true
-		}
-		if !uniqueFields(d, remaining-1) {
-			return false
-		}
-	}
-	_, err = d.Token()
-	return err == nil
 }
 
 func amount(raw json.RawMessage) (int64, error) {

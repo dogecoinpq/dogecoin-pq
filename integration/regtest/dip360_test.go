@@ -35,6 +35,10 @@ func nativeFunding(t *testing.T, miner *node, version byte) ([]string, []nativeC
 }
 
 func fundNativeSchemes(t *testing.T, miner *node, version byte, ids []byte) ([]string, []nativeCoin) {
+	return fundNativeValue(t, miner, version, ids, 10*testCoin)
+}
+
+func fundNativeValue(t *testing.T, miner *node, version byte, ids []byte, amount uint64) ([]string, []nativeCoin) {
 	var src string
 	miner.must(t, "getnewaddress", &src)
 	var history []string
@@ -62,10 +66,10 @@ func fundNativeSchemes(t *testing.T, miner *node, version byte, ids []byte) ([]s
 		hash := sha256.Sum256(append([]byte{id}, pub...))
 		script := append([]byte{0x50 + version, 32}, hash[:]...)
 		coins[i] = nativeCoin{id: id, pk: pub, script: script, sk: sk}
-		raw = append(le.AppendUint64(raw, 10*testCoin), 34)
+		raw = append(le.AppendUint64(raw, amount), 34)
 		raw = append(raw, script...)
 	}
-	raw = append(le.AppendUint64(raw, uint64(fixtureAmount-int64(len(ids))*10*testCoin-testCoin)), 25)
+	raw = append(le.AppendUint64(raw, uint64(fixtureAmount-int64(len(ids))*int64(amount)-testCoin)), 25)
 	raw = le.AppendUint32(append(raw, ownedScript(t, miner, src)...), 0)
 	var parent string
 	miner.must(t, "sendrawtransaction", &parent, signLegacy(t, miner, hex.EncodeToString(raw)))

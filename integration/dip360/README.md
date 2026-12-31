@@ -182,10 +182,68 @@ key space, draining batches at 4 MiB. Metadata selects the original v4
 layout or the prefixed v5 layout. Its version is covered by the receipt.
 The node reads the staged rows back before switching metadata, replacing
 the pool and deleting the old ranges in one synced batch. A failed fetch,
-invalid fork or tie leaves the active branch selected. The next attempt
-clears the inactive ranges and starts again. Plan for temporary disk space
-for both branches. Header IDs, height slots, candidate coins and parent
-counts still grow with the chain. The window bounds body count only.
+invalid fork or tie leaves the active branch selected. Plan for temporary
+disk space for both branches.
+
+During a stream the [candidate coin buffer](dogego/testdata/node/dip360_spill.go)
+flushes at block boundaries once 4,096 distinct outpoints have changed
+or the last block arrives. A single block can cross this threshold.
+Logical coin and undo limits include previously flushed entries.
+The next window looks up older coins in the inactive slot and checks
+them against per-outpoint digests computed in memory. The final scan
+requires exactly the expected set and canonical values. Full coin values
+leave the buffer after each flush. The [compact index](dogego/testdata/node/dip360_compact.go)
+keeps full outpoints and 32-byte commitments in sorted shards. It removes
+old rows before inserting replacements so a full shard can exchange rows
+in a single flush. Large shards grow in 64-entry steps.
+Once the directory matches the live coins, the node drops the individual
+outpoint commitments. Later lookups verify the entire affected bucket.
+The archive verification pass builds parent ID partitions from bodies
+authenticated against the staged pages, including their undo commitments.
+Sorting and counting one partition at a time produces the same K rows as
+the incremental writer, including repeated IDs and spent parents. Memory
+still grows with height, live outpoints and transaction occurrences.
+
+For incremental publication, the controller can send `advance` with one
+loopback `Port` and a positive block `Limit`. From genesis the maximum is
+1,001,000. After the first commit it is 4,096. The node stops collecting
+headers at the limit and validates the selected blocks before committing
+the extension as the active chain. The next request starts from the
+committed tip. Repeat until the peer returns no new bodies. Keep the
+latest successful receipt independently for restart, as for `sync`.
+Losing an unacknowledged reply can leave that receipt stale. Never
+substitute a value read from the node database. A divergent suffix is
+rejected. Use normal `sync` for an atomic branch replacement.
+
+An initial stream grows its validated ID prefix in the received header
+buffer after each window has been fetched and matched. Only the connected
+prefix is visible to validation. Delta updates allocate room for their
+suffix when copying the active prefix.
+
+The controller can send `checkpoint` with a loopback `Port` and a
+`Limit` of 256 to 65,536 new bodies in multiples of 256. For long
+suffixes the node returns `Paused` after syncing a complete window at
+the limit, leaving the active receipt unchanged. If the branch ends
+first, normal publication applies. A later `sync` or `checkpoint`
+fetches fresh headers. Within the same process, `Continued` counts
+previously validated suffix bodies retained in one unpublished candidate.
+Continuation requires an unchanged active receipt, inactive slot, fork,
+target height and verified header prefix. A different prefix or height
+starts a new validation pass. Publication still checks all staged rows.
+After process exit, only the untrusted disk cache survives. `Reused`
+counts bodies validated again from disk, and `Requests` counts body
+batches fetched from peers. Valid cached bodies need no second write.
+Only explicitly paused windows are guaranteed flushed before a reply.
+An abrupt exit can also leave usable earlier windows.
+
+The [window checksum](dogego/testdata/node/dip360_resume.go) binds the
+active receipt, start, ordered block IDs and canonical body hashes.
+A missing or mismatched window is downloaded again. This is an
+untrusted download cache. All proofs, signatures, commitments, coin
+changes and contextual rules run again, including for cached bodies.
+A failed contextual check invalidates the marker and rejects that
+attempt. Only the last published receipt can authorize fast startup.
+Successful publication drops cache markers and stale suffix rows.
 
 On startup, an explicit `DIP360_REPAIR_COINS=1` requires a matching
 independently held `DIP360_RECEIPT`, a single matching local floor and a
@@ -247,6 +305,16 @@ hardware monotonic counter or protection against a compromised controller.
 Files contain plaintext test data. Use a disposable private directory
 on Linux or macOS.
 
+If only the local companion file is missing, a one-time launch with
+`DIP360_RESTORE_FLOOR=1` and the last independently retained
+`DIP360_RECEIPT` can recover a v4 or v5 database. The node verifies the
+metadata, pool and all indexed history, undo, parent and coin records
+before installing a synced file without overwriting any existing path.
+The file system must support hard links. Remove the flag on the next
+launch. Missing or stale anchors, conflicting local files, failed audits
+and simultaneous coin repair are rejected. This operation cannot decide
+which state won if the controller missed the acknowledgement.
+
 ### Automatic polling and 1,024-block fork
 
 The [scheduler](dogego/testdata/node/dip360_sync.go) accepts two to
@@ -260,8 +328,9 @@ requires a further request, even at the tip. Fixed-target length orders
 candidate attempts. At equal height a competing suffix is checked before
 a peer with no new headers. A validated tie is cached without changing
 the active tip. Only peers reporting the same fork and complete
-suffix share body requests. Workers fetch up to 16 bodies each per
-round. A failed range can be retried on a surviving peer. Only the
+suffix share body requests. Workers fetch up to 16 bodies per short request or 64 per
+streamed request. Two workers check independent proofs in a streamed
+window. The owner applies transactions sequentially. A failed range can be retried on a surviving peer. Only the
 owner stages validation and commits the winning branch. It waits for
 each round, so a slow link can delay progress until its deadline.
 No worker performs network discovery.
@@ -336,13 +405,78 @@ sync and forced restart, logs peak RSS of each DogeGo child on Linux
 and macOS and checks that the shorter fork cannot roll back the winner.
 This measures a fixed-target, coinbase-only workload on an isolated host.
 
+The [mixed fixture](../regtest/dip360_mixed_test.go) starts with a
+disposable Regtest wallet funding two native outputs. A separate
+wallet-free Core node confirms one ML-DSA-44 and one ML-DSA-87 spend
+every 512 blocks. Each payment consumes the prior output of its scheme.
+The default 16,384-block run adds two same-block children at height
+4,608. It pauses twice at 4,096-block intervals, checks in-process
+continuation, then kills the verification process, resumes from disk,
+compares the entire UTXO set with Core and forces a second restart. `DIP360_MIXED_MILLION=1` uses 1,000,000 blocks, 1,953
+pairs and two pauses of 32,768 new bodies each. This is a sparse
+payment workload.
+
+Set `DIP360_DENSE=1` with `--relay` to add the [dense test](../regtest/dip360_dense_test.go).
+After height 4,096, Core must confirm three ML-DSA-44 and three ML-DSA-87
+payments in each of 2,048 consecutive blocks. These six linked payment
+chains use all six transaction slots, six of eight inputs and 24 of 28
+verification units per block. The generating Core node enforces
+the extra limits. Its service bit differs from the standard v3 profile.
+A second Core node accepts the serialized blocks through local RPC,
+checks every tip and must match the first node's work and UTXO digest
+before extending the chain and serving it over v3 P2P. No peer advertises
+unsupported limits. The test checks all 12,288 transaction IDs. It advances through five
+checkpoints with two forced restarts before publication, checks the UTXO
+digest against Core at 16,384, and restarts again without replay.
+All limits and results apply only to these isolated experimental builds.
+
+The [burst test](../regtest/dip360_bursts_test.go) uses standard v3
+and four runs of 16 consecutive six-payment blocks in a 16,384-block
+chain. With `DIP360_BURST_MILLION=1`, it generates one million blocks.
+The last 1,024 blocks of each 125,000-block segment carry three ML-DSA-44
+and three ML-DSA-87 spends each, for 49,152 payments in 8,192 dense blocks.
+Core checks inclusion and runs level-four verification over each dense
+window. The follower uses two Go workers and a 384 MiB Go runtime memory
+target, which does not cap process RSS. It publishes through 999,488,
+then adds 256 blocks twice. The small run uses two eight-block deltas.
+Each commit is followed by a forced process exit and independent receipt
+reopen. The test checks zero replay, exact download and write counts,
+an idle retry, and agreement with Core on the tip, work and UTXO set.
+
+The dense fork test builds two independent branches with the same
+payment schedule and extends the second by one block. It pauses the
+replacement after 4,096 bodies, kills the follower and removes the active
+local floor from its directory. On recovery the original tip and UTXO
+digest must still match. The node revalidates the cached replacement
+bodies, switches branches and rejects the old shorter chain. By default
+the test detaches 16,384 blocks. Set `DIP360_BURST_REORG_MILLION=1` to
+detach 1,000,000 blocks with 49,152 payments on each branch. The follower
+uses a 288 MiB Go runtime target. The standalone experimental peer sets
+GOGC to 40 at runtime targets of 288 MiB or less, unless the caller has
+set GOGC explicitly in the peer environment. The isolated test controller
+starts the peer with a clean environment and does not forward shell GOGC.
+This trades additional collections for less transient
+heap. It leaves the memory limit and the imported node package unchanged.
+Compare peak RSS and elapsed time on the same branch and host. Neither
+the soft target nor this collection policy guarantees an RSS ceiling.
+Allow disk space for both full branches and the follower's staging database.
+
 Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
 They start from 4,096 shared blocks to exercise disk-backed state.
 Each round rotates the only available source, checks one new block and
 catches up the other two peers. Every tenth round interrupts all sources.
 Every twentieth round forces a DogeGo restart. The test requires at least
 60 rounds, six full outages, three restarts and final agreement with all
-three peers. Both extended tests are opt-in and use Regtest only.
+three peers. `DIP360_SOAK=2` runs for two hours, doubles the minimum
+counts and requires a confirmed pair of native payments every round.
+Starting with the first outage, it also kills and restarts the follower
+every 40 rounds with all sources unavailable. The new process must see
+the outage again without changing the receipt before service resumes.
+With `DIP360_SOAK=3` the run lasts three hours, requires at least 180
+rounds and restores a missing floor from a separately saved receipt
+during each offline restart. The controller uses disposable files.
+These tests cover process termination and file loss on isolated Regtest.
+They do not simulate a power failure or loss of the controller anchor.
 
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
 1,001,000 blocks after genesis, 768 MiB of active canonical blocks, 256 KiB

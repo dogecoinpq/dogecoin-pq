@@ -272,3 +272,67 @@ func TestDIP360EqualHeightOrder(t *testing.T) {
 		t.Fatal("failed to reuse cached tie")
 	}
 }
+
+func TestDIP360Advance(t *testing.T) {
+	s := &regSession{regChain: newRegChain(), store: &regDB{}}
+	invalid := func(n int) {
+		t.Helper()
+		if err := s.do(regCommand{Op: "advance", Limit: n}, new(regReply)); err == nil || err.Error() != "advance size" || s.advance != 0 {
+			t.Fatal("advance limit")
+		}
+	}
+	invalid(-1)
+	invalid(0)
+	invalid(regMaxHeight + 1)
+	if err := s.connect(regTestBlock(t, s.ids[0], 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	invalid(diskHeight + 1)
+	tip := s.ids[1]
+	for _, prev := range [][32]byte{s.ids[0], tip} {
+		a, b := net.Pipe()
+		b.SetDeadline(time.Now().Add(5 * time.Second))
+		s.link = NewMsgWriter(a, regMagic)
+		s.advance = 1
+		page := make([]wire.DecodedHeader, 2)
+		parent := prev
+		for i := range page {
+			h := make([]byte, 80)
+			copy(h[4:], parent[:])
+			binary.LittleEndian.PutUint32(h[72:], regBits)
+			page[i].Header80 = h
+			parent = pow.BlockHashLE(h)
+		}
+		raw, err := wire.EncodeHeadersPayload(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer b.Close()
+			link := NewMsgWriter(b, regMagic)
+			cmd, _, err := link.ReadMessage()
+			if err != nil || cmd != "getheaders" {
+				done <- errors.New("header request")
+				return
+			}
+			done <- link.Write("headers", raw)
+		}()
+		p := regPlan{peer: s}
+		err = p.headers()
+		a.Close()
+		if e := <-done; e != nil {
+			t.Fatal(e)
+		}
+		if prev == tip {
+			if err != nil || p.fork != 1 || len(p.ids) != 1 || p.ids[0] != pow.BlockHashLE(page[0].Header80) {
+				t.Fatal("extension boundary")
+			}
+		} else if err == nil || err.Error() != "advance requires tip extension" || len(p.ids) != 0 {
+			t.Fatal("partial replacement")
+		}
+		if len(s.ids) != 2 || s.ids[1] != tip {
+			t.Fatal("headers published state")
+		}
+	}
+}

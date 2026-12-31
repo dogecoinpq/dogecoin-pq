@@ -390,6 +390,20 @@ static UniValue Recipient(const JSONRPCRequest& r)
     return out;
 }
 
+// Private challenge response for a locally reviewed v3 receive path.
+static UniValue ProveUpgrade(const JSONRPCRequest& r)
+{
+    NativeRequest(r, 5, "provedip360upgrade account index role plan_id nonce");
+    LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+    Account account(r.params[0]);
+    const uint32_t index = PathNumber(r.params[1]);
+    const uint32_t role = PathNumber(r.params[2]);
+    const uint256 plan = ReadPlan(r.params[3]), nonce = ReadPlan(r.params[4]);
+    PlanCheck(Dynamic() && NativeOpcode() == OP_3 && index < RANGE && (role == 1 || role == 2) &&
+              !plan.IsNull() && !nonce.IsNull(), "Invalid upgrade challenge");
+    return NativeKey(account.Child({0, index})).UpgradeProof(role, plan, nonce);
+}
+
 // Only deterministic programs are cached. The active chain, mempool,
 // wallet locks and durable change markers remain authoritative.
 static UniValue Index(const JSONRPCRequest& r, bool clear)
@@ -1473,6 +1487,7 @@ static void RegisterNativeHD(CRPCTable& table)
     }
     if (nativehd::Dynamic()) {
         static const CRPCCommand dynamic[] = {
+            {"regtest", "provedip360upgrade", &nativehd::ProveUpgrade, false, {"account","index","role","plan_id","nonce"}},
             {"regtest", "indexdip360hd", &nativehd::BuildPage, false, {"account"}},
             {"regtest", "cleardip360index", &nativehd::ClearPage, false, {"account"}},
             {"regtest", "getnewdip360hdrecipient", &nativehd::Issue, false, {"account"}},

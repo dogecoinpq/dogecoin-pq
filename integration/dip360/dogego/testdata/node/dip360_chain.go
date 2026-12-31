@@ -35,6 +35,7 @@ var errRegInput = errors.New("missing, immature or nonfinal input")
 var regMagic = [4]byte{0xfa, 0xbf, 0xb5, 0xda}
 
 type regChain struct {
+	spill  *regSpill
 	staged *regIndex
 	cold   *regDB
 	prefix int // unchanged committed block count
@@ -223,7 +224,18 @@ func regUnspendable(o wire.TxOut) bool {
 
 // Only called on a fresh staging chain. A failure never mutates active state.
 func (c *regChain) connect(b *wire.ParsedBlock) error {
+	return c.connectWork(checkWork(b, len(c.ids)))
+}
+
+func (c *regChain) connectWork(work blockWork) error {
 	height := len(c.ids)
+	if work.err != nil {
+		return work.err
+	}
+	if work.b == nil || work.height != height {
+		return errState
+	}
+	b := work.b
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || len(b.Txs) < 1 || len(b.Txs) > 32 {
 		return errors.New("block shape or linkage")
 	}
@@ -241,9 +253,6 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	slices.Sort(times)
 	if b.Header.Timestamp <= times[len(times)/2] || int64(b.Header.Timestamp) > time.Now().Unix()+7200 {
 		return errors.New("block time")
-	}
-	if err := regProof(b, height); err != nil {
-		return err
 	}
 	if err := wire.VerifyBlockMerkle(b); err != nil {
 		return err
@@ -314,6 +323,13 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 	if reward < 0 {
 		return errors.New("coinbase overpayment")
 	}
+	if c.spill != nil {
+		for k, e := range undo {
+			if !c.spill.change(k, len(e.PkScript), -1) {
+				return errState
+			}
+		}
+	}
 	for k := range spent {
 		c.dirty[k] = true
 	}
@@ -328,7 +344,11 @@ func (c *regChain) connect(b *wire.ParsedBlock) error {
 				c.coins.RemoveSpentOutpoint(id, uint32(i))
 				continue
 			}
-			c.dirty[regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})] = true
+			k := regPoint(wire.TxIn{PrevHash: id, PrevIdx: uint32(i)})
+			if c.spill != nil && !spent[k] && !c.spill.change(k, len(o.PkScript), 1) {
+				return errState
+			}
+			c.dirty[k] = true
 		}
 	}
 	return c.attach(b, len(encoded), undo)
@@ -341,8 +361,10 @@ func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regHistoryMax {
 		return errState
 	}
-	for _, tx := range b.Txs {
-		c.known[tx.TxHash()]++
+	if c.spill == nil {
+		for _, tx := range b.Txs {
+			c.known[tx.TxHash()]++
+		}
 	}
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))
@@ -409,6 +431,9 @@ func regRemember(outputs map[[36]byte]wire.TxOut, tx *wire.Tx) {
 func (c *regChain) lookup(id [32]byte, n uint32) (store.UtxoEntry, bool) {
 	k := regPoint(wire.TxIn{PrevHash: id, PrevIdx: n})
 	if !c.dirty[k] {
+		if c.spill != nil {
+			return c.spill.lookup(k)
+		}
 		if c.parent != nil {
 			return c.parent.lookup(id, n)
 		}
@@ -426,7 +451,16 @@ func (c *regChain) UnspentEntry(id [32]byte, n uint32) (int64, bool, int64, []by
 	e, ok := c.lookup(id, n)
 	return e.Height, e.Coinbase, e.Value, e.PkScript, ok
 }
-func (c *regChain) stage(fork int) (*regChain, error) {
+
+// Reserve exactly one suffix. Growing four cloned slices on the first
+// appended block would briefly retain two copies of the shared prefix.
+func withSuffix[T any](prefix []T, extra int) []T {
+	out := make([]T, len(prefix), len(prefix)+extra)
+	copy(out, prefix)
+	return out
+}
+
+func (c *regChain) stage(fork, extra int) (*regChain, error) {
 	for i := max(0, fork-11); i < len(c.blocks); i++ {
 		if err := c.hydrate(i); err != nil {
 			return nil, err
@@ -438,10 +472,10 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 	next.prefix = min(c.prefix, fork)
 	next.cold = c.cold
 	next.known = maps.Clone(c.known)
-	next.ids = slices.Clone(c.ids[:fork+1])
-	next.sizes = slices.Clone(c.sizes[:fork+1])
-	next.blocks = slices.Clone(c.blocks[:fork])
-	next.undo = slices.Clone(c.undo[:fork])
+	next.ids = withSuffix(c.ids[:fork+1], extra)
+	next.sizes = withSuffix(c.sizes[:fork+1], extra)
+	next.blocks = withSuffix(c.blocks[:fork], extra)
+	next.undo = withSuffix(c.undo[:fork], extra)
 	next.work.Mul(next.work, big.NewInt(int64(fork+1))) // fixed target including genesis
 	for i := len(c.blocks) - 1; i >= fork; i-- {
 		for _, tx := range c.blocks[i].Txs {
@@ -479,7 +513,7 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 		defer clear(c.blocks[lo:hi])
 		defer clear(c.undo[lo:hi])
 	}
-	next, err := c.stage(fork)
+	next, err := c.stage(fork, len(branch))
 	if err != nil {
 		return 0, err
 	}

@@ -85,6 +85,24 @@ public:
         return CScript() << opcodetype(NativeOpcode()) << ToByteVector(commitment);
     }
 
+    // Local wallet proof only. Never accept an arbitrary signing digest.
+    UniValue UpgradeProof(unsigned char role, const uint256& plan, const uint256& nonce) const
+    {
+        RequireCustody();
+        static const unsigned char tag[] = "dogecoin-pq:regtest:dip360-upgrade-proof:v1";
+        // Ephemeral per-process identity distinguishes a restore drill from
+        // a second request accidentally sent to the same live wallet.
+        static const uint256 instance = GetRandHash();
+        uint256 digest;
+        CSHA256().Write(tag, sizeof(tag)).Write(&role, 1).Write(plan.begin(), 32)
+            .Write(nonce.begin(), 32).Write(instance.begin(), 32).Finalize(digest.begin());
+        UniValue out(UniValue::VOBJ);
+        out.pushKV("instance", HexStr(instance));
+        out.pushKV("public_key", HexStr(pub));
+        out.pushKV("signature", HexStr(SignDigest(digest)));
+        return out;
+    }
+
     void Sign(CMutableTransaction& tx, const CTxOut& prev, uint32_t index = 0) const
     {
         AssertLockHeld(cs_main);
@@ -93,14 +111,21 @@ public:
         stack = {{1}, pub, {1}}; // SIGHASH_ALL, public key, ML-DSA-44
         const CTransaction draft(tx);
         const uint256 digest = dip360::Summary(draft, *pcoinsTip).Digest(draft, index, prev);
+        Bytes sig = SignDigest(digest);
+        sig.push_back(1);
+        stack[0].swap(sig);
+    }
+
+private:
+    Bytes SignDigest(const uint256& digest) const
+    {
         Bytes sig(dip360::Scheme(1)->sig);
         size_t n = sig.size();
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
         WalletCheck(ctx && EVP_DigestSignInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr,
                                                  key.get(), nullptr) == 1 &&
                     EVP_DigestSign(ctx.get(), sig.data(), &n, digest.begin(), 32) == 1 && n == sig.size());
-        sig.push_back(1);
-        stack[0].swap(sig);
+        return sig;
     }
 };
 
