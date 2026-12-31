@@ -80,9 +80,11 @@ type LegacySnapshot struct {
 }
 
 func sameUpgradeInputs(a, b []Input) bool {
-	return slices.EqualFunc(a, b, func(left, right Input) bool {
-		return left.Vout == right.Vout && left.Value == right.Value && left.Address == right.Address && sameID(left.TxID, right.TxID)
-	})
+	return slices.EqualFunc(a, b, sameUpgradeInput)
+}
+
+func sameUpgradeInput(left, right Input) bool {
+	return left.Vout == right.Vout && left.Value == right.Value && left.Address == right.Address && sameID(left.TxID, right.TxID)
 }
 
 func legacyView(ctx context.Context, rpc UpgradeRPC, source string) (LegacySnapshot, error) {
@@ -223,6 +225,13 @@ func (w UpgradeWallets) inventory(ctx context.Context, source string) (LegacySna
 	if !sameID(tip, view.Tip) || len(view.Inputs) == 0 || len(view.Inputs) > 8 {
 		return empty, ErrInventory
 	}
+	if err := w.checkUpgradeCoins(ctx, view); err != nil {
+		return empty, err
+	}
+	return view, nil
+}
+
+func (w UpgradeWallets) checkUpgradeCoins(ctx context.Context, view LegacySnapshot) error {
 	for _, in := range view.Inputs {
 		var coin struct {
 			BestBlock     string
@@ -231,15 +240,16 @@ func (w UpgradeWallets) inventory(ctx context.Context, source string) (LegacySna
 			Value         json.RawMessage
 			ScriptPubKey  struct{ Hex string }
 		}
-		if err = upgradeCall(ctx, w.Active, "gettxout", &coin, in.TxID, in.Vout, true); err != nil {
-			return empty, err
+		if err := upgradeCall(ctx, w.Active, "gettxout", &coin, in.TxID, in.Vout, true); err != nil {
+			return err
 		}
+		script := legacyScript(in.Address)
 		v, e := amount(coin.Value)
-		if e != nil || v != in.Value || coin.Confirmations < 1 || coin.Coinbase == nil || (*coin.Coinbase && coin.Confirmations < 60) || !sameID(tip, coin.BestBlock) || !strings.EqualFold(coin.ScriptPubKey.Hex, hex.EncodeToString(legacyScript(source))) {
-			return empty, ErrCheckpoint
+		if script == nil || e != nil || v != in.Value || coin.Confirmations < 1 || coin.Coinbase == nil || (*coin.Coinbase && coin.Confirmations < 60) || !sameID(view.Tip, coin.BestBlock) || !strings.EqualFold(coin.ScriptPubKey.Hex, hex.EncodeToString(script)) {
+			return ErrCheckpoint
 		}
 	}
-	return view, nil
+	return nil
 }
 
 func upgradePlan(view LegacySnapshot, dest upgradeDestination, account uint32, fee int64) (UpgradeReview, Batch, error) {
@@ -401,25 +411,9 @@ func (w UpgradeWallets) UpgradeDIP360Regtest(ctx context.Context, source string,
 	if err = fresh(); err != nil {
 		return empty, err
 	}
-	var signed struct {
-		Complete bool
-		Hex      string
-	}
-	if err = upgradeCall(ctx, w.Legacy, "signrawtransaction", &signed, b.Unsigned); err != nil {
-		return empty, err
-	}
-	if !signed.Complete || len(signed.Hex) > 4096 {
-		return empty, ErrCheckpoint
-	}
-	raw, err := hex.DecodeString(signed.Hex)
+	receipt, wire, err := w.signUpgrade(ctx, r.PlanID, b)
 	if err != nil {
-		return empty, ErrCheckpoint
-	}
-	hash := legacyDigest(raw)
-	slices.Reverse(hash[:])
-	receipt := UpgradeReceipt{r.PlanID, hex.EncodeToString(hash[:])}
-	if !matchesSignedBatch(b, signed.Hex, receipt.TxID) {
-		return empty, ErrCheckpoint
+		return empty, err
 	}
 	if err = fresh(); err != nil {
 		return empty, err
@@ -428,7 +422,7 @@ func (w UpgradeWallets) UpgradeDIP360Regtest(ctx context.Context, source string,
 		return empty, ErrCheckpoint
 	}
 	var id string
-	if err = upgradeCall(ctx, w.Active, "sendrawtransaction", &id, signed.Hex); err != nil || !sameID(id, receipt.TxID) {
+	if err = upgradeCall(ctx, w.Active, "sendrawtransaction", &id, wire); err != nil || !sameID(id, receipt.TxID) {
 		return receipt, ErrUpgradeUncertain
 	}
 	return receipt, nil
@@ -454,4 +448,28 @@ func (w UpgradeWallets) UpgradeOnce(ctx context.Context, dir, source string, acc
 		}
 		return publishRecord(root, name, data)
 	})
+}
+
+func (w UpgradeWallets) signUpgrade(ctx context.Context, planID string, b Batch) (UpgradeReceipt, string, error) {
+	var signed struct {
+		Complete bool
+		Hex      string
+	}
+	if err := upgradeCall(ctx, w.Legacy, "signrawtransaction", &signed, b.Unsigned); err != nil {
+		return UpgradeReceipt{}, "", err
+	}
+	if !signed.Complete || len(signed.Hex) > 4096 {
+		return UpgradeReceipt{}, "", ErrCheckpoint
+	}
+	raw, err := hex.DecodeString(signed.Hex)
+	if err != nil {
+		return UpgradeReceipt{}, "", ErrCheckpoint
+	}
+	hash := legacyDigest(raw)
+	slices.Reverse(hash[:])
+	receipt := UpgradeReceipt{planID, hex.EncodeToString(hash[:])}
+	if !matchesSignedBatch(b, signed.Hex, receipt.TxID) {
+		return UpgradeReceipt{}, "", ErrCheckpoint
+	}
+	return receipt, signed.Hex, nil
 }

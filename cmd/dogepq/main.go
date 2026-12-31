@@ -28,6 +28,8 @@ func main() {
 		cmdKeyGen(os.Args[2:])
 	case "decode-addr":
 		cmdDecodeAddr(os.Args[2:])
+	case "upgrade-wallet-regtest", "watch-wallet-regtest", "inspect-wallet-regtest":
+		must(walletCommand(os.Args[1], os.Args[2:], os.Stdin, os.Stdout))
 	case "upgrade-regtest", "watch-legacy-regtest":
 		must(upgradeCommand(os.Args[1], os.Args[2:], os.Stdin, os.Stdout))
 	case "journal-regtest":
@@ -69,6 +71,9 @@ func usage() {
 Usage:
   dogepq keygen         [-alg hybrid-mldsa44|mldsa44|mldsa65|slhdsa128s] [-net dq|tdq|rdq] [-show-private]
   dogepq decode-addr    -addr <dq1...|tdq1...|rdq1...>
+  dogepq upgrade-wallet-regtest -dir <private-dir> [-wizard] (private pipe, optional terminal review)
+  dogepq watch-wallet-regtest -dir <private-dir> (private pipe, persistent legacy monitor)
+  dogepq inspect-wallet-regtest -dir <private-dir> (offline attempt IDs, private pipe)
   dogepq upgrade-regtest -dir <private-receipt-dir>   (private wallet pipe, one plan confirmation)
   dogepq watch-legacy-regtest                          (private wallet pipe, read only)
   dogepq journal-regtest -dir <private-dir> -expect <plan-id> -head empty|inspect|anchored|<digest> [-anchor <receipt-dir>] [-append <checkpoint>|-restore <new-file>] < binary-journal-key
