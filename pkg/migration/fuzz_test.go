@@ -336,3 +336,77 @@ func FuzzReadWalletEnvelope(f *testing.F) {
 		}
 	})
 }
+
+func FuzzPartitionWallet(f *testing.F) {
+	var seed bytes.Buffer
+	for i := range 20 {
+		seed.WriteByte(byte(i % 4))
+		_ = binary.Write(&seed, binary.BigEndian, int64(2_000_000))
+	}
+	f.Add(int64(1_000_000), int64(MaxWalletFeeKoinu), uint8(maxWalletBatches), seed.Bytes())
+	f.Add(int64(1_000_000), int64(MaxWalletFeeKoinu), uint8(32), seed.Bytes())
+	f.Add(int64(10_000), int64(1_000_000), uint8(0), []byte{})
+
+	addrs := []string{
+		"mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
+		"n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi",
+		"mgCX7h4eB1t3L6o4M8x4F2pQ9aZ1kR7uV3",
+		"mwmF3s9qE2pL8vX5cB4nH1jK7tR6yU9wA2",
+	}
+
+	f.Fuzz(func(t *testing.T, rate, feeLimit int64, limByte uint8, raw []byte) {
+		if len(raw) > 9*160 {
+			return
+		}
+		limit := int(limByte)
+		if limit > maxWalletBatches {
+			limit = maxWalletBatches
+		}
+		var inputs []Input
+		for i := 0; i+9 <= len(raw); i += 9 {
+			addr := addrs[int(raw[i])%len(addrs)]
+			val := int64(binary.BigEndian.Uint64(raw[i+1 : i+9]))
+			inputs = append(inputs, Input{
+				TxID:    strings.Repeat("cd", 32),
+				Vout:    uint32(len(inputs)),
+				Address: addr,
+				Value:   val,
+			})
+		}
+		groups, err := partitionWallet(LegacySnapshot{Inputs: inputs}, rate, feeLimit, limit)
+		if err != nil {
+			return
+		}
+		if limit <= 0 || len(groups) == 0 || len(groups) > limit {
+			t.Fatalf("partitionWallet returned %d groups for limit=%d", len(groups), limit)
+		}
+		var totalFee, totalInputs, totalValue int64
+		for gi, g := range groups {
+			if len(g.Inputs) == 0 || len(g.Inputs) > WalletPageSize {
+				t.Fatalf("group %d has %d inputs", gi, len(g.Inputs))
+			}
+			if g.Fee <= 0 || g.Fee > 100_000_000 || g.Transfer < 1_000_000 {
+				t.Fatalf("group %d invalid fee=%d transfer=%d", gi, g.Fee, g.Transfer)
+			}
+			var sum int64
+			for _, in := range g.Inputs {
+				if in.Address != g.Inputs[0].Address {
+					t.Fatalf("group %d mixed addresses", gi)
+				}
+				if in.Value <= 0 || in.Value > maxNativeValue-totalValue {
+					t.Fatalf("group %d value overflow", gi)
+				}
+				sum += in.Value
+				totalValue += in.Value
+			}
+			if g.Fee+g.Transfer != sum {
+				t.Fatalf("group %d koinu conservation mismatch", gi)
+			}
+			totalFee += g.Fee
+			totalInputs += int64(len(g.Inputs))
+		}
+		if totalFee > feeLimit || totalInputs != int64(len(inputs)) {
+			t.Fatalf("aggregate mismatch: fee=%d limit=%d inputs=%d/%d", totalFee, feeLimit, totalInputs, len(inputs))
+		}
+	})
+}
