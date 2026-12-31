@@ -45,6 +45,13 @@ func (m *compactCoins) put(k [36]byte, digest [32]byte) error {
 	if len(rows) >= maxBucketRows || m.count >= regMaxRows {
 		return errState
 	}
+	// Bound unused capacity across all 2,048 shards on large streams.
+	// Keep small shards on Go's normal growth path.
+	if len(rows) == cap(rows) && len(rows) >= 256 {
+		grown := make([]coinRef, len(rows), min(maxBucketRows, len(rows)+64))
+		copy(grown, rows)
+		rows = grown
+	}
 	m.shards[n] = slices.Insert(rows, i, coinRef{k, digest})
 	m.count++
 	return nil
@@ -75,7 +82,7 @@ type streamParents [256][][32]byte
 func (p *streamParents) write(rows *regWrites, idx *regIndex) error {
 	for n, ids := range p {
 		slices.SortFunc(ids, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
-		var data []byte
+		data := make([]byte, 0, 36*min(len(ids), regMaxRows))
 		for i := 0; i < len(ids); {
 			id := ids[i]
 			j := i + 1

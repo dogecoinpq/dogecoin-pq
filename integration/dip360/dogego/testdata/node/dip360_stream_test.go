@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"dogego/pow"
@@ -105,8 +106,25 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	if st.seal(next) == nil || d.alt() || d.epoch != 1 {
 		t.Fatal("missing staged block accepted")
 	}
+	if next.spill.live.count != 0 || st.idx.live == nil {
+		t.Fatal("retained dense coin references")
+	}
 	check(st.rows.Set(bodyKey, body, nil))
+	check(d.db.Set(physical(st.idx.alt, stagedKey), altered, pebble.Sync))
+	if st.seal(next) == nil || d.alt() || d.epoch != 1 {
+		t.Fatal("retry accepted changed directory")
+	}
+	check(d.db.Set(physical(st.idx.alt, stagedKey), original, pebble.Sync))
 	check(st.seal(next))
+	if coin, ok := next.lookup(first, 0); !ok || coin.Height != 1 || !next.knownParent(first) {
+		t.Fatal("sealed lookup lost coin or parent")
+	}
+	probe = *next.spill
+	check(d.db.Delete(physical(st.idx.alt, stagedKey), pebble.Sync))
+	if _, ok := probe.lookup(cold); ok || probe.view.fault == nil {
+		t.Fatal("sealed lookup accepted missing coin")
+	}
+	check(d.db.Set(physical(st.idx.alt, stagedKey), original, pebble.Sync))
 	check(st.rows.Close())
 	next = exerciseStreamSources(t, d, view, next)
 	check(d.commit(next))
@@ -118,6 +136,39 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	}
 	firstReceipt := hex.EncodeToString(d.seal[:])
 	check(d.db.Close())
+	rejectLost := func(want string, repair bool) {
+		t.Helper()
+		if bad, _, e := openRecovery(dir, want, repair, true); e == nil {
+			bad.db.Close()
+			t.Fatal("unexpected floor recovery")
+		}
+	}
+	rejectLost(firstReceipt, false) // existing floor
+	check(os.Rename(regFloor, "backup.floor"))
+	rejectLost("", false)
+	rejectLost(strings.Repeat("z", 64), false)
+	rejectLost(genesis, false)
+	rejectLost(firstReceipt, true)
+	if _, e := os.Lstat(regFloor); !os.IsNotExist(e) {
+		t.Fatal("failed recovery installed a floor")
+	}
+	check(os.Symlink("backup.floor", regFloor))
+	rejectLost(firstReceipt, false)
+	check(os.Remove(regFloor))
+	d, c, err = openRecovery(dir, strings.ToUpper(firstReceipt), false, true)
+	check(err)
+	info, e := os.Lstat(regFloor)
+	if e != nil || info.Mode().Perm() != 0600 || info.Size() != 32 {
+		t.Fatal("invalid restored file")
+	}
+	if !d.fast || d.epoch != 2 || len(c.blocks) != diskHeight {
+		t.Fatal("wrong restored generation")
+	}
+	check(d.db.Close())
+	if e := installFloor(dir, make([]byte, 32), true); !os.IsExist(e) {
+		t.Fatal("overwrote floor during recovery")
+	}
+	t.Log("independent receipt restored missing floor, stale, conflicting and unsafe sources rejected")
 	d, c, err = regOpen(dir, firstReceipt)
 	check(err)
 	check(c.connect(indexBlock(t, c)))
@@ -147,6 +198,12 @@ func TestDIP360StreamRecovery(t *testing.T) {
 	extra := append([]byte{'c'}, make([]byte, 36)...)
 	check(d.db.Set(physical(true, extra), value, pebble.Sync))
 	check(d.db.Close())
+	check(os.Rename(regFloor, "damaged.floor"))
+	rejectLost(receipt, false)
+	if _, e := os.Lstat(regFloor); !os.IsNotExist(e) {
+		t.Fatal("damaged rows certified")
+	}
+	check(os.Rename("damaged.floor", regFloor))
 	reject := func(want string) {
 		t.Helper()
 		if bad, _, err := openMode(dir, want, true); err == nil {
@@ -303,13 +360,32 @@ func exerciseStreamSources(t *testing.T, d, staged *regDB, candidate *regChain) 
 	}
 	s = regSession{store: d, regChain: newRegChain(), retry: make(map[uint16]regRetry)}
 	t.Log("foreign receipt, changed prefix, changed height and damaged paused row rejected")
-	a, b = peer(ids, indexSpan/2+1), peer(ids, 0)
-	if _, err = s.stream([]*regPlan{a, b}); err != nil {
+	// A non-page-aligned common prefix and a losing block above it.
+	const fork = 17
+	for _, id := range ids[:fork] {
+		block, e := wire.ParseBlock(data[id])
+		if e != nil || s.connect(block) != nil {
+			t.Fatal("shared prefix")
+		}
+	}
+	parent := s.blocks[0].Txs[0].TxHash()
+	loser := regTestBlock(t, s.ids[fork], 18, 2)
+	if err = s.connect(loser); err != nil {
 		t.Fatal(err)
 	}
-	if !a.failed || b.failed || s.parallel != 2 || s.downloaded != len(ids) || s.window != indexSpan || s.staged == nil || s.staged.height != len(ids) {
+	a, b = peer(ids[fork:], indexSpan/2+1), peer(ids[fork:], 0)
+	a.fork, b.fork = fork, fork
+	detached, e := s.stream([]*regPlan{a, b})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if detached != 1 || !s.spill.parentsReady || !s.knownParent(parent) || s.knownParent(loser.Txs[0].TxHash()) {
+		t.Fatal("shared prefix or detached parent")
+	}
+	if !a.failed || b.failed || s.parallel != 2 || s.downloaded != len(ids)-fork || s.window != indexSpan || s.staged == nil || s.staged.height != len(ids) {
 		t.Fatal("interrupted second window did not recover")
 	}
+	t.Log("shared 17-block prefix retained, detached parent excluded from sealed membership")
 	s.downloaded = 0
 	if _, err = s.stream([]*regPlan{{ids: wrong}}); err != nil || s.downloaded != 0 || s.ids[len(ids)] != ids[len(ids)-1] {
 		t.Fatal("equal-work stream fetched or displaced tip")

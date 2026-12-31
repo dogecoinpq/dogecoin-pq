@@ -83,6 +83,10 @@ func TestDIP360Compact(t *testing.T) {
 	}
 	c := newRegChain()
 	c.spill = &regSpill{parents: parents}
+	if !c.knownParent([32]byte{255, 3}) {
+		t.Fatal("unsealed stage established absence")
+	}
+	c.spill.parentsReady = true
 	if !c.knownParent([32]byte{255, 2}) || c.knownParent([32]byte{255, 3}) {
 		t.Fatal("staged parent membership")
 	}

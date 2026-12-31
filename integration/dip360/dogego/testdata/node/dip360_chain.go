@@ -361,12 +361,9 @@ func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regHistoryMax {
 		return errState
 	}
-	for _, tx := range b.Txs {
-		id := tx.TxHash()
-		if c.spill != nil {
-			c.spill.parents[id[0]] = append(c.spill.parents[id[0]], id)
-		} else {
-			c.known[id]++
+	if c.spill == nil {
+		for _, tx := range b.Txs {
+			c.known[tx.TxHash()]++
 		}
 	}
 	h := b.Header.EncodeWire80()

@@ -4,7 +4,6 @@ package node
 
 import (
 	"bytes"
-	"context"
 	"errors"
 
 	"dogego/store"
@@ -147,29 +146,62 @@ func (st *regStream) seal(c *regChain) error {
 	if c.spill == nil || len(c.known) != 0 || len(c.blocks) != st.idx.height || len(st.page) != 0 {
 		return errState
 	}
-	// Build from the candidate alone, never merge old parent counts.
-	if err := c.spill.parents.write(st.rows, st.idx); err != nil {
-		return err
-	}
-	if len(c.dirty) != 0 {
+	c.spill.parentsReady = false
+	if len(c.dirty) != 0 || c.spill.view.fault != nil {
 		return errState
 	}
 	if err := st.rows.drain(); err != nil {
 		return err
 	}
-	dir, err := c.spill.directory()
-	if err != nil {
+	if st.idx.live == nil {
+		dir, err := c.spill.directory()
+		if err != nil {
+			return err
+		}
+		st.idx.live = dir
+		c.spill.live = compactCoins{}
+	}
+	// Check the directory again on retries. Never derive a fresh
+	// commitment from disk after releasing the trusted references.
+	view := &regDB{db: st.rows.stage, index: st.idx}
+	for i := range st.idx.live.buckets {
+		if _, err := view.readBucket(i); err != nil {
+			return err
+		}
+	}
+	// Build K only after releasing per-coin state. Each archived block
+	// and its undo records must match the in-memory page commitments.
+	var parents streamParents
+	cursor := regCursor{db: view}
+	for i := 0; i < st.idx.height; i++ {
+		block, _, err := view.archived(i, &cursor)
+		if err != nil {
+			return err
+		}
+		for _, tx := range block.Txs {
+			id := tx.TxHash()
+			parents[id[0]] = append(parents[id[0]], id)
+		}
+	}
+	if err := parents.write(st.rows, st.idx); err != nil {
 		return err
 	}
-	st.idx.live = dir
-	// Detect damaged or missing staged rows before publishing the receipt.
-	view := &regDB{db: st.rows.stage, index: st.idx}
-	return view.scrubRows(context.Background())
+	if err := st.rows.drain(); err != nil {
+		return err
+	}
+	for i := range st.idx.parents {
+		if _, err := view.shard(byte(i)); err != nil {
+			return err
+		}
+	}
+	c.spill.parents = parents
+	c.spill.parentsReady = true
+	return nil
 }
 
 func (d *regDB) publish(c *regChain, batch *regWrites) error {
 	idx := c.staged
-	if c.spill == nil || c.spill.view.fault != nil || idx.alt == d.alt() || idx.height != len(c.blocks) || idx.live == nil {
+	if c.spill == nil || !c.spill.parentsReady || c.spill.view.fault != nil || idx.alt == d.alt() || idx.height != len(c.blocks) || idx.live == nil {
 		return errState
 	}
 	if err := batch.clearSlot(d.alt(), false); err != nil {
@@ -324,6 +356,9 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 	if next.work.Cmp(s.work) <= 0 {
 		return 0, nil
 	}
+	// Direct re-admission uses only authenticated outpoints and earlier
+	// accepted pool outputs. Do this before dropping the fast coin index.
+	// Orphan classification and promotion require the sealed parent set.
 	for i := p.fork; i < len(s.blocks); i++ {
 		b, err := oldBlock(i)
 		if err != nil {
@@ -339,6 +374,9 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 	}
 	for _, raw := range s.ordered {
 		_ = next.admit(raw)
+	}
+	if next.spill.view.fault != nil {
+		return localFailure(next.spill.view.fault)
 	}
 	if err = st.seal(next); err != nil {
 		return localFailure(err)

@@ -355,10 +355,11 @@ func RunDIP360Regtest(in io.Reader, out io.Writer) error {
 		return err
 	}
 	mode := os.Getenv("DIP360_REPAIR_COINS")
-	if mode != "" && mode != "1" {
+	restore := os.Getenv("DIP360_RESTORE_FLOOR")
+	if mode != "" && mode != "1" || restore != "" && restore != "1" {
 		return errState
 	}
-	db, chain, err := openMode(dir, os.Getenv("DIP360_RECEIPT"), mode == "1")
+	db, chain, err := openRecovery(dir, os.Getenv("DIP360_RECEIPT"), mode == "1", restore == "1")
 	if err != nil {
 		return err
 	}

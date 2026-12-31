@@ -195,7 +195,11 @@ requires exactly the expected set and canonical values. Full coin values
 leave the buffer after each flush. The [compact index](dogego/testdata/node/dip360_compact.go)
 keeps full outpoints and 32-byte commitments in sorted shards. It removes
 old rows before inserting replacements so a full shard can exchange rows
-in a single flush. Parent transaction IDs are partitioned as they arrive.
+in a single flush. Large shards grow in 64-entry steps.
+Once the directory matches the live coins, the node drops the individual
+outpoint commitments. Later lookups verify the entire affected bucket.
+The archive verification pass builds parent ID partitions from bodies
+authenticated against the staged pages, including their undo commitments.
 Sorting and counting one partition at a time produces the same K rows as
 the incremental writer, including repeated IDs and spent parents. Memory
 still grows with height, live outpoints and transaction occurrences.
@@ -300,6 +304,16 @@ start. This is a consistency check within the test harness, with no
 hardware monotonic counter or protection against a compromised controller.
 Files contain plaintext test data. Use a disposable private directory
 on Linux or macOS.
+
+If only the local companion file is missing, a one-time launch with
+`DIP360_RESTORE_FLOOR=1` and the last independently retained
+`DIP360_RECEIPT` can recover a v4 or v5 database. The node verifies the
+metadata, pool and all indexed history, undo, parent and coin records
+before installing a synced file without overwriting any existing path.
+The file system must support hard links. Remove the flag on the next
+launch. Missing or stale anchors, conflicting local files, failed audits
+and simultaneous coin repair are rejected. This operation cannot decide
+which state won if the controller missed the acknowledgement.
 
 ### Automatic polling and 1,024-block fork
 
@@ -429,6 +443,24 @@ Each commit is followed by a forced process exit and independent receipt
 reopen. The test checks zero replay, exact download and write counts,
 an idle retry, and agreement with Core on the tip, work and UTXO set.
 
+The dense fork test builds two independent branches with the same
+payment schedule and extends the second by one block. It pauses the
+replacement after 4,096 bodies, kills the follower and removes the active
+local floor from its directory. On recovery the original tip and UTXO
+digest must still match. The node revalidates the cached replacement
+bodies, switches branches and rejects the old shorter chain. By default
+the test detaches 16,384 blocks. Set `DIP360_BURST_REORG_MILLION=1` to
+detach 1,000,000 blocks with 49,152 payments on each branch. The follower
+uses a 288 MiB Go runtime target. The standalone experimental peer sets
+GOGC to 40 at runtime targets of 288 MiB or less, unless the caller has
+set GOGC explicitly in the peer environment. The isolated test controller
+starts the peer with a clean environment and does not forward shell GOGC.
+This trades additional collections for less transient
+heap. It leaves the memory limit and the imported node package unchanged.
+Compare peak RSS and elapsed time on the same branch and host. Neither
+the soft target nor this collection policy guarantees an RSS ceiling.
+Allow disk space for both full branches and the follower's staging database.
+
 Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
 They start from 4,096 shared blocks to exercise disk-backed state.
 Each round rotates the only available source, checks one new block and
@@ -440,7 +472,11 @@ counts and requires a confirmed pair of native payments every round.
 Starting with the first outage, it also kills and restarts the follower
 every 40 rounds with all sources unavailable. The new process must see
 the outage again without changing the receipt before service resumes.
-Extended tests are opt-in and use Regtest only.
+With `DIP360_SOAK=3` the run lasts three hours, requires at least 180
+rounds and restores a missing floor from a separately saved receipt
+during each offline restart. The controller uses disposable files.
+These tests cover process termination and file loss on isolated Regtest.
+They do not simulate a power failure or loss of the controller anchor.
 
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most
 1,001,000 blocks after genesis, 768 MiB of active canonical blocks, 256 KiB
