@@ -187,7 +187,7 @@ func runSigner(scenario string, out, screen io.Writer, directory, dir, expected,
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--signer-child", scenario)
-	cmd.Env = []string{"GOMAXPROCS=2"}
+	cmd.Env = childEnv()
 	cmd.Stderr = screen
 	if directory != "" {
 		cmd.Args = append(cmd.Args, directory)
@@ -286,4 +286,12 @@ func runSigner(scenario string, out, screen io.Writer, directory, dir, expected,
 	}
 	_, err = summary.WriteTo(out)
 	return err
+}
+
+func childEnv() []string {
+	env := []string{"GOMAXPROCS=2"}
+	if dir := os.Getenv("GOCOVERDIR"); dir != "" {
+		env = append(env, "GOCOVERDIR="+dir)
+	}
+	return env
 }

@@ -22,7 +22,16 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func isolatedEnv(t *testing.T) []string {
+	t.Helper()
+	if testing.CoverMode() != "" && os.Getenv("GOCOVERDIR") == "" {
+		t.Setenv("GOCOVERDIR", t.TempDir())
+	}
+	return childEnv()
+}
+
 func TestIndependentProcess(t *testing.T) {
+	isolatedEnv(t)
 	for _, scenario := range []string{"approve", "decline", "revoke"} {
 		t.Run(scenario, func(t *testing.T) {
 			var out, screen bytes.Buffer
@@ -54,10 +63,11 @@ func TestPersistentSignerProcesses(t *testing.T) {
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
+	env := isolatedEnv(t)
 	run := func(ok bool, data []byte, args ...string) ([]byte, string) {
 		t.Helper()
 		cmd := exec.Command(exe, args...)
-		cmd.Env = []string{"GOMAXPROCS=2"}
+		cmd.Env = env
 		cmd.Stdin = bytes.NewReader(data)
 		var screen bytes.Buffer
 		cmd.Stderr = &screen
