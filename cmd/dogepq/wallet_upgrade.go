@@ -46,14 +46,20 @@ func runWalletCommand(name string, args []string, src io.Reader, dst io.Writer, 
 		StoreKey, PlanID string
 		Legacy           upgradeEndpoint
 	}
+	var reconcile struct {
+		StoreKey, PlanID string
+		Active           upgradeEndpoint
+	}
 	var inspect struct{ StoreKey, PlanID string }
 	var request any
 	var storeKey *string
 	switch name {
-	case "upgrade-wallet-regtest":
+	case "upgrade-wallet-regtest", "upgrade-wallet-pages-regtest":
 		request, storeKey = &sweep, &sweep.StoreKey
 	case "watch-wallet-regtest":
 		request, storeKey = &monitor, &monitor.StoreKey
+	case "reconcile-wallet-regtest":
+		request, storeKey = &reconcile, &reconcile.StoreKey
 	case "inspect-wallet-regtest":
 		request, storeKey = &inspect, &inspect.StoreKey
 	default:
@@ -88,6 +94,16 @@ func runWalletCommand(name string, args []string, src io.Reader, dst io.Writer, 
 	client := upgradeClient()
 	defer client.CloseIdleConnections()
 	ctx := context.Background()
+	if name == "reconcile-wallet-regtest" {
+		if !reconcile.Active.valid() {
+			return errUpgradeSession
+		}
+		status, err := migration.ReconcileWalletRegtest(ctx, reconcile.Active.bind(client), dir, key, reconcile.PlanID, nil)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(status)
+	}
 	if name == "watch-wallet-regtest" {
 		if !monitor.Legacy.valid() {
 			return errUpgradeSession
@@ -108,6 +124,9 @@ func runWalletCommand(name string, args []string, src io.Reader, dst io.Writer, 
 		return errUpgradeSession
 	}
 	w := migration.UpgradeWallets{Legacy: l.bind(client), Active: a.bind(client), Restored: b.bind(client)}
+	if name == "upgrade-wallet-pages-regtest" {
+		return runWalletConsole(ctx, w, dir, key, *sweep.Account, sweep.MaxFeeKoinu, input, enc)
+	}
 	var tty *os.File
 	if wizard {
 		var err error

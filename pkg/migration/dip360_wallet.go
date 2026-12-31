@@ -71,7 +71,7 @@ func walletRate(ctx context.Context, rpc UpgradeRPC) (int64, bool, error) {
 
 // No address filter for a sweep. Monitoring deliberately stays scoped to
 // the approved sources, even after their last output disappears.
-func walletView(ctx context.Context, rpc UpgradeRPC, sources []string) (LegacySnapshot, error) {
+func walletView(ctx context.Context, rpc UpgradeRPC, sources []string, limit int) (LegacySnapshot, error) {
 	var empty LegacySnapshot
 	tip, err := upgradeTip(ctx, rpc)
 	if err != nil {
@@ -90,7 +90,7 @@ func walletView(ctx context.Context, rpc UpgradeRPC, sources []string) (LegacySn
 	}
 	out := LegacySnapshot{Tip: tip, Inputs: []Input{}}
 	if len(rows) > 0 {
-		out.Inputs, err = nativeInputs(rows)
+		out.Inputs, err = boundedNativeInputs(rows, 8*limit)
 		if err != nil {
 			return empty, err
 		}
@@ -105,7 +105,7 @@ func walletView(ctx context.Context, rpc UpgradeRPC, sources []string) (LegacySn
 			owners = append(owners, in.Address)
 		}
 	}
-	if len(owners) > 32 {
+	if len(owners) > limit {
 		return empty, ErrInventory
 	}
 	for _, source := range owners {
@@ -131,8 +131,8 @@ func walletView(ctx context.Context, rpc UpgradeRPC, sources []string) (LegacySn
 	return out, nil
 }
 
-func (w UpgradeWallets) walletInventory(ctx context.Context) (LegacySnapshot, error) {
-	view, err := walletView(ctx, w.Legacy, nil)
+func (w UpgradeWallets) walletInventory(ctx context.Context, limit int) (LegacySnapshot, error) {
+	view, err := walletView(ctx, w.Legacy, nil, limit)
 	if err != nil {
 		return LegacySnapshot{}, err
 	}
@@ -151,6 +151,10 @@ func (w UpgradeWallets) walletInventory(ctx context.Context) (LegacySnapshot, er
 
 // Partition by source first. Never fund one address's fees with another.
 func walletGroups(view LegacySnapshot, rate, feeLimit int64) ([]Batch, error) {
+	return partitionWallet(view, rate, feeLimit, 32)
+}
+
+func partitionWallet(view LegacySnapshot, rate, feeLimit int64, limit int) ([]Batch, error) {
 	if rate <= 0 || rate > 1_000_000_000 || feeLimit <= 0 || feeLimit > MaxWalletFeeKoinu || len(view.Inputs) == 0 {
 		return nil, ErrInventory
 	}
@@ -162,7 +166,7 @@ func walletGroups(view LegacySnapshot, rate, feeLimit int64) ([]Batch, error) {
 			n++
 		}
 		fee := (rate*int64(53+181*n) + 999) / 1000
-		if len(groups) >= 32 || fee > feeLimit || fee > 100_000_000 {
+		if len(groups) >= limit || fee > feeLimit || fee > 100_000_000 {
 			return nil, ErrInventory
 		}
 		feeLimit -= fee
@@ -183,19 +187,40 @@ func walletGroups(view LegacySnapshot, rate, feeLimit int64) ([]Batch, error) {
 	return groups, nil
 }
 
-func (w UpgradeWallets) prepareWallet(ctx context.Context, view LegacySnapshot, account uint32, feeLimit int64) (WalletReview, []Batch, error) {
+func (w UpgradeWallets) prepareWallet(ctx context.Context, view LegacySnapshot, account uint32, feeLimit int64, run walletRun) (WalletReview, []Batch, error) {
 	var empty WalletReview
 	rate, fallback, err := walletRate(ctx, w.Active)
 	if err != nil {
 		return empty, nil, err
 	}
-	groups, err := walletGroups(view, rate, feeLimit)
+	// The reference Core 1.14.9 miner applies DEFAULT_BLOCK_MIN_TX_FEE
+	// after the priority area fills. A relay-only quote can strand later pages.
+	if run.limit == maxWalletBatches {
+		rate = max(rate, 1_000_000)
+	}
+	groups, err := partitionWallet(view, rate, feeLimit, run.limit)
 	if err != nil {
 		return empty, nil, err
 	}
 	first := LegacySnapshot{view.Tip, groups[0].Inputs}
 	if err = w.preflight(ctx, account, first, groups[0].Fee); err != nil {
 		return empty, nil, err
+	}
+	// Dynamic Core reserves an initial discovery window. Check remaining
+	// capacity before burning any path on an oversized preview.
+	var firstIndex uint32
+	if run.limit == maxWalletBatches {
+		var info struct {
+			BestBlock string
+			Next      *uint32 `json:"next_receive"`
+		}
+		if err = upgradeCall(ctx, w.Active, "getdip360hdbalance", &info, account); err != nil {
+			return empty, nil, err
+		}
+		if info.Next == nil || !sameID(info.BestBlock, view.Tip) || *info.Next > uint32(maxWalletBatches-len(groups)) {
+			return empty, nil, ErrInventory
+		}
+		firstIndex = *info.Next
 	}
 	plan := WalletReview{Tip: view.Tip, Rate: rate, MaxFee: feeLimit, Fallback: fallback}
 	for i, g := range groups {
@@ -207,6 +232,9 @@ func (w UpgradeWallets) prepareWallet(ctx context.Context, view LegacySnapshot, 
 		if err != nil {
 			return empty, nil, err
 		}
+		if run.limit == maxWalletBatches && r.Index != firstIndex+uint32(i) {
+			return empty, nil, ErrCheckpoint
+		}
 		for _, prior := range plan.Batches {
 			if prior.Index >= r.Index || sameID(prior.RecipientID, r.RecipientID) {
 				return empty, nil, ErrInventory
@@ -216,6 +244,7 @@ func (w UpgradeWallets) prepareWallet(ctx context.Context, view LegacySnapshot, 
 		plan.Batches = append(plan.Batches, r)
 		plan.Fee += b.Fee
 		plan.Transfer += b.Transfer
+		run.emit("preparing", i+1, len(groups))
 	}
 	plan.PlanID = plan.digest()
 	return plan, groups, nil
@@ -225,6 +254,17 @@ func (w UpgradeWallets) prepareWallet(ctx context.Context, view LegacySnapshot, 
 // storage key. No legacy signing until every destination passes both proofs.
 // Nothing is relayed until all signed bytes and the durable manifest agree.
 func (w UpgradeWallets) UpgradeWalletOnce(ctx context.Context, dir string, key [32]byte, account uint32, feeLimit int64, confirm func(WalletReview) bool) (WalletAttempt, error) {
+	return w.upgradeWallet(ctx, dir, key, account, feeLimit, confirm, walletRun{limit: 32})
+}
+
+// UpgradeWalletPages expands the review and submission window to 16 pages.
+// It keeps the same single approval, aggregate fee cap and durable attempt.
+// The observer receives counters only. It must return promptly.
+func (w UpgradeWallets) UpgradeWalletPages(ctx context.Context, dir string, key [32]byte, account uint32, feeLimit int64, confirm func(WalletReview) bool, notify func(WalletProgress)) (WalletAttempt, error) {
+	return w.upgradeWallet(ctx, dir, key, account, feeLimit, confirm, walletRun{limit: maxWalletBatches, notify: notify})
+}
+
+func (w UpgradeWallets) upgradeWallet(ctx context.Context, dir string, key [32]byte, account uint32, feeLimit int64, confirm func(WalletReview) bool, run walletRun) (WalletAttempt, error) {
 	var empty WalletAttempt
 	if confirm == nil || key == [32]byte{} || feeLimit <= 0 || feeLimit > MaxWalletFeeKoinu {
 		return empty, ErrInventory
@@ -247,11 +287,12 @@ func (w UpgradeWallets) UpgradeWalletOnce(ctx context.Context, dir string, key [
 	if _, err = upgradeTip(ctx, w.Restored); err != nil {
 		return empty, err
 	}
-	view, err := w.walletInventory(ctx)
+	run.emit("scanning", 0, 0)
+	view, err := w.walletInventory(ctx, run.limit)
 	if err != nil {
 		return empty, err
 	}
-	plan, groups, err := w.prepareWallet(ctx, view, account, feeLimit)
+	plan, groups, err := w.prepareWallet(ctx, view, account, feeLimit, run)
 	if err != nil {
 		return empty, err
 	}
@@ -263,14 +304,15 @@ func (w UpgradeWallets) UpgradeWalletOnce(ctx context.Context, dir string, key [
 	if !confirm(review) {
 		return empty, ErrCheckpoint
 	}
-	for _, r := range plan.Batches {
+	for i, r := range plan.Batches {
 		r.PlanID = plan.PlanID
 		if err = w.prove(ctx, r); err != nil {
 			return empty, err
 		}
+		run.emit("proving", i+1, len(groups))
 	}
 	fresh := func() error {
-		live, err := w.walletInventory(ctx)
+		live, err := w.walletInventory(ctx, run.limit)
 		if err != nil {
 			return err
 		}
@@ -294,6 +336,7 @@ func (w UpgradeWallets) UpgradeWalletOnce(ctx context.Context, dir string, key [
 			return empty, err
 		}
 		wires = append(wires, wire)
+		run.emit("signing", len(wires), len(groups))
 		attempt.TxIDs = append(attempt.TxIDs, receipt.TxID)
 	}
 	if err = fresh(); err != nil {
@@ -302,31 +345,59 @@ func (w UpgradeWallets) UpgradeWalletOnce(ctx context.Context, dir string, key [
 	if err = saveWallet(root, key, plan, attempt); err != nil {
 		return empty, err
 	}
-	for i, wire := range wires {
+	run.emit("saved", len(groups), len(groups))
+	err = run.relayPages(groups, func(group Batch) error {
+		return w.checkUpgradeCoins(ctx, LegacySnapshot{view.Tip, group.Inputs})
+	}, func(i int) error {
+		wire := wires[i]
 		// Earlier submissions may already have removed inputs from listunspent.
 		// Only the untouched batch must still be spendable at the approved tip.
 		r := plan.Batches[i]
-		live, err := legacyView(ctx, w.Legacy, r.Source)
+		live, err := walletView(ctx, w.Legacy, []string{r.Source}, run.limit)
 		if err != nil || !sameID(live.Tip, view.Tip) {
-			return attempt, ErrUpgradeUncertain
+			return ErrUpgradeUncertain
 		}
 		for _, in := range r.Inputs {
 			if !slices.ContainsFunc(live.Inputs, func(v Input) bool { return sameUpgradeInput(v, in) }) {
-				return attempt, ErrUpgradeUncertain
+				return ErrUpgradeUncertain
 			}
 		}
 		tip, err := upgradeTip(ctx, w.Active)
 		if err != nil || !sameID(tip, view.Tip) || w.checkUpgradeCoins(ctx, LegacySnapshot{tip, r.Inputs}) != nil {
-			return attempt, ErrUpgradeUncertain
+			return ErrUpgradeUncertain
 		}
 		rate, _, err := walletRate(ctx, w.Active)
 		if err != nil || rate > plan.Rate {
-			return attempt, ErrUpgradeUncertain
+			return ErrUpgradeUncertain
 		}
 		var id string
 		if upgradeCall(ctx, w.Active, "sendrawtransaction", &id, wire) != nil || !sameID(id, attempt.TxIDs[i]) {
-			return attempt, ErrUpgradeUncertain
+			return ErrUpgradeUncertain
 		}
+		run.emit("submitting", i+1, len(groups))
+		return nil
+	})
+	return attempt, err
+}
+
+// Check every group before the first relay on that page. Each submission
+// still verifies its own inputs immediately before sending.
+func (run walletRun) relayPages(groups []Batch, check func(Batch) error, send func(int) error) error {
+	offset := 0
+	for page := range slices.Chunk(groups, WalletPageSize) {
+		if run.limit == maxWalletBatches {
+			for _, group := range page {
+				if check(group) != nil {
+					return ErrUpgradeUncertain
+				}
+			}
+		}
+		for j := range page {
+			if send(offset+j) != nil {
+				return ErrUpgradeUncertain
+			}
+		}
+		offset += len(page)
 	}
-	return attempt, nil
+	return nil
 }
