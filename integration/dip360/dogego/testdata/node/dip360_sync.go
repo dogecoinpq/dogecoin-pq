@@ -23,6 +23,7 @@ type regPlan struct {
 	peer        *regSession
 	fork, pages int
 	ids         [][32]byte
+	sequence    [][32]byte // genesis followed by the received header IDs
 	err         error
 }
 
@@ -42,6 +43,7 @@ func (p *regPlan) headers() error {
 		locator = append(locator, id)
 	}
 	p.fork = len(s.blocks)
+	p.sequence = [][32]byte{s.ids[0]}
 	var prev [32]byte
 	for {
 		if err := s.link.Conn().SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
@@ -95,7 +97,14 @@ func (p *regPlan) headers() error {
 					continue
 				}
 			}
-			p.ids = append(p.ids, prev)
+			if s.advance > 0 && p.fork != len(s.blocks) {
+				return errors.New("advance requires tip extension")
+			}
+			p.sequence = append(p.sequence, prev)
+			p.ids = p.sequence[1:]
+			if len(p.ids) == s.advance {
+				return nil
+			}
 		}
 		if len(headers) < regPage {
 			return nil
@@ -156,6 +165,9 @@ func (s *regSession) fetch(ids [][32]byte, chunk *regChunk) error {
 func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 	p := plans[0]
 	fork, ids := p.fork, p.ids
+	if len(ids) < streamThreshold || fork+len(ids) <= len(s.blocks) {
+		s.progress = nil
+	}
 	s.candidate = s.ids[len(s.blocks)]
 	if len(ids) == 0 || fork+len(ids) < len(s.blocks) {
 		return 0, nil
@@ -164,7 +176,7 @@ func (s *regSession) applyPlans(plans []*regPlan) (int, error) {
 	if s.limit > 0 && len(ids) < streamThreshold {
 		return 0, errors.New("checkpoint requires a long branch")
 	}
-	if s.store != nil && len(ids) >= streamThreshold {
+	if s.store != nil && (len(ids) >= streamThreshold || s.advance > 0 && fork == 0 && len(ids) >= diskHeight) {
 		return s.stream(plans)
 	}
 	branch := make([]*wire.ParsedBlock, len(ids))

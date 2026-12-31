@@ -251,6 +251,10 @@ func (d *regDB) shard(n byte) (map[[32]byte]int, error) {
 	return counts, nil
 }
 func (c *regChain) knownParent(id [32]byte) bool {
+	if c.spill != nil {
+		// An unfinished or faulted stage cannot establish absence.
+		return !c.spill.parentsReady || c.spill.view.fault != nil || slices.Contains(c.spill.parents[id[0]], id)
+	}
 	if c.cold == nil {
 		return c.known[id] > 0
 	}

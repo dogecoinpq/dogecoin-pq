@@ -361,8 +361,10 @@ func (c *regChain) attach(b *wire.ParsedBlock, size int, undo map[[36]byte]store
 	if height > regMaxHeight || b.Header.PrevBlock != c.ids[height-1] || b.Header.Bits != regBits || len(b.Txs) < 1 || len(b.Txs) > 32 || size > regMaxBlock || c.sizes[height-1]+size > regHistoryMax {
 		return errState
 	}
-	for _, tx := range b.Txs {
-		c.known[tx.TxHash()]++
+	if c.spill == nil {
+		for _, tx := range b.Txs {
+			c.known[tx.TxHash()]++
+		}
 	}
 	h := b.Header.EncodeWire80()
 	c.ids = append(c.ids, pow.BlockHashLE(h[:]))
@@ -449,7 +451,16 @@ func (c *regChain) UnspentEntry(id [32]byte, n uint32) (int64, bool, int64, []by
 	e, ok := c.lookup(id, n)
 	return e.Height, e.Coinbase, e.Value, e.PkScript, ok
 }
-func (c *regChain) stage(fork int) (*regChain, error) {
+
+// Reserve exactly one suffix. Growing four cloned slices on the first
+// appended block would briefly retain two copies of the shared prefix.
+func withSuffix[T any](prefix []T, extra int) []T {
+	out := make([]T, len(prefix), len(prefix)+extra)
+	copy(out, prefix)
+	return out
+}
+
+func (c *regChain) stage(fork, extra int) (*regChain, error) {
 	for i := max(0, fork-11); i < len(c.blocks); i++ {
 		if err := c.hydrate(i); err != nil {
 			return nil, err
@@ -461,10 +472,10 @@ func (c *regChain) stage(fork int) (*regChain, error) {
 	next.prefix = min(c.prefix, fork)
 	next.cold = c.cold
 	next.known = maps.Clone(c.known)
-	next.ids = slices.Clone(c.ids[:fork+1])
-	next.sizes = slices.Clone(c.sizes[:fork+1])
-	next.blocks = slices.Clone(c.blocks[:fork])
-	next.undo = slices.Clone(c.undo[:fork])
+	next.ids = withSuffix(c.ids[:fork+1], extra)
+	next.sizes = withSuffix(c.sizes[:fork+1], extra)
+	next.blocks = withSuffix(c.blocks[:fork], extra)
+	next.undo = withSuffix(c.undo[:fork], extra)
 	next.work.Mul(next.work, big.NewInt(int64(fork+1))) // fixed target including genesis
 	for i := len(c.blocks) - 1; i >= fork; i-- {
 		for _, tx := range c.blocks[i].Txs {
@@ -502,7 +513,7 @@ func (c *regChain) activate(fork int, branch []*wire.ParsedBlock) (int, error) {
 		defer clear(c.blocks[lo:hi])
 		defer clear(c.undo[lo:hi])
 	}
-	next, err := c.stage(fork)
+	next, err := c.stage(fork, len(branch))
 	if err != nil {
 		return 0, err
 	}

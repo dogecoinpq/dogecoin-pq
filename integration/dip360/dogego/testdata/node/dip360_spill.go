@@ -16,7 +16,9 @@ const spillLimit = 4096
 
 type regSpill struct {
 	view         regDB
-	live         map[[36]byte][32]byte
+	live         compactCoins
+	parents      streamParents
+	parentsReady bool
 	peak, drains int
 	total        int
 	rows, sizes  [bucketCount]int
@@ -38,10 +40,15 @@ func (st *regStream) fits(c *regChain) bool {
 }
 
 func (st *regStream) bind(c *regChain) {
-	c.spill = &regSpill{view: regDB{db: st.rows.stage, index: st.idx}, live: make(map[[36]byte][32]byte)}
+	c.spill = &regSpill{view: regDB{db: st.rows.stage, index: st.idx}}
 }
 func (s *regSpill) lookup(k [36]byte) (store.UtxoEntry, bool) {
-	want, exists := s.live[k]
+	// After directory verification the compact per-coin references have
+	// been released. Authenticate the whole bucket on subsequent lookups.
+	if s.view.index != nil && s.view.index.live != nil {
+		return s.view.coin(k)
+	}
+	want, exists := s.live.find(k)
 	if !exists || s.view.fault != nil {
 		return store.UtxoEntry{}, false
 	}
@@ -66,23 +73,30 @@ func (st *regStream) spillCoins(c *regChain) error {
 	if len(c.dirty) < spillLimit && len(c.blocks) != st.idx.height {
 		return nil
 	}
+	// Apply removals first. A full shard may gain and lose a row in
+	// the same flush, regardless of the dirty map's iteration order.
 	for k := range c.dirty {
-		key := append([]byte{'c'}, k[:]...)
-		e, ok := c.coins.LookupOutpoint([32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:]))
-		if ok {
-			v := store.DIP360CoinValue(e)
-			if err := st.rows.Set(key, v, nil); err != nil {
+		if s.live.remove(k) {
+			if err := st.rows.Delete(append([]byte{'c'}, k[:]...), nil); err != nil {
 				return err
 			}
-			s.live[k] = indexHash(key, v)
-		} else if _, ok := s.live[k]; ok {
-			if err := st.rows.Delete(key, nil); err != nil {
-				return err
-			}
-			delete(s.live, k)
 		}
 	}
-	if len(s.live) != s.total || len(s.live)+st.undo > regMaxRows {
+	for k := range c.dirty {
+		e, ok := c.coins.LookupOutpoint([32]byte(k[:32]), binary.LittleEndian.Uint32(k[32:]))
+		if !ok {
+			continue
+		}
+		key := append([]byte{'c'}, k[:]...)
+		v := store.DIP360CoinValue(e)
+		if err := s.live.put(k, indexHash(key, v)); err != nil {
+			return err
+		}
+		if err := st.rows.Set(key, v, nil); err != nil {
+			return err
+		}
+	}
+	if s.live.count != s.total || s.live.count+st.undo > regMaxRows {
 		return errState
 	}
 	if err := st.rows.drain(); err != nil {
@@ -110,7 +124,7 @@ func (s *regSpill) directory() (*coinDirectory, error) {
 		if len(k) != 37 || len(v) > 10013 {
 			return errState
 		}
-		want, ok := s.live[[36]byte(k[1:])]
+		want, ok := s.live.find([36]byte(k[1:]))
 		got := indexHash(k, v)
 		if !ok || subtle.ConstantTimeCompare(want[:], got[:]) != 1 || !folds[bucketOf(k[1:])].add(k, v) {
 			return errState
@@ -118,7 +132,7 @@ func (s *regSpill) directory() (*coinDirectory, error) {
 		dir.count++
 		return nil
 	})
-	if err != nil || dir.count != len(s.live) {
+	if err != nil || dir.count != s.live.count {
 		return nil, errState
 	}
 	for i := range folds {

@@ -39,11 +39,13 @@ unset GIT_INDEX_FILE
   go test -mod=readonly -tags=dip360regtest -count=1 -v "$@" "${tests[@]}"
   if "$relay"; then
     go vet -mod=readonly -tags=dip360regtest ./node ./store
-    go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go"
-    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|Resume|StreamRecovery|PeerRotation|EqualHeightOrder|PageBoundary|LongChainLimits)$' ./node | tee "$work/state.log"
-    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk Resume StreamRecovery PeerRotation EqualHeightOrder PageBoundary LongChainLimits; do
+    go vet -mod=readonly -tags=dip360regtest "$here/testdata/full/main.go" "$here/testdata/full/main_test.go"
+    go test -mod=readonly -tags=dip360regtest -count=1 -v -run '^TestDIP360(StagedFork|WitnessTree|LegacyPreflight|Checkpoint|Database|NativeRows|PeerRecovery|PagedIndex|Disk|Resume|Compact|StreamRecovery|PeerRotation|EqualHeightOrder|PageBoundary|Advance|LongChainLimits)$' ./node | tee "$work/state.log"
+    for name in StagedFork WitnessTree LegacyPreflight Checkpoint Database NativeRows PeerRecovery PagedIndex Disk Resume Compact StreamRecovery PeerRotation EqualHeightOrder PageBoundary Advance LongChainLimits; do
       grep -q "^--- PASS: TestDIP360$name " "$work/state.log"
     done
+    go test -mod=readonly -tags=dip360regtest -count=1 -v "$here/testdata/full/main.go" "$here/testdata/full/main_test.go" | tee "$work/heap.log"
+    grep -q "^--- PASS: TestPeerHeapPolicy " "$work/heap.log"
     go build -mod=readonly -tags=dip360regtest -o "$work/chain-node" "$here/testdata/full/main.go"
     go test -mod=readonly -tags=dip360regtest -c -o "$work/peer" "${tests[@]}"
   fi
@@ -69,9 +71,26 @@ if "$relay"; then
   DIP360_CHAIN_NODE="$work/chain-node" \
     go test -race -count=1 -timeout="$mixed_timeout" -v -run '^TestDIP360DogeGoMixed$' ./integration/regtest | tee "$work/mixed.log"
   grep -q '^--- PASS: TestDIP360DogeGoMixed ' "$work/mixed.log"
-  if [[ ${DIP360_SOAK:-} == 1 || ${DIP360_SOAK:-} == 2 ]]; then
+  burst_timeout=45m
+  if [[ ${DIP360_BURST_MILLION:-} == 1 ]]; then burst_timeout=1150m; fi
+  DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -count=1 -timeout="$burst_timeout" -v -run '^TestDIP360DogeGoBursts$' ./integration/regtest | tee "$work/bursts.log"
+  grep -q '^--- PASS: TestDIP360DogeGoBursts ' "$work/bursts.log"
+  reorg_timeout=75m
+  if [[ ${DIP360_BURST_REORG_MILLION:-} == 1 ]]; then reorg_timeout=1800m; fi
+  DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -parallel=2 -count=1 -timeout="$reorg_timeout" -v -run '^TestDIP360DogeGoBurstReorg$' ./integration/regtest | tee "$work/burst-reorg.log"
+  grep -q '^--- PASS: TestDIP360DogeGoBurstReorg ' "$work/burst-reorg.log"
+  if [[ ${DIP360_DENSE:-} == 1 ]]; then
     DIP360_CHAIN_NODE="$work/chain-node" \
-      go test -race -count=1 -timeout=175m -v -run '^TestDIP360DogeGoSoak$' ./integration/regtest | tee "$work/soak.log"
+      go test -race -count=1 -timeout=120m -v -run '^TestDIP360DogeGoDense$' ./integration/regtest | tee "$work/dense.log"
+    grep -q '^--- PASS: TestDIP360DogeGoDense ' "$work/dense.log"
+  fi
+  if [[ ${DIP360_SOAK:-} == 1 || ${DIP360_SOAK:-} == 2 || ${DIP360_SOAK:-} == 3 ]]; then
+    soak_timeout=175m
+    if [[ ${DIP360_SOAK:-} == 3 ]]; then soak_timeout=245m; fi
+    DIP360_CHAIN_NODE="$work/chain-node" \
+      go test -race -count=1 -timeout="$soak_timeout" -v -run '^TestDIP360DogeGoSoak$' ./integration/regtest | tee "$work/soak.log"
     grep -q '^--- PASS: TestDIP360DogeGoSoak ' "$work/soak.log"
   fi
   if [[ ${DIP360_MILLION:-} == 1 ]]; then

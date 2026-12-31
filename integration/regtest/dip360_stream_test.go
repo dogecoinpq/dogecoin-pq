@@ -4,6 +4,7 @@ package regtest
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/netip"
@@ -17,16 +18,19 @@ import (
 )
 
 type streamClient struct {
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	enc      *json.Encoder
-	dec      *json.Decoder
-	dir, bin string
-	state    chainReply
-	ctx      context.Context
+	cmd              *exec.Cmd
+	in               io.WriteCloser
+	enc              *json.Encoder
+	dec              *json.Decoder
+	dir, bin, budget string
+	state            chainReply
+	ctx              context.Context
 }
 
 func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
+	return startStreamBudget(t, timeout, "")
+}
+func startStreamBudget(t *testing.T, timeout time.Duration, budget string) *streamClient {
 	t.Helper()
 	bin := os.Getenv("DIP360_CHAIN_NODE")
 	if bin == "" {
@@ -40,7 +44,7 @@ func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	c := &streamClient{dir: dir, bin: bin, ctx: ctx}
+	c := &streamClient{dir: dir, bin: bin, ctx: ctx, budget: budget}
 	t.Cleanup(func() {
 		defer cancel()
 		if c.cmd != nil {
@@ -50,13 +54,19 @@ func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
 			}
 		}
 	})
-	c.launch(t)
+	c.launch(t, false)
 	return c
 }
-func (c *streamClient) launch(t *testing.T) {
+func (c *streamClient) launch(t *testing.T, restoreFloor bool) {
 	t.Helper()
 	cmd := exec.CommandContext(c.ctx, c.bin)
 	cmd.Env = []string{"GOMAXPROCS=2", "DIP360_RECEIPT=" + c.state.Receipt}
+	if c.budget != "" {
+		cmd.Env = append(cmd.Env, "GOMEMLIMIT="+c.budget)
+	}
+	if restoreFloor {
+		cmd.Env = append(cmd.Env, "DIP360_RESTORE_FLOOR=1")
+	}
 	cmd.Dir = c.dir
 	cmd.Stderr = os.Stderr
 	w, err := cmd.StdinPipe()
@@ -90,6 +100,26 @@ func (c *streamClient) ask(t *testing.T, q chainCommand) chainReply {
 }
 func (c *streamClient) restart(t *testing.T) {
 	t.Helper()
+	c.restartMode(t, false)
+}
+func (c *streamClient) restartMode(t *testing.T, loseFloor bool) {
+	t.Helper()
+	var anchor string
+	if loseFloor {
+		// Save the acknowledged receipt outside the follower before killing it.
+		anchor = filepath.Join(t.TempDir(), "receipt")
+		f, err := os.OpenFile(anchor, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.WriteString(c.state.Receipt); err == nil {
+			err = f.Sync()
+		}
+		closeErr := f.Close()
+		if err != nil || closeErr != nil {
+			t.Fatal("save controller receipt")
+		}
+	}
 	old := c.state
 	if err := c.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -114,10 +144,28 @@ func (c *streamClient) restart(t *testing.T) {
 		}
 		t.Logf("peer peak RSS at %d: %d bytes", old.Height, peak)
 	}
-	c.launch(t)
+	if loseFloor {
+		if err := os.Rename(filepath.Join(c.dir, "dip360.floor"), anchor+".lost"); err != nil {
+			t.Fatal(err)
+		}
+		c.state.Receipt = ""
+		data, err := os.ReadFile(anchor)
+		if err != nil || !chainDigestEqual(old.Receipt, string(data)) {
+			t.Fatal("controller receipt mismatch")
+		}
+		c.state.Receipt = string(data)
+	}
+	c.launch(t, loseFloor)
 	r := c.ask(t, chainCommand{Op: "status"})
 	if !r.Fast || r.Replayed != 0 || r.Height != old.Height || r.Epoch != old.Epoch || !chainDigestEqual(r.Receipt, old.Receipt) || r.Downloaded != 0 || r.Disk && (r.Opened != 11 || r.Resident != 0) {
 		t.Fatal("stream restart")
+	}
+	if loseFloor {
+		data, err := os.ReadFile(filepath.Join(c.dir, "dip360.floor"))
+		if err != nil || !chainDigestEqual(hex.EncodeToString(data), old.Receipt) {
+			t.Fatal("floor not restored")
+		}
+		t.Logf("restored missing floor from independent receipt at %d", old.Height)
 	}
 }
 func (c *streamClient) match(t *testing.T, want forkObservation) {
@@ -133,13 +181,16 @@ func (c *streamClient) match(t *testing.T, want forkObservation) {
 
 func TestDIP360DogeGoSoak(t *testing.T) {
 	hours := 1
-	if os.Getenv("DIP360_SOAK") == "2" {
+	if os.Getenv("DIP360_SOAK") == "3" {
+		hours = 3
+	} else if os.Getenv("DIP360_SOAK") == "2" {
 		hours = 2
 	} else if os.Getenv("DIP360_SOAK") != "1" {
-		t.Skip("opt-in one or two hour loopback test")
+		t.Skip("opt-in one, two or three hour loopback test")
 	}
 	duration := time.Duration(hours) * time.Hour
 	c := startStreamClient(t, duration+30*time.Minute)
+	offlineRestarts := 0
 	bin := os.Getenv("DOGECOIND_PQ")
 	var nodes [3]*node
 	var ports []uint16
@@ -157,7 +208,7 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 	var ids []string
 	var coins []nativeCoin
 	value := uint64(512 * testCoin)
-	if hours == 2 {
+	if hours >= 2 {
 		seed := startNode(t, bin, options{wallet: true, pq: true, dipVersion: 3})
 		seed.client.Timeout = 2 * time.Minute
 		ids, coins = fundNativeValue(t, seed, 3, []byte{1, 2}, value)
@@ -205,10 +256,25 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 				return r.Outages > before.Outages
 			})
 			losses++
+			if hours >= 2 && rounds%40 == 0 {
+				// Kill the follower while all three peers are still down.
+				// The replacement must independently observe the outage.
+				c.restartMode(t, hours == 3)
+				offlineRestarts++
+				follow()
+				before = c.state
+				awaitNode(t, "offline restart", func() bool {
+					r := c.ask(t, chainCommand{Op: "status"})
+					if r.Height != before.Height || !chainDigestEqual(r.Receipt, before.Receipt) {
+						t.Fatal("offline restart changed chain")
+					}
+					return r.Outages > before.Outages
+				})
+			}
 			nodes[leader].must(t, "setnetworkactive", nil, true)
 		}
 		var want []string
-		if hours == 2 {
+		if hours >= 2 {
 			want = sendMixed(t, nodes[leader], coins, value)
 			value -= testCoin
 		}
@@ -243,8 +309,11 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 	if rounds < 60*hours || losses < 6*hours || restarts < 3*hours || c.state.Height != initial+rounds {
 		t.Fatal("insufficient soak progress")
 	}
-	if hours == 2 {
-		t.Logf("%d confirmed mixed native payments during failover", rounds*2)
+	if hours >= 2 {
+		if offlineRestarts < (60*hours+39)/40 {
+			t.Fatal("insufficient offline restarts")
+		}
+		t.Logf("%d confirmed mixed native payments during failover, %d additional offline restarts", rounds*2, offlineRestarts)
 	}
 	t.Logf("three peers agree at %d after %s, rounds %d, full outages %d, restarts %d", c.state.Height, time.Since(start).Round(time.Second), rounds, losses, restarts)
 }
@@ -264,15 +333,32 @@ func runStreamFork(t *testing.T, pair [2]forkObservation) {
 	if pair[0].Height >= 1000000 {
 		timeout = 150 * time.Minute
 	}
-	c := startStreamClient(t, timeout)
+	runReplacement(t, startStreamClient(t, timeout), pair, false)
+}
+
+func runReplacement(t *testing.T, c *streamClient, pair [2]forkObservation, dense bool) {
+	t.Helper()
 	if pair[0].Height+1 != pair[1].Height || chainDigestEqual(pair[0].First, pair[1].First) {
 		t.Fatal("fork depth")
 	}
 	for i, want := range pair {
+		reused := 0
+		if dense && i == 1 {
+			// Interrupt an uncommitted replacement. Even when the local
+			// floor is lost, the controller must recover the old branch.
+			reused = 4096
+			c.checkpoint(t, want.Port, reused, 0, 0)
+			c.restartMode(t, true)
+			c.match(t, pair[0])
+		}
+		before := c.ask(t, chainCommand{Op: "status"})
 		started := time.Now()
 		r := c.ask(t, chainCommand{Op: "sync", Port: want.Port})
-		if r.Height != want.Height || r.Detached != i*pair[0].Height || r.Downloaded != want.Height || r.Written != want.Height || r.Pages != (want.Height+1999)/2000 || r.Window != 256 || !r.Disk || r.Resident != 0 {
+		if r.Height != want.Height || r.Detached != i*pair[0].Height || r.Reused != reused || r.Downloaded != want.Height-reused || r.Epoch != before.Epoch+1 || r.Written != want.Height || r.Pages != (want.Height+1999)/2000 || r.Window != 256 || !r.Disk || r.Resident != 0 {
 			t.Fatalf("height=%d detached=%d downloads=%d writes=%d pages=%d window=%d", r.Height, r.Detached, r.Downloaded, r.Written, r.Pages, r.Window)
+		}
+		if dense && (r.Outputs != want.Height+6 || len(r.Pool) != 0 || r.Orphans != 0 || r.PeakDirty > 4109 || r.Drains < want.Height/4096) {
+			t.Fatal("dense replacement retained stale state")
 		}
 		c.match(t, want)
 		t.Logf("Core match at %d: detached=%d, downloaded=%d, pages=%d, window=%d, elapsed=%s", r.Height, r.Detached, r.Downloaded, r.Pages, r.Window, time.Since(started))
@@ -282,7 +368,7 @@ func runStreamFork(t *testing.T, pair [2]forkObservation) {
 	}
 	last := c.state
 	shorter := c.ask(t, chainCommand{Op: "sync", Port: pair[0].Port})
-	if shorter.Downloaded != 0 || !chainDigestEqual(shorter.Receipt, last.Receipt) {
+	if shorter.Downloaded != 0 || shorter.Written != 0 || shorter.Epoch != last.Epoch || !chainDigestEqual(shorter.Receipt, last.Receipt) {
 		t.Fatal("shorter fork changed chain")
 	}
 	c.match(t, pair[1])
@@ -300,23 +386,31 @@ func TestDIP360DogeGoMixed(t *testing.T) {
 	runMixed(t, mixedFork(t, height))
 }
 
+func (c *streamClient) checkpoint(t *testing.T, port uint16, limit, continued, cached int) int {
+	t.Helper()
+	before := c.state
+	r := c.ask(t, chainCommand{Op: "checkpoint", Port: port, Limit: limit})
+	if !r.Paused || r.Continued != continued || r.Reused != cached || r.Downloaded != limit || r.Requests != limit/64 || r.Drains == 0 || r.Written != 0 || r.Detached != 0 || r.Height != before.Height || r.Epoch != before.Epoch || !chainDigestEqual(r.Receipt, before.Receipt) || !chainDigestEqual(r.Tip, before.Tip) {
+		t.Fatalf("checkpoint: height=%d continued=%d cached=%d downloaded=%d requests=%d drains=%d", r.Height, r.Continued, r.Reused, r.Downloaded, r.Requests, r.Drains)
+	}
+	t.Logf("checkpoint: continued %d in memory, revalidated %d cached, downloaded %d, active receipt unchanged", continued, cached, limit)
+	return r.Requests
+}
+
 func runMixed(t *testing.T, fork forkObservation) {
 	c := startStreamClient(t, 180*time.Minute)
 	initial := c.ask(t, chainCommand{Op: "status"})
 	limit := min(65536, fork.Height/2)
 	start := time.Now()
-	paused := c.ask(t, chainCommand{Op: "checkpoint", Port: fork.Port, Limit: limit})
-	if !paused.Paused || paused.Reused != 0 || paused.Downloaded != limit || paused.Requests != limit/64 || paused.Drains == 0 || paused.Written != 0 || paused.Height != 0 || paused.Epoch != initial.Epoch || !chainDigestEqual(paused.Receipt, initial.Receipt) {
-		t.Fatalf("checkpoint changed active state or fetch count: height=%d downloaded=%d reused=%d requests=%d drains=%d", paused.Height, paused.Downloaded, paused.Reused, paused.Requests, paused.Drains)
-	}
-	t.Logf("synced checkpoint after %d downloads, active height and receipt unchanged", limit)
+	requests := c.checkpoint(t, fork.Port, limit/2, 0, 0)
+	requests += c.checkpoint(t, fork.Port, limit/2, limit/2, 0)
 	c.restart(t)
 	r := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})
-	if r.Paused || r.Height != fork.Height || r.Reused != limit || r.Downloaded != fork.Height-limit || r.Written != fork.Height || r.Detached != 0 || !r.Disk || r.Resident != 0 || r.Window != 256 || r.Epoch != initial.Epoch+1 || r.PeakDirty < 4096 || r.PeakDirty > 4100 || r.Drains < fork.Height/4096 || r.Requests != (r.Downloaded+63)/64 {
+	if r.Paused || r.Continued != 0 || r.Height != fork.Height || r.Reused != limit || r.Downloaded != fork.Height-limit || r.Written != fork.Height || r.Detached != 0 || !r.Disk || r.Resident != 0 || r.Window != 256 || r.Epoch != initial.Epoch+1 || r.PeakDirty < 4096 || r.PeakDirty > 4100 || r.Drains < fork.Height/4096 || r.Requests != (r.Downloaded+63)/64 {
 		t.Fatalf("resumed height=%d downloaded=%d reused=%d requests=%d dirty=%d drains=%d", r.Height, r.Downloaded, r.Reused, r.Requests, r.PeakDirty, r.Drains)
 	}
 	c.match(t, fork)
-	t.Logf("mixed Core match at %d: revalidated %d cached, downloaded %d after restart, %d total body requests, peak dirty %d, %d coin flushes, elapsed %s", r.Height, r.Reused, r.Downloaded, paused.Requests+r.Requests, r.PeakDirty, r.Drains, time.Since(start))
+	t.Logf("mixed Core match at %d: revalidated %d cached, downloaded %d after restart, %d total body requests, peak dirty %d, %d coin flushes, elapsed %s", r.Height, r.Reused, r.Downloaded, requests+r.Requests, r.PeakDirty, r.Drains, time.Since(start))
 	c.restart(t)
 	c.match(t, fork)
 	tip := c.ask(t, chainCommand{Op: "sync", Port: fork.Port})
