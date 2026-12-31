@@ -229,7 +229,14 @@ func (s *regSession) stream(plans []*regPlan) (int, error) {
 		}
 		next = newRegChain()
 		st.bind(next)
-		next.ids = append(make([][32]byte, 0, total+1), next.ids[0])
+		// On initial sync the validated prefix can grow into the header
+		// buffer. Each fetch has joined and checked its IDs before append.
+		// Never expose unvalidated IDs through the chain length.
+		if p.fork == 0 && len(p.sequence) == total+1 && p.sequence[0] == next.ids[0] {
+			next.ids = p.sequence[:1]
+		} else {
+			next.ids = append(make([][32]byte, 0, total+1), next.ids[0])
+		}
 		next.sizes = make([]int, 1, total+1)
 		next.blocks = make([]*wire.ParsedBlock, 0, total)
 		next.undo = make([]map[[36]byte]store.UtxoEntry, 0, total)

@@ -200,6 +200,22 @@ Sorting and counting one partition at a time produces the same K rows as
 the incremental writer, including repeated IDs and spent parents. Memory
 still grows with height, live outpoints and transaction occurrences.
 
+For incremental publication, the controller can send `advance` with one
+loopback `Port` and a positive block `Limit`. From genesis the maximum is
+1,001,000. After the first commit it is 4,096. The node stops collecting
+headers at the limit and validates the selected blocks before committing
+the extension as the active chain. The next request starts from the
+committed tip. Repeat until the peer returns no new bodies. Keep the
+latest successful receipt independently for restart, as for `sync`.
+Losing an unacknowledged reply can leave that receipt stale. Never
+substitute a value read from the node database. A divergent suffix is
+rejected. Use normal `sync` for an atomic branch replacement.
+
+An initial stream grows its validated ID prefix in the received header
+buffer after each window has been fetched and matched. Only the connected
+prefix is visible to validation. Delta updates allocate room for their
+suffix when copying the active prefix.
+
 The controller can send `checkpoint` with a loopback `Port` and a
 `Limit` of 256 to 65,536 new bodies in multiples of 256. For long
 suffixes the node returns `Paused` after syncing a complete window at
@@ -400,6 +416,19 @@ checkpoints with two forced restarts before publication, checks the UTXO
 digest against Core at 16,384, and restarts again without replay.
 All limits and results apply only to these isolated experimental builds.
 
+The [burst test](../regtest/dip360_bursts_test.go) uses standard v3
+and four runs of 16 consecutive six-payment blocks in a 16,384-block
+chain. With `DIP360_BURST_MILLION=1`, it generates one million blocks.
+The last 1,024 blocks of each 125,000-block segment carry three ML-DSA-44
+and three ML-DSA-87 spends each, for 49,152 payments in 8,192 dense blocks.
+Core checks inclusion and runs level-four verification over each dense
+window. The follower uses two Go workers and a 384 MiB Go runtime memory
+target, which does not cap process RSS. It publishes through 999,488,
+then adds 256 blocks twice. The small run uses two eight-block deltas.
+Each commit is followed by a forced process exit and independent receipt
+reopen. The test checks zero replay, exact download and write counts,
+an idle retry, and agreement with Core on the tip, work and UTXO set.
+
 Set `DIP360_SOAK=1` for an additional hour with three local Core peers.
 They start from 4,096 shared blocks to exercise disk-backed state.
 Each round rotates the only available source, checks one new block and
@@ -408,6 +437,9 @@ Every twentieth round forces a DogeGo restart. The test requires at least
 60 rounds, six full outages, three restarts and final agreement with all
 three peers. `DIP360_SOAK=2` runs for two hours, doubles the minimum
 counts and requires a confirmed pair of native payments every round.
+Starting with the first outage, it also kills and restarts the follower
+every 40 rounds with all sources unavailable. The new process must see
+the outage again without changing the receipt before service resumes.
 Extended tests are opt-in and use Regtest only.
 
 The [chain rules](dogego/testdata/node/dip360_chain.go) cover at most

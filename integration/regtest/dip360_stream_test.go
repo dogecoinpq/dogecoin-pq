@@ -17,16 +17,19 @@ import (
 )
 
 type streamClient struct {
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	enc      *json.Encoder
-	dec      *json.Decoder
-	dir, bin string
-	state    chainReply
-	ctx      context.Context
+	cmd              *exec.Cmd
+	in               io.WriteCloser
+	enc              *json.Encoder
+	dec              *json.Decoder
+	dir, bin, budget string
+	state            chainReply
+	ctx              context.Context
 }
 
 func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
+	return startStreamBudget(t, timeout, "")
+}
+func startStreamBudget(t *testing.T, timeout time.Duration, budget string) *streamClient {
 	t.Helper()
 	bin := os.Getenv("DIP360_CHAIN_NODE")
 	if bin == "" {
@@ -40,7 +43,7 @@ func startStreamClient(t *testing.T, timeout time.Duration) *streamClient {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	c := &streamClient{dir: dir, bin: bin, ctx: ctx}
+	c := &streamClient{dir: dir, bin: bin, ctx: ctx, budget: budget}
 	t.Cleanup(func() {
 		defer cancel()
 		if c.cmd != nil {
@@ -57,6 +60,9 @@ func (c *streamClient) launch(t *testing.T) {
 	t.Helper()
 	cmd := exec.CommandContext(c.ctx, c.bin)
 	cmd.Env = []string{"GOMAXPROCS=2", "DIP360_RECEIPT=" + c.state.Receipt}
+	if c.budget != "" {
+		cmd.Env = append(cmd.Env, "GOMEMLIMIT="+c.budget)
+	}
 	cmd.Dir = c.dir
 	cmd.Stderr = os.Stderr
 	w, err := cmd.StdinPipe()
@@ -140,6 +146,7 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 	}
 	duration := time.Duration(hours) * time.Hour
 	c := startStreamClient(t, duration+30*time.Minute)
+	offlineRestarts := 0
 	bin := os.Getenv("DOGECOIND_PQ")
 	var nodes [3]*node
 	var ports []uint16
@@ -205,6 +212,21 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 				return r.Outages > before.Outages
 			})
 			losses++
+			if hours == 2 && rounds%40 == 0 {
+				// Kill the follower while all three peers are still down.
+				// The replacement must independently observe the outage.
+				c.restart(t)
+				offlineRestarts++
+				follow()
+				before = c.state
+				awaitNode(t, "offline restart", func() bool {
+					r := c.ask(t, chainCommand{Op: "status"})
+					if r.Height != before.Height || !chainDigestEqual(r.Receipt, before.Receipt) {
+						t.Fatal("offline restart changed chain")
+					}
+					return r.Outages > before.Outages
+				})
+			}
 			nodes[leader].must(t, "setnetworkactive", nil, true)
 		}
 		var want []string
@@ -244,7 +266,10 @@ func TestDIP360DogeGoSoak(t *testing.T) {
 		t.Fatal("insufficient soak progress")
 	}
 	if hours == 2 {
-		t.Logf("%d confirmed mixed native payments during failover", rounds*2)
+		if offlineRestarts < 3 {
+			t.Fatal("insufficient offline restarts")
+		}
+		t.Logf("%d confirmed mixed native payments during failover, %d additional offline restarts", rounds*2, offlineRestarts)
 	}
 	t.Logf("three peers agree at %d after %s, rounds %d, full outages %d, restarts %d", c.state.Height, time.Since(start).Round(time.Second), rounds, losses, restarts)
 }
