@@ -98,6 +98,13 @@ uses an in-memory link and accepts no real wallet data. On macOS or Linux,
 run `go run ./cmd/device-sim process revoke` to exercise a separate signer
 process, on-disk host revocation and a blocked reconnect.
 
+## Review a wallet upgrade on Regtest
+
+The [wallet migration wizard](integration/regtest/dip360-upgrade.md#wallet-wide-review)
+shows which confirmed P2PKH outputs can move, the fee estimate and each
+new DIP-360 destination. One approval can cover multiple transactions.
+Use disposable Regtest wallets only. Keep the old backup for late deposits.
+
 ## View migration progress offline
 
 Open [the standalone viewer](tools/migration-view.html) locally in a
