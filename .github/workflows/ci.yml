@@ -42,6 +42,31 @@ jobs:
       - name: Build CLI
         run: go build ./cmd/dogepq
 
+  p2mr-interop:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Check the pinned P2MR Regtest signatures and wallet encodings
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in dogego/56d9bc7100b82301e30401bd14d7a2d1eb1e6281 dogecoin/81441b3a9481fd1d97af91a5ca21da510f96632c; do
+            repo="${spec%/*}"
+            dir="$RUNNER_TEMP/$repo"
+            git init --bare -q "$dir"
+            git -C "$dir" remote add origin "https://github.com/skardas/$repo.git"
+            git -C "$dir" fetch --depth=1 --filter=blob:none origin "${spec#*/}"
+          done
+          bash integration/p2mr/check.sh "$RUNNER_TEMP/dogego" "$RUNNER_TEMP/dogecoin"
+
   core-regtest:
     runs-on: ubuntu-24.04
     permissions:

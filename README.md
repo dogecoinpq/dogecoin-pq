@@ -23,6 +23,11 @@ of a pinned [Dogecoin draft](https://github.com/dogecoin/dips/pull/12) on public
 go run ./cmd/dogepq verify-draft < pkg/checksigpq/testdata/ml44.json
 ```
 
+The separate [P2MR Regtest verifier](integration/p2mr/README.md) reads
+public wallet fixtures and checks native signatures against supplied
+prevouts. The full comparison uses pinned external signature providers.
+PSTB examples exercise encoding only.
+
 ## Why `dogecoin-pq`?
 
 Cryptographically relevant quantum computers (CRQCs) threaten Dogecoin's elliptic-curve signatures (`secp256k1`) via **Shor's algorithm**, while hash-based primitives (Scrypt AuxPoW, SHA-256, BLAKE3) only face a quadratic speedup from **Grover's algorithm**.
