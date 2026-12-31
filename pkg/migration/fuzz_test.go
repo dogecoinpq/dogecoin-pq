@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -152,6 +154,185 @@ func FuzzUpgradeProofVerify(f *testing.F) {
 		nc2[0] ^= 0x01
 		if p.verify(prog, role, pl, nc2) {
 			t.Fatalf("accepted mutated nonce")
+		}
+	})
+}
+
+func FuzzWalletGroups(f *testing.F) {
+	// Seed 1: valid single-address batching.
+	var s1 bytes.Buffer
+	s1.WriteByte(0)
+	_ = binary.Write(&s1, binary.BigEndian, int64(5_000_000))
+	s1.WriteByte(0)
+	_ = binary.Write(&s1, binary.BigEndian, int64(8_000_000))
+	s1.WriteByte(1)
+	_ = binary.Write(&s1, binary.BigEndian, int64(3_000_000))
+	f.Add(int64(1_000_000), int64(MaxWalletFeeKoinu), s1.Bytes())
+
+	// Seed 2: 9 same-address inputs (forces split at max 8 inputs per batch).
+	var s2 bytes.Buffer
+	for range 9 {
+		s2.WriteByte(0)
+		_ = binary.Write(&s2, binary.BigEndian, int64(2_000_000))
+	}
+	f.Add(int64(100_000), int64(50_000_000), s2.Bytes())
+
+	// Seed 3: overflow / negative / boundary values.
+	var s3 bytes.Buffer
+	s3.WriteByte(0)
+	_ = binary.Write(&s3, binary.BigEndian, int64(maxNativeValue))
+	s3.WriteByte(0)
+	_ = binary.Write(&s3, binary.BigEndian, int64(1))
+	f.Add(int64(1_000), int64(10_000_000), s3.Bytes())
+	f.Add(int64(0), int64(0), []byte{})
+
+	addrs := []string{
+		"mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
+		"n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi",
+		"mgCX7h4eB1t3L6o4M8x4F2pQ9aZ1kR7uV3",
+		"mwmF3s9qE2pL8vX5cB4nH1jK7tR6yU9wA2",
+	}
+
+	f.Fuzz(func(t *testing.T, rate, feeLimit int64, raw []byte) {
+		if len(raw) > 9*64 {
+			return
+		}
+		var inputs []Input
+		for i := 0; i+9 <= len(raw); i += 9 {
+			addr := addrs[int(raw[i])%len(addrs)]
+			val := int64(binary.BigEndian.Uint64(raw[i+1 : i+9]))
+			inputs = append(inputs, Input{
+				TxID:    strings.Repeat("ab", 32),
+				Vout:    uint32(len(inputs)),
+				Address: addr,
+				Value:   val,
+			})
+		}
+		groups, err := walletGroups(LegacySnapshot{Inputs: inputs}, rate, feeLimit)
+		if err != nil {
+			return
+		}
+		if len(groups) == 0 || len(groups) > 32 {
+			t.Fatalf("walletGroups returned %d batches", len(groups))
+		}
+		var totalFee, totalInputs int64
+		var totalValue int64
+		for gi, g := range groups {
+			if len(g.Inputs) == 0 || len(g.Inputs) > 8 {
+				t.Fatalf("batch %d has %d inputs", gi, len(g.Inputs))
+			}
+			if g.Fee <= 0 || g.Fee > 100_000_000 {
+				t.Fatalf("batch %d fee=%d out of bounds", gi, g.Fee)
+			}
+			if g.Transfer < 1_000_000 {
+				t.Fatalf("batch %d transfer=%d below dust floor", gi, g.Transfer)
+			}
+			var batchSum int64
+			for _, in := range g.Inputs {
+				if in.Address != g.Inputs[0].Address {
+					t.Fatalf("batch %d mixed source addresses %q and %q", gi, g.Inputs[0].Address, in.Address)
+				}
+				if in.Value <= 0 || in.Value > maxNativeValue-totalValue {
+					t.Fatalf("batch %d value overflow: %d", gi, in.Value)
+				}
+				batchSum += in.Value
+				totalValue += in.Value
+			}
+			if g.Fee+g.Transfer != batchSum {
+				t.Fatalf("batch %d conservation failed: fee=%d + transfer=%d != %d", gi, g.Fee, g.Transfer, batchSum)
+			}
+			totalFee += g.Fee
+			totalInputs += int64(len(g.Inputs))
+		}
+		if totalFee > feeLimit {
+			t.Fatalf("totalFee=%d exceeded feeLimit=%d", totalFee, feeLimit)
+		}
+		if totalInputs != int64(len(inputs)) {
+			t.Fatalf("consumed %d inputs, want %d", totalInputs, len(inputs))
+		}
+	})
+}
+
+func FuzzReadWalletEnvelope(f *testing.F) {
+	review := WalletReview{
+		Tip:      strings.Repeat("11", 32),
+		Rate:     1_000_000,
+		MaxFee:   10_000_000,
+		Fee:      500_000,
+		Transfer: 9_500_000,
+		Batches: []UpgradeReview{{
+			Account:  0,
+			Index:    0,
+			Fee:      500_000,
+			Transfer: 9_500_000,
+			PlanID:   strings.Repeat("22", 32),
+		}},
+	}
+	review.PlanID = review.digest()
+	validJSON, err := json.Marshal(walletRecord{
+		Plan:    review,
+		Attempt: WalletAttempt{PlanID: review.PlanID, TxIDs: []string{strings.Repeat("33", 32)}},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(true, review.PlanID, validJSON)
+	f.Add(false, review.PlanID, validJSON)
+	f.Add(true, review.PlanID, []byte(`{"Plan":{},"Plan":{}}`))
+	f.Add(true, strings.Repeat("ff", 32), validJSON)
+	f.Add(false, "", []byte{})
+
+	var key [32]byte
+	key[0] = 0x42
+	key[31] = 0x99
+
+	f.Fuzz(func(t *testing.T, sealPayload bool, plan string, payload []byte) {
+		if len(plan) > 128 || len(payload) > 32*1024 {
+			return
+		}
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		wire := payload
+		if sealPayload {
+			aead, aad, err := walletCipher(key, plan, walletFile)
+			if err != nil {
+				return
+			}
+			wire = aead.Seal(nil, nil, payload, aad)
+		}
+		if err := root.WriteFile(walletFile, wire, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := loadWallet(root, key, plan)
+		if err != nil {
+			return
+		}
+		// Any accepted wallet record must have matching digest, matching attempt length,
+		// and fail cross-plan and cross-filename AAD verification.
+		if !sameID(saved.Plan.digest(), plan) || !sameID(saved.Plan.PlanID, plan) || !sameID(saved.Attempt.PlanID, plan) {
+			t.Fatalf("accepted mismatched plan record")
+		}
+		if len(saved.Attempt.TxIDs) != len(saved.Plan.Batches) {
+			t.Fatalf("accepted mismatched TxID count")
+		}
+		otherPlan := strings.Repeat("aa", 32)
+		if sameID(otherPlan, plan) {
+			otherPlan = strings.Repeat("bb", 32)
+		}
+		if _, err := loadWallet(root, key, otherPlan); err == nil {
+			t.Fatalf("cross-plan wallet open unexpectedly succeeded")
+		}
+		if err := root.WriteFile(watchFile, wire, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var snap LegacySnapshot
+		if err := readWallet(root, key, plan, watchFile, &snap); err == nil {
+			t.Fatalf("cross-filename AAD wallet open unexpectedly succeeded")
 		}
 	})
 }
