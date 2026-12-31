@@ -185,7 +185,7 @@ prefix submitted. Do not start a new sweep or automatically rebroadcast.
   at startup and on tip or inventory changes. The initial baseline is
   the approved inventory. A reorg can remove or restore outputs. Polling
   can miss payments spent between observations. Monitoring stops with an
-  error above 256 visible outputs. Restart the command with
+  error above 1,024 visible outputs. Restart the command with
   the same directory and session fields after interruption.
 - The immutable `wallet-attempt.dpq` and replaceable `wallet-watch.dpq`
   use 0600 files and AES-256-GCM with distinct authenticated file roles
@@ -198,3 +198,97 @@ prefix submitted. Do not start a new sweep or automatically rebroadcast.
 The Core suite exercises the shipped commands in `TestDIP360WalletSweep`,
 including separate recovery, delayed deposits, reorgs and a lost response
 during a multi-transaction submission.
+
+## Graphical review and reconciliation
+
+The optional browser wizard runs inside the local CLI. It requires the same
+three trusted disposable Regtest processes, backups, host serialization,
+unlock policy and private directory as the terminal flow. Do not serve it
+from a public website or use real funds. The host must use private pipes
+in both directions and drain stdout concurrently. Use a trusted local
+browser with a fresh profile, no extensions, no session sync and no
+recording. Protect the browser and its history like the wallet display.
+
+### Host protocol
+
+1. Launch `dogepq upgrade-wallet-pages-regtest -dir <private-directory>`.
+   Send the same one-line sweep session as for the terminal wizard.
+   This process listens only on a random IPv4 loopback port and only
+   after the storage acknowledgement. No RPC credentials, signing bytes
+   or storage keys are sent to the browser.
+2. Read the first JSON line containing `PlanID`. Retain this ID securely
+   with the independent storage key before replying `STORED <PlanID>`.
+   This only acknowledges storage. Close stdin to decline before setup.
+3. Read the second line containing `WizardURL`. Open it privately on the
+   same machine. The fragment grants control of the review. Never log,
+   share or pass this link on a command line. The page removes the
+   fragment from the current history entry on load. Reloading loses
+   access. The host, local browser and local machine must be trusted.
+4. Check every page, expand input details as needed, then acknowledge
+   the backups and approve the exact plan on the final page. The review
+   expires after ten minutes. Cancel before approval to stop signing.
+   Closing the browser after approval does not cancel the migration.
+5. Follow key proofs, signing, durable storage, submission and output checks.
+   The host receives a third JSON line with `Result`, `Attempt` and the
+   first `Status` snapshot when there is a saved submission attempt.
+   An error or interruption may prevent delivery. Keep the plan ID and
+   check the directory even if no final line arrived. The browser refreshes
+   output observations every five seconds for up to 90 seconds. End the
+   session when done. Relock all wallets on every exit. A successful
+   exit requires both the delivered observation and the last completed
+   scan to have found every output and all submissions to be acknowledged.
+   If either snapshot is uncertain, reconcile independently even if the
+   other snapshot looked complete.
+
+The browser shell uses local assets only. Actions require the exact origin,
+host and private session token. Navigation follows the server's page order.
+A request must name the final reviewed plan and can be accepted only once.
+Keep browser and host output private. Each can contain addresses and amounts.
+
+### Capacity and policy
+
+The paged command reads one bounded Core inventory, sorts it by address and
+outpoint and rejects duplicates across the entire plan. Core's inventory RPC
+has no snapshot cursor here. Pagination is local and the complete bounded
+inventory and verified transactions are held in memory. The host rejects
+RPC replies over 1 MiB, so unusually long labels can reduce capacity. Each review and
+relay page holds up to eight transactions. All pages share one tip, approval,
+32 DOGE aggregate ceiling and authenticated attempt. Before each relay page
+the active node must still report its inputs. Each submission also rechecks
+the source wallet, prevouts, chain tip and fee policy. Earlier pages can
+succeed even if a later page stops.
+
+The parser accepts at most 1,024 inputs and 128 groups. The actual plan must
+fit the remaining receive paths of one account. The reference dynamic Core
+starts at receive index 16 of 128, leaving up to 112 transactions (14 pages
+or 896 inputs when every group is full). The wallet checks available paths
+before issuance. It never silently rolls over to another account. Cancelled
+previews may still consume receive indices. The original terminal command
+retains its 32-transaction and 256-input limits.
+
+The paged command additionally floors its quote at the reference Core 1.14.9
+default block minimum of 0.01 DOGE per kB. A relay-only fee can leave later
+transactions in the mempool once the priority area fills. The approved
+ceiling still applies. Custom miner policy and confirmation time can differ.
+
+### Read-only recovery
+
+After a lost reply the wizard stops submitting and automatically checks
+all saved candidate IDs, including the unsent suffix. If the host process
+itself stopped, launch `dogepq reconcile-wallet-regtest -dir <private-directory>`
+with a private JSON line containing only `StoreKey`, `PlanID` and the `Active`
+endpoint. No legacy or recovery wallet is needed. Repeat after a reorg or
+on a new tip. Use `inspect-wallet-regtest` when the node is offline.
+
+- `confirmed` and `mempool` require the expected unspent output at index
+  zero, matching amount, v3 program, active tip and positive or zero depth
+  respectively.
+- `inputs-visible` means the output was absent and all original inputs
+  were still visible. This does not authorize another attempt.
+- `unresolved` includes spent destination outputs and unknown observations.
+  A failed scan discards partial results. The graphical session keeps all
+  candidate IDs visible and records uncertainty.
+
+These checks inspect current UTXOs, without a historical transaction index
+or an atomic mempool snapshot. They never sign or resubmit. A previously
+confirmed observation may change. Reconcile every ID before acting again.

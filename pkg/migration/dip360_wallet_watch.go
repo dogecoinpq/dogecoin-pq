@@ -89,7 +89,7 @@ func readWallet(root *os.Root, key [32]byte, plan, name string, dst any) error {
 	if err != nil {
 		return err
 	}
-	const limit = 256 << 10
+	const limit = 512 << 10
 	data, err := readRecord(root, name, limit)
 	if err != nil {
 		return ErrJournal
@@ -177,7 +177,7 @@ func WatchWalletRegtest(ctx context.Context, legacy UpgradeRPC, dir string, key 
 	}
 	if _, err = root.Lstat(watchFile); err == nil {
 		var snap LegacySnapshot
-		if readWallet(root, key, plan, watchFile, &snap) != nil || snap.Inputs == nil || len(snap.Inputs) > 256 || len(snap.Tip) != 64 {
+		if readWallet(root, key, plan, watchFile, &snap) != nil || snap.Inputs == nil || len(snap.Inputs) > 8*maxWalletBatches || len(snap.Tip) != 64 {
 			return ErrJournal
 		}
 		prev = snap
@@ -185,7 +185,7 @@ func WatchWalletRegtest(ctx context.Context, legacy UpgradeRPC, dir string, key 
 		return ErrJournal
 	}
 	for initial := true; ; initial = false {
-		live, err := walletView(ctx, legacy, sources)
+		live, err := walletView(ctx, legacy, sources, maxWalletBatches)
 		if err != nil {
 			return err
 		}
