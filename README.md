@@ -105,6 +105,10 @@ shows which confirmed P2PKH outputs can move, the fee estimate and each
 new DIP-360 destination. One approval can cover multiple transactions.
 Use disposable Regtest wallets only. Keep the old backup for late deposits.
 
+For larger wallets, the [local graphical wizard](integration/regtest/dip360-upgrade.md#graphical-review-and-reconciliation)
+paginates the review, shows progress and checks candidate outputs on the
+active Regtest node. It requires a trusted wallet host and private pipes.
+
 ## View migration progress offline
 
 Open [the standalone viewer](tools/migration-view.html) locally in a

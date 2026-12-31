@@ -18,7 +18,7 @@ import (
 	"github.com/dogecoinpq/dogecoin-pq/pkg/migration"
 )
 
-func TestDIP360WalletSweep(t *testing.T) {
+func startSweepWallets(t *testing.T) (*node, *node, *node, string, string, string, bool) {
 	stock, bin := os.Getenv("DOGECOIND_WALLET"), os.Getenv("DOGECOIND_NATIVE_WALLET")
 	if stock == "" || bin == "" {
 		t.Skip("requires Regtest wallets")
@@ -48,6 +48,11 @@ func TestDIP360WalletSweep(t *testing.T) {
 	opts.strippedRPC = false
 	backup := startNode(t, bin, opts)
 	backup.must(t, "walletpassphrase", nil, secret, 300)
+	return legacy, n, backup, a, b, pass, historical
+}
+
+func TestDIP360WalletSweep(t *testing.T) {
+	legacy, n, backup, a, b, pass, historical := startSweepWallets(t)
 	var blocks, more []string
 	n.must(t, "generatetoaddress", &blocks, 9, a, 1000000, 0)
 	n.must(t, "generatetoaddress", &more, 1, b, 1000000, 0)
@@ -65,17 +70,6 @@ func TestDIP360WalletSweep(t *testing.T) {
 	cli := buildWalletCLI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
-	endpoint := func(n *node) any {
-		u, err := url.Parse(n.url)
-		if err != nil {
-			t.Fatal("test URL")
-		}
-		port, err := strconv.Atoi(u.Port())
-		if err != nil {
-			t.Fatal("test port")
-		}
-		return map[string]any{"Port": port, "User": "regtest", "Password": n.auth}
-	}
 	var plan migration.WalletReview
 	run := func(name string, session map[string]any, dst any) {
 		t.Helper()
@@ -145,7 +139,7 @@ func TestDIP360WalletSweep(t *testing.T) {
 			t.Fatal("wallet exit")
 		}
 	}
-	session := map[string]any{"StoreKey": hex.EncodeToString(key[:]), "Legacy": endpoint(legacy), "Active": endpoint(n), "Restored": endpoint(backup), "Account": 6, "MaxFeeKoinu": testCoin}
+	session := map[string]any{"StoreKey": hex.EncodeToString(key[:]), "Legacy": sweepEndpoint(t, legacy), "Active": sweepEndpoint(t, n), "Restored": sweepEndpoint(t, backup), "Account": 6, "MaxFeeKoinu": testCoin}
 	var receipt migration.WalletAttempt
 	run("upgrade-wallet-regtest", session, &receipt)
 	legacy.must(t, "walletlock", nil)
@@ -174,7 +168,7 @@ func TestDIP360WalletSweep(t *testing.T) {
 			t.Fatal("wrong restored balance")
 		}
 	}
-	monitor := map[string]any{"StoreKey": session["StoreKey"], "PlanID": plan.PlanID, "Legacy": endpoint(legacy)}
+	monitor := map[string]any{"StoreKey": session["StoreKey"], "PlanID": plan.PlanID, "Legacy": sweepEndpoint(t, legacy)}
 	var event migration.WalletUpdate
 	run("watch-wallet-regtest", monitor, &event)
 	if len(event.Previous.Inputs) != 10 || len(event.Current.Inputs) != 0 {
@@ -268,9 +262,25 @@ func TestDIP360WalletSweep(t *testing.T) {
 	if err != migration.ErrUpgradeUncertain || sends != 1 || len(interrupted.TxIDs) != 2 || !inPool(t, n, interrupted.TxIDs[0]) || inPool(t, n, interrupted.TxIDs[1]) {
 		t.Fatal("partial submission", err)
 	}
+	report, e := migration.ReconcileWalletRegtest(ctx, w.Active, partial, key, approved, nil)
+	if e != nil || len(report.Rows) != 2 || report.Rows[0].State != "mempool" || report.Rows[1].State != "inputs-visible" || sends != 1 || signs != 2 {
+		t.Fatal("ambiguous prefix", e)
+	}
 	if _, err = w.UpgradeWalletOnce(ctx, partial, key, 6, testCoin, func(migration.WalletReview) bool { return true }); err == nil || signs != 2 || sends != 1 {
 		t.Fatal("silent retry")
 	}
 	legacy.must(t, "walletlock", nil)
 	t.Logf("DIP360 wallet historical_1_14_6=%t: two sources, ten inputs, three sweeps, one approval, restored balance, locked monitor restart, reorg and partial submission", historical)
+}
+
+func sweepEndpoint(t *testing.T, n *node) any {
+	u, err := url.Parse(n.url)
+	if err != nil {
+		t.Fatal("test URL")
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal("test port")
+	}
+	return map[string]any{"Port": port, "User": "regtest", "Password": n.auth}
 }

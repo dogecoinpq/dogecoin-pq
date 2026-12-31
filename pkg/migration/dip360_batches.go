@@ -84,7 +84,11 @@ func nativeOutput(v byte, t NativeTarget, total, fee int64) ([]byte, error) {
 }
 
 func nativeInputs(rows []Coin) ([]Input, error) {
-	if len(rows) == 0 || len(rows) > 256 {
+	return boundedNativeInputs(rows, 256)
+}
+
+func boundedNativeInputs(rows []Coin, limit int) ([]Input, error) {
+	if len(rows) == 0 || len(rows) > limit {
 		return nil, ErrInventory
 	}
 	list := make([]Input, len(rows))
