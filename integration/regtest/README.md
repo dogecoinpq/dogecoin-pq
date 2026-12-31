@@ -24,6 +24,12 @@ The audit client keeps its three read-only methods.
 The decoder test never broadcasts a transaction. It does not demonstrate mempool
 admission, relay, upgraded consensus validation, or a soft-fork activation path.
 
+## One approval for a Regtest wallet upgrade
+
+See [the wallet integration guide](dip360-upgrade.md) for a single-output
+sweep, independent backup challenge and read-only legacy deposit monitor.
+Only the local v3 experiment supports this flow.
+
 ## C++ signature experiment
 
 On Linux x86_64 with Go 1.25+, OpenSSL 3.5+, and the Core build dependencies
