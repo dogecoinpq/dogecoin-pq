@@ -148,12 +148,16 @@ func serveUpgrade(ctx context.Context, client *http.Client, s upgradeSession, wa
 }
 
 func approveUpgrade(enc *json.Encoder, input *bufio.Scanner, review migration.UpgradeReview) bool {
-	if enc.Encode(review) != nil || !input.Scan() || len(input.Bytes()) != 64 {
+	return enc.Encode(review) == nil && readPlanLine(input, "", review.PlanID)
+}
+
+func readPlanLine(input *bufio.Scanner, prefix, id string) bool {
+	if len(id) != 64 || !input.Scan() || len(input.Bytes()) != len(prefix)+64 || !bytes.HasPrefix(input.Bytes(), []byte(prefix)) {
 		return false
 	}
 	var got, want [32]byte
-	_, e1 := hex.Decode(got[:], input.Bytes())
-	_, e2 := hex.Decode(want[:], []byte(review.PlanID))
+	_, e1 := hex.Decode(got[:], input.Bytes()[len(prefix):])
+	_, e2 := hex.Decode(want[:], []byte(id))
 	return e1 == nil && e2 == nil && subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 

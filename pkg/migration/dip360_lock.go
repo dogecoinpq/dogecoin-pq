@@ -30,20 +30,31 @@ func lockNativeStores(r JournalRequest) (func(), error) {
 			release()
 			return nil, failure
 		}
-		dir, err := root.Open(".")
+		dir, err := lockUpgradeRoot(root)
 		root.Close()
 		if err != nil {
 			release()
-			return nil, failure
-		}
-		dirs = append(dirs, dir)
-		if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			release()
-			if err == syscall.EWOULDBLOCK {
-				return nil, ErrNativeBusy
+			if err == ErrNativeBusy {
+				return nil, err
 			}
 			return nil, failure
 		}
+		dirs = append(dirs, dir)
 	}
 	return release, nil
+}
+
+func lockUpgradeRoot(root *os.Root) (*os.File, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, ErrJournal
+	}
+	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		dir.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil, ErrNativeBusy
+		}
+		return nil, ErrJournal
+	}
+	return dir, nil
 }

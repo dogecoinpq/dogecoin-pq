@@ -101,3 +101,100 @@ same-process reuse, refusal, tip change, a failed receipt write, lost relay
 response, chain rollback, a deposit to the old address, actual CLI commands
 and a spend by the wallet restored before a gap of 17 receive indices.
 Use [the isolated Core build](README.md) and disposable wallets only.
+
+## Wallet-wide review
+
+Use the same three isolated Regtest processes described above. The host must
+serialize all migration attempts for this wallet, including the single-address
+command, and prevent other spending during review. Never use a live wallet.
+Use a fresh, dedicated 0700 directory on a trusted local filesystem with
+advisory locks, hard links, atomic rename and directory sync. Keep the path
+stable. The writer and monitor take an exclusive directory lock on supported
+Unix systems. Other platforms fail closed.
+
+1. Generate an independent random 32-byte storage key for this attempt and
+   retain it securely outside the directory. Keep both wallet backups.
+2. Start `dogepq upgrade-wallet-regtest -dir <private-directory> -wizard`.
+   Send one private JSON line with `Legacy`, `Active`, `Restored`, `Account`,
+   `MaxFeeKoinu` (the aggregate fee ceiling) and `StoreKey` (64 hex digits).
+   Read the private stdout pipe concurrently with a line buffer of at
+   least 256 KiB. Durably store the top-level `PlanID` and key together
+   in the trusted host. Close the pipe on storage failure. With `-wizard`,
+   send `STORED <PlanID>` on a second line to acknowledge storage.
+   The terminal review cannot start until the host acknowledges the plan.
+   This acknowledgement alone cannot authorize submission.
+   Never display or log the session, key, review or receipts publicly.
+3. The terminal wizard uses the controlling terminal separately from the
+   session pipe. Review the totals, then each input, output and fee with
+   **n** for next or **b** for back. Type the displayed confirmation on
+   the last page to approve the complete plan. Quit with **q**. Previews
+   can consume receive indices, including on cancellation or failure.
+4. For an embedded wallet UI, omit `-wizard`. Show the complete first
+   response (`WalletReview`), persist its top-level `PlanID`, and send
+   only that full ID on a second line after explicit approval. Close
+   the pipe to decline. Use integer-safe JSON decoding for koinu.
+   Never echo the ID automatically in this mode. The host is responsible
+   for obtaining consent.
+5. On success the second response contains the plan ID and ordered
+   transaction IDs. Verify confirmation and restored balances in Core.
+   Monitor the old addresses even after their balance reaches zero.
+
+### Coverage and fees
+
+The wallet queries the legacy node without an address filter, including
+change. It covers the confirmed, spendable, mature P2PKH rows returned by
+Core. Locked, immature, unconfirmed, previously spent and undiscovered
+coins may be absent. An unsupported or unsafe returned row, a duplicate,
+a mismatched chain tip or any unavailable prevout stops the entire plan.
+Funds are never reassigned in place.
+
+Each transaction spends up to eight inputs from one address to a fresh
+DIP-360 v3 recipient, with no legacy change. The limits are 256 inputs,
+32 transactions and the remaining receive paths in the 128-index account.
+One approval may therefore produce several transactions. Timing and later
+spends can still link them. A group below 1,000,000 koinu after fees fails
+the plan. The tool never silently excludes that group.
+
+The active node supplies the six-block smart estimate and the relay and
+rolling mempool floors. The largest rate wins. Only Core's unavailable
+estimate (-1) enables floors-only mode. The UI flags this fallback.
+Malformed quotes or RPC failures stop the plan. Each fee rounds up to the
+next koinu using a conservative upper bound of 53 fixed bytes plus 181 bytes
+per input. Limits are 1 DOGE per
+transaction and the host's aggregate ceiling, at most 32 DOGE. A higher
+quote after review stops execution. A lower quote leaves the approved
+fee unchanged. Estimates cannot guarantee admission or confirmation.
+
+### Interruption and late deposits
+
+Both HD processes prove control of every new key against the same wallet
+plan before legacy signing. The tool validates every signed transaction
+and durably publishes and reads back all candidate IDs before submission.
+Transactions are submitted sequentially. An interruption can leave any
+prefix submitted. Do not start a new sweep or automatically rebroadcast.
+
+- To reconcile, launch `dogepq inspect-wallet-regtest -dir <private-directory>`
+  with a private line containing only `StoreKey` and `PlanID`. This works
+  offline. Check **every** returned ID against the active node and chain.
+  The list includes candidates that may never have reached the node.
+- For ongoing monitoring, launch `dogepq watch-wallet-regtest -dir <private-directory>`
+  with only `StoreKey`, `PlanID` and `Legacy`. Keep the old wallet locked.
+  The process checks ownership of all approved source addresses, polls
+  every five seconds and never signs, submits or automatically moves new
+  deposits. It reports previous and current confirmed unspent snapshots
+  at startup and on tip or inventory changes. The initial baseline is
+  the approved inventory. A reorg can remove or restore outputs. Polling
+  can miss payments spent between observations. Monitoring stops with an
+  error above 256 visible outputs. Restart the command with
+  the same directory and session fields after interruption.
+- The immutable `wallet-attempt.dpq` and replaceable `wallet-watch.dpq`
+  use 0600 files and AES-256-GCM with distinct authenticated file roles
+  and the plan ID. They contain no signing keys or signed transaction
+  bytes. The monitor checkpoints after writing a notification. Consumers
+  must tolerate duplicates and persist their own readback. Authentication
+  detects corruption, not deletion or replay of an older valid checkpoint.
+  Protect the directory and keep an independent record of attempt IDs.
+
+The Core suite exercises the shipped commands in `TestDIP360WalletSweep`,
+including separate recovery, delayed deposits, reorgs and a lost response
+during a multi-transaction submission.
