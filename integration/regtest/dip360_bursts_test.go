@@ -12,21 +12,32 @@ import (
 // The standard v3 profile carries six independent, linked payment chains.
 func burstFork(t *testing.T, height, windows, width int) forkObservation {
 	t.Helper()
-	if height < 16384 || height > 1000000 || windows < 1 || windows > 16 || height%windows != 0 || width < 1 || width > 1024 || width >= height/windows-62 {
-		t.Fatal("invalid burst schedule")
-	}
+	return buildBurst(t, burstNode(t), height, windows, width)
+}
+
+func burstNode(t *testing.T) *node {
+	t.Helper()
 	bin := os.Getenv("DOGECOIND_PQ")
 	if bin == "" {
 		t.Skip("requires isolated Core overlay")
 	}
+	n := startNode(t, bin, options{pq: true, dipVersion: 3, bulkIndex: true, listen: true})
+	n.client.Timeout = 5 * time.Minute
+	return n
+}
+
+func buildBurst(t *testing.T, n *node, height, windows, width int) forkObservation {
+	t.Helper()
+	if height < 16384 || height > 1000000 || windows < 1 || windows > 16 || height%windows != 0 || width < 1 || width > 1024 || width >= height/windows-62 {
+		t.Fatal("invalid burst schedule")
+	}
+	bin := os.Getenv("DOGECOIND_PQ")
 	start := time.Now().Unix() - int64(height/5) - 1800
 	seed := startNode(t, bin, options{wallet: true, pq: true, dipVersion: 3})
 	seed.client.Timeout = 3 * time.Minute
 	seed.must(t, "setmocktime", nil, start)
 	value := uint64(windows*width+10) * testCoin
 	history, coins := fundNativeValue(t, seed, 3, []byte{1, 2, 1, 2, 1, 2}, value)
-	n := startNode(t, bin, options{pq: true, dipVersion: 3, bulkIndex: true, listen: true})
-	n.client.Timeout = 5 * time.Minute
 	n.must(t, "setmocktime", nil, start)
 	transfer(t, seed, n, history)
 	at := len(history)
@@ -106,4 +117,47 @@ func TestDIP360DogeGoBursts(t *testing.T) {
 		return
 	}
 	runBursts(t, burstFork(t, 16384, 4, 16))
+}
+
+// Keep both independent sources alive beyond their parallel builders.
+// The extra block gives the replacement strictly more work.
+func burstPair(t *testing.T, height, windows, width int) [2]forkObservation {
+	t.Helper()
+	nodes := [2]*node{burstNode(t), burstNode(t)}
+	var pair [2]forkObservation
+	if !t.Run("branches", func(t *testing.T) {
+		for i, name := range []string{"original", "replacement"} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				pair[i] = buildBurst(t, nodes[i], height, windows, width)
+			})
+		}
+	}) {
+		t.FailNow()
+	}
+	n := nodes[1]
+	n.client.CloseIdleConnections()
+	id := mineBlocks(t, n, 1, 1)[0]
+	pair[1] = observeFork(t, n)
+	if chainDigestEqual(pair[0].First, pair[1].First) || pair[1].Height != height+1 || pair[1].Outputs != height+7 || !chainDigestEqual(pair[1].Tip, id) || chainDigestEqual(pair[0].UTXO, pair[1].UTXO) {
+		t.Fatal("expected independent dense branches")
+	}
+	return pair
+}
+
+func TestDIP360DogeGoBurstReorg(t *testing.T) {
+	if os.Getenv("DIP360_CHAIN_NODE") == "" {
+		t.Skip("requires isolated Regtest node")
+	}
+	if os.Getenv("DIP360_BURST_REORG_MILLION") == "1" {
+		runBurstReorg(t, burstPair(t, 1000000, 8, 1024))
+		return
+	}
+	runBurstReorg(t, burstPair(t, 16384, 4, 16))
+}
+
+func runBurstReorg(t *testing.T, pair [2]forkObservation) {
+	t.Helper()
+	c := startStreamBudget(t, 720*time.Minute, "288MiB")
+	runReplacement(t, c, pair, true)
 }

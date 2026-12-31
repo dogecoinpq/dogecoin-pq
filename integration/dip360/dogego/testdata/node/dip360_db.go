@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
@@ -104,7 +105,13 @@ func regOpen(dir *os.File, expected string) (*regDB, *regChain, error) {
 // Recovery is explicit. It never creates a database, accepts a missing
 // controller receipt or guesses between generations after a torn commit.
 func openMode(dir *os.File, expected string, repair bool) (*regDB, *regChain, error) {
-	if repair && len(expected) != 64 {
+	return openRecovery(dir, expected, repair, false)
+}
+
+// A lost local floor can be recreated only from a separately retained
+// receipt. Never choose a generation from disk or overwrite a conflict.
+func openRecovery(dir *os.File, expected string, repair, restoreFloor bool) (*regDB, *regChain, error) {
+	if repair && restoreFloor || (repair || restoreFloor) && len(expected) != 64 {
 		return nil, nil, errRollback
 	}
 	info, err := os.Lstat(regDBPath)
@@ -113,6 +120,17 @@ func openMode(dir *os.File, expected string, repair bool) (*regDB, *regChain, er
 		return nil, nil, errState
 	}
 	floor, err := readFloor()
+	if restoreFloor {
+		if fresh || !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, errRollback
+		}
+		// Supply the independent anchor to the normal strict open. The
+		// synthetic single entry cannot trigger torn-write finalization.
+		floor, err = hex.DecodeString(expected)
+		if err != nil {
+			return nil, nil, errRollback
+		}
+	}
 	var c *regChain
 	if fresh {
 		if !errors.Is(err, os.ErrNotExist) || expected != "" {
@@ -149,6 +167,13 @@ func openMode(dir *os.File, expected string, repair bool) (*regDB, *regChain, er
 		err = d.commit(c)
 	} else {
 		c, err = d.restore(floor, expected)
+		if err == nil && restoreFloor {
+			if !d.fast || d.index == nil || d.index.live == nil {
+				err = errRollback
+			} else if err = d.scrub(context.Background()); err == nil {
+				err = installFloor(dir, d.seal[:], true)
+			}
+		}
 	}
 	if err != nil {
 		db.Close()

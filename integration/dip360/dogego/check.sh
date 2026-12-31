@@ -74,14 +74,21 @@ if "$relay"; then
   DIP360_CHAIN_NODE="$work/chain-node" \
     go test -race -count=1 -timeout="$burst_timeout" -v -run '^TestDIP360DogeGoBursts$' ./integration/regtest | tee "$work/bursts.log"
   grep -q '^--- PASS: TestDIP360DogeGoBursts ' "$work/bursts.log"
+  reorg_timeout=75m
+  if [[ ${DIP360_BURST_REORG_MILLION:-} == 1 ]]; then reorg_timeout=1800m; fi
+  DIP360_CHAIN_NODE="$work/chain-node" \
+    go test -race -parallel=2 -count=1 -timeout="$reorg_timeout" -v -run '^TestDIP360DogeGoBurstReorg$' ./integration/regtest | tee "$work/burst-reorg.log"
+  grep -q '^--- PASS: TestDIP360DogeGoBurstReorg ' "$work/burst-reorg.log"
   if [[ ${DIP360_DENSE:-} == 1 ]]; then
     DIP360_CHAIN_NODE="$work/chain-node" \
       go test -race -count=1 -timeout=120m -v -run '^TestDIP360DogeGoDense$' ./integration/regtest | tee "$work/dense.log"
     grep -q '^--- PASS: TestDIP360DogeGoDense ' "$work/dense.log"
   fi
-  if [[ ${DIP360_SOAK:-} == 1 || ${DIP360_SOAK:-} == 2 ]]; then
+  if [[ ${DIP360_SOAK:-} == 1 || ${DIP360_SOAK:-} == 2 || ${DIP360_SOAK:-} == 3 ]]; then
+    soak_timeout=175m
+    if [[ ${DIP360_SOAK:-} == 3 ]]; then soak_timeout=245m; fi
     DIP360_CHAIN_NODE="$work/chain-node" \
-      go test -race -count=1 -timeout=175m -v -run '^TestDIP360DogeGoSoak$' ./integration/regtest | tee "$work/soak.log"
+      go test -race -count=1 -timeout="$soak_timeout" -v -run '^TestDIP360DogeGoSoak$' ./integration/regtest | tee "$work/soak.log"
     grep -q '^--- PASS: TestDIP360DogeGoSoak ' "$work/soak.log"
   fi
   if [[ ${DIP360_MILLION:-} == 1 ]]; then

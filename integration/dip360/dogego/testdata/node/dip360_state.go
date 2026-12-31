@@ -150,11 +150,20 @@ func regLoad() (*regChain, error) {
 // A failed write stops the session without acknowledging the mutation.
 // Only the final filename is authoritative, including after a hard kill.
 func writeFloor(dir *os.File, data []byte) error {
+	return installFloor(dir, data, false)
+}
+
+func installFloor(dir *os.File, data []byte, exclusive bool) error {
 	f, err := os.CreateTemp(".", ".dip360-floor-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	name := f.Name()
+	defer func() {
+		if name != "" {
+			_ = os.Remove(name)
+		}
+	}()
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
@@ -166,8 +175,16 @@ func writeFloor(dir *os.File, data []byte) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(f.Name(), regFloor); err != nil {
+	if exclusive {
+		if err = os.Link(name, regFloor); err != nil {
+			return err
+		}
+		if err = os.Remove(name); err != nil {
+			return err
+		}
+	} else if err = os.Rename(name, regFloor); err != nil {
 		return err
 	}
+	name = ""
 	return dir.Sync()
 }

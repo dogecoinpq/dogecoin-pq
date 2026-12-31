@@ -18,6 +18,7 @@ type regSpill struct {
 	view         regDB
 	live         compactCoins
 	parents      streamParents
+	parentsReady bool
 	peak, drains int
 	total        int
 	rows, sizes  [bucketCount]int
@@ -42,6 +43,11 @@ func (st *regStream) bind(c *regChain) {
 	c.spill = &regSpill{view: regDB{db: st.rows.stage, index: st.idx}}
 }
 func (s *regSpill) lookup(k [36]byte) (store.UtxoEntry, bool) {
+	// After directory verification the compact per-coin references have
+	// been released. Authenticate the whole bucket on subsequent lookups.
+	if s.view.index != nil && s.view.index.live != nil {
+		return s.view.coin(k)
+	}
 	want, exists := s.live.find(k)
 	if !exists || s.view.fault != nil {
 		return store.UtxoEntry{}, false
