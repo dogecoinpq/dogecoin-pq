@@ -3,11 +3,14 @@ package migration
 import (
 	"bytes"
 	"compress/zlib"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"strings"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/address"
 	"github.com/dogecoinpq/dogecoin-pq/pkg/pqc"
 )
@@ -93,6 +96,62 @@ func FuzzBuildCommitment(f *testing.F) {
 		raw, err := hex.DecodeString(c1.OpReturnHex)
 		if err != nil || len(raw) != 36 || string(raw[:4]) != "DPQ1" {
 			t.Fatalf("invalid OP_RETURN payload: err=%v len=%d", err, len(raw))
+		}
+	})
+}
+
+func FuzzUpgradeProofVerify(f *testing.F) {
+	pub, priv, err := mldsa44.GenerateKey(rand.Reader)
+	if err != nil {
+		f.Fatal(err)
+	}
+	program := sha256.Sum256(append([]byte{1}, pub.Bytes()...))
+	plan := [32]byte{0x11}
+	nonce := [32]byte{0x22}
+	instance := [32]byte{0x33}
+	h := sha256.New()
+	h.Write([]byte("dogecoin-pq:regtest:dip360-upgrade-proof:v1\x00"))
+	h.Write([]byte{1})
+	h.Write(plan[:])
+	h.Write(nonce[:])
+	h.Write(instance[:])
+	sig := make([]byte, mldsa44.SignatureSize)
+	if err := mldsa44.SignTo(priv, h.Sum(nil), nil, false, sig); err != nil {
+		f.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub.Bytes())
+	sigHex := hex.EncodeToString(sig)
+	instHex := hex.EncodeToString(instance[:])
+
+	f.Add(program[:], byte(1), plan[:], nonce[:], instHex, pubHex, sigHex)
+	f.Add(program[:], byte(2), plan[:], nonce[:], instHex, pubHex, sigHex)
+	f.Add(program[:], byte(1), plan[:], nonce[:], strings.Repeat("00", 32), pubHex, sigHex)
+	f.Add([]byte{}, byte(0), []byte{}, []byte{}, "", "", "")
+
+	f.Fuzz(func(t *testing.T, progBytes []byte, role byte, planBytes, nonceBytes []byte, instStr, pubStr, sigStr string) {
+		if len(instStr) > 128 || len(pubStr) > 4096 || len(sigStr) > 8192 {
+			return
+		}
+		var prog, pl, nc [32]byte
+		copy(prog[:], progBytes)
+		copy(pl[:], planBytes)
+		copy(nc[:], nonceBytes)
+		p := upgradeProof{Instance: instStr, PublicKey: pubStr, Signature: sigStr}
+		if !p.verify(prog, role, pl, nc) {
+			return
+		}
+		// Any accepted proof must have canonical exact hex lengths, non-zero instance,
+		// and reject a role flip or nonce flip.
+		if len(instStr) != 64 || len(pubStr) != 2*mldsa44.PublicKeySize || len(sigStr) != 2*mldsa44.SignatureSize {
+			t.Fatalf("accepted non-canonical hex lengths")
+		}
+		if p.verify(prog, role^1, pl, nc) {
+			t.Fatalf("accepted flipped role")
+		}
+		nc2 := nc
+		nc2[0] ^= 0x01
+		if p.verify(prog, role, pl, nc2) {
+			t.Fatalf("accepted mutated nonce")
 		}
 	})
 }
